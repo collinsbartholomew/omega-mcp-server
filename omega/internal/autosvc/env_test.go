@@ -21,8 +21,11 @@ func TestDiscoverProvidersNumberingAndGaps(t *testing.T) {
 		"TOKENHARBOR_AGENT_4": "thk_live_four",
 	})
 	providers, warnings := discoverProviders(lookup, familiesForTest(), 99, "")
-	if len(warnings) != 0 {
-		t.Fatalf("unexpected warnings: %v", warnings)
+	// The disabled coarena family warns once; every enabled family is clean.
+	for _, warning := range warnings {
+		if !strings.Contains(warning, "Coarena") {
+			t.Fatalf("unexpected warnings: %v", warnings)
+		}
 	}
 	var ids []string
 	for _, p := range providers {
@@ -82,8 +85,11 @@ func TestDiscoverProvidersBoundsAndUnknownFamilies(t *testing.T) {
 	if len(providers) != 0 {
 		t.Fatalf("providers = %+v", providers)
 	}
-	if len(warnings) != 0 {
-		t.Fatalf("warnings = %v", warnings)
+	// Only the disabled coarena family may warn here.
+	for _, warning := range warnings {
+		if !strings.Contains(warning, "Coarena") {
+			t.Fatalf("unexpected warning: %v", warning)
+		}
 	}
 }
 

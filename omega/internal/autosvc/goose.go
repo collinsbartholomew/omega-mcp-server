@@ -229,7 +229,14 @@ func setMappingScalar(mapping *yaml.Node, key, value, tag string) {
 func ensureMappingNode(mapping *yaml.Node, key string) *yaml.Node {
 	if existing := mappingValue(mapping, key); existing != nil {
 		if existing.Kind != yaml.MappingNode {
-			*existing = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			// A non-mapping value here is the user's own content (a scalar or
+			// a list under providers/<account>): promoting it to a map would
+			// silently drop it, so a fresh sibling key is used instead and the
+			// user's value stays readable in the file.
+			sibling := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			mapping.Content = append(mapping.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: key, Tag: "!!str"}, sibling)
+			return sibling
 		}
 		return existing
 	}

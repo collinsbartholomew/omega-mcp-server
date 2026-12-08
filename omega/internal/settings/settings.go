@@ -407,6 +407,10 @@ type Family struct {
 	// WireAPI is the API shape clients should use for this family
 	// (chat | responses). Token Harbor exposes Responses; NVIDIA NIM does not.
 	WireAPI string `json:"wire_api,omitempty"`
+	// Models overrides the global providers.models policy for this family
+	// (empty = inherit). A paid family (Coarena) needs "all", because a
+	// global free_only policy would otherwise filter its whole catalog.
+	Models string `json:"models,omitempty"`
 	// FreeModelsField means the tier endpoint lists the free model ids the key
 	// may call right now (Token Harbor's allowance API).
 	FreeModelsField bool `json:"free_models_field,omitempty"`

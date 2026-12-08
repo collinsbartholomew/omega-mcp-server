@@ -440,14 +440,31 @@ func applyCatalogMeta(state *ProviderState, catalog modelCatalog) int {
 		state.Models[id] = model
 		updates++
 	}
-	for id, free := range catalog.Free {
-		model, ok := state.Models[id]
-		if !ok || !free || model.Free {
+	for id, model := range state.Models {
+		free := catalog.Free[id]
+		if model.Free == free {
 			continue
 		}
-		model.Free = true
+		// The catalog is the source of truth in BOTH directions: a flag that
+		// once parsed as free (a mis-read pricing block) must clear, or the
+		// model keeps advertising a free route that no longer exists.
+		model.Free = free
 		state.Models[id] = model
 		updates++
+	}
+	for id, vision := range catalog.Vision {
+		model, ok := state.Models[id]
+		if !ok || !vision || model.ImageSupport == MediaYes {
+			continue
+		}
+		// The provider declared this model accepts images. A probe verdict
+		// always wins (resolveMedia prefers a conclusive probe), so a wrong
+		// declaration cannot outlive one probe cycle.
+		if model.ImageSupport != MediaNo {
+			model.ImageSupport = MediaYes
+			state.Models[id] = model
+			updates++
+		}
 	}
 	for id, maxOutput := range catalog.MaxOutput {
 		model, ok := state.Models[id]
@@ -605,6 +622,17 @@ func buildAllowlistMeta(provider Provider, available []string, meta allowlistMet
 		effort = "max"
 	}
 
+	// A mixed catalog (some entries free, some paid) gets an explicit :free
+	// marker on the free ones, exactly like Token Harbor's own catalog ids:
+	// without it a client cannot tell a free route from a billed one.
+	mixed := len(meta.Free) > 0 && len(meta.Free) < len(ids)
+	markedID := func(id string) string {
+		if mixed && meta.Free[id] && !strings.HasSuffix(id, ":free") {
+			return id + ":free"
+		}
+		return id
+	}
+
 	var builder strings.Builder
 	listed := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -625,7 +653,7 @@ func buildAllowlistMeta(provider Provider, available []string, meta allowlistMet
 		fmt.Fprintf(&builder, "# unavailable model %s (%s)\n", shellQuote(provider.ID+"/"+id), meta.Unavailable[id])
 	}
 	for _, id := range ids {
-		ref := provider.ID + "/" + id
+		ref := provider.ID + "/" + markedID(id)
 		name := id
 		if slash := strings.LastIndex(id, "/"); slash >= 0 {
 			name = id[slash+1:]

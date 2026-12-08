@@ -71,7 +71,7 @@ func WriteDeepAICodeConfig(cfg Config, logger *slog.Logger) error {
 			logger.Warn("deepai-code: provider has no base URL; skipped", "provider", provider.ID)
 			continue
 		}
-		models, err := deepAICodeModelsFor(cfg, provider)
+		models, err := deepAICodeModelsFor(cfg, provider, logger)
 		if err != nil {
 			return fmt.Errorf("deepai-code: %w", err)
 		}
@@ -124,7 +124,7 @@ func WriteDeepAICodeConfig(cfg Config, logger *slog.Logger) error {
 // deepAICodeModelsFor reads the provider's Crush allowlist, which is the one
 // artifact that already carries the verified model metadata, and maps it onto
 // the pi model shape.
-func deepAICodeModelsFor(cfg Config, provider Provider) ([]deepAICodeModel, error) {
+func deepAICodeModelsFor(cfg Config, provider Provider, logger *slog.Logger) ([]deepAICodeModel, error) {
 	rcPath := filepath.Join(cfg.ConfigDir, provider.ID+"-models.rc")
 	entries, err := parseRCEntries(rcPath, provider.ID)
 	if err != nil {
@@ -132,6 +132,16 @@ func deepAICodeModelsFor(cfg Config, provider Provider) ([]deepAICodeModel, erro
 			return nil, nil
 		}
 		return nil, err
+	}
+	// The Crush rc only carries the image flag (its model add line must stay
+	// within Crush's own flag set), so audio/video verdicts come from the
+	// daemon's persisted state for the same provider.
+	state, _ := loadProviderState(cfg, provider, logger)
+	audio := map[string]bool{}
+	video := map[string]bool{}
+	for id, model := range state.Models {
+		audio[id] = model.AudioSupport == MediaYes
+		video[id] = model.VideoSupport == MediaYes
 	}
 	models := make([]deepAICodeModel, 0, len(entries))
 	for _, entry := range entries {
@@ -145,8 +155,17 @@ func deepAICodeModelsFor(cfg Config, provider Provider) ([]deepAICodeModel, erro
 		if model.Name == "" {
 			model.Name = entry.ID
 		}
+		// Every modality the daemon verified reaches the app: pi's models.json
+		// input list is the only place a deepai-code user learns what a model
+		// accepts, so an unlisted modality is a model the client cannot use.
 		if entry.SupportsImage {
 			model.Input = append(model.Input, "image")
+		}
+		if audio[entry.ID] {
+			model.Input = append(model.Input, "audio")
+		}
+		if video[entry.ID] {
+			model.Input = append(model.Input, "video")
 		}
 		models = append(models, model)
 	}

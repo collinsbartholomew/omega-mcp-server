@@ -796,22 +796,11 @@ func (s *Service) sanitizeSessionControls(db *sql.DB, dbPath string) int {
 			continue
 		}
 		changed := false
+		// Every string of the message is cleaned, not a known key list: an
+		// allowlist missed metadata/input payloads, which is exactly where a
+		// 0x7f or NUL survives.
 		for _, part := range parts {
-			data, ok := part["data"].(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, key := range []string{"text", "Text", "Data", "data", "content", "Content", "output", "Output"} {
-				text, ok := data[key].(string)
-				if !ok {
-					continue
-				}
-				clean := stripControlCharacters(text)
-				if clean != text {
-					data[key] = clean
-					changed = true
-				}
-			}
+			changed = stripControlsDeep(part) || changed
 		}
 		if !changed {
 			continue
@@ -841,7 +830,7 @@ func (s *Service) sanitizeSessionControls(db *sql.DB, dbPath string) int {
 // controlEscapePredicate matches the JSON escapes Go's encoder writes for C0
 // control bytes. \t (09), \n (0a) and \r (0d) are legal and never appear as
 // \u escapes, so every escaped \u00xx in a parts blob is a poisoned byte.
-const controlEscapePredicate = `parts LIKE '%\u00%'`
+const controlEscapePredicate = `parts LIKE '%\u00%' OR parts LIKE '%' || char(127) || '%' OR parts LIKE '%' || char(27) || '%'`
 
 // stripControlCharacters removes every C0 control byte except tab, newline and
 // carriage return; a NUL hole becomes nothing, so the surrounding text survives.
@@ -929,4 +918,58 @@ func countMediaBlobs(db *sql.DB, sessionID string) (int, error) {
 		}
 	}
 	return count, rows.Err()
+}
+
+// stripControlsDeep removes control bytes from every string inside value and
+// reports whether anything changed.
+func stripControlsDeep(value any) bool {
+	switch typed := value.(type) {
+	case string:
+		clean := stripControlCharacters(typed)
+		if clean != typed {
+			_ = clean
+			return true
+		}
+		return false
+	case map[string]any:
+		changedAny := false
+		for key, inner := range typed {
+			if stripControlsDeep(inner) {
+				typed[key] = deepClean(inner)
+				changedAny = true
+			}
+		}
+		return changedAny
+	case []any:
+		changedAny := false
+		for i, inner := range typed {
+			if stripControlsDeep(inner) {
+				typed[i] = deepClean(inner)
+				changedAny = true
+			}
+		}
+		return changedAny
+	default:
+		return false
+	}
+}
+
+// deepClean returns value with control bytes stripped at every depth.
+func deepClean(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return stripControlCharacters(typed)
+	case map[string]any:
+		for key, inner := range typed {
+			typed[key] = deepClean(inner)
+		}
+		return typed
+	case []any:
+		for i, inner := range typed {
+			typed[i] = deepClean(inner)
+		}
+		return typed
+	default:
+		return value
+	}
 }

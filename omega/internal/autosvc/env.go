@@ -92,6 +92,7 @@ func discoverProviders(lookup func(string) string, families []settings.Family, m
 				Key:              key,
 				KeyVar:           varName,
 				KeyPrefix:        family.KeyPrefix,
+				ModelsPolicy:     family.Models,
 				BaseURL:          baseURL,
 				ClientBaseURL:    clientBaseURL,
 				Primary:          family.Primary,

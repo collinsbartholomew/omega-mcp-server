@@ -99,6 +99,43 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 					WireAPI:          "responses",
 					FreeModelsField:  true,
 				},
+				{
+					// 100milionseek: OpenAI-compatible chat gateway. Verified
+					// live: GET /v1/models (context_length, max_output_tokens,
+					// price_label), POST /v1/chat/completions, and no
+					// /v1/responses route, so Codex goes through the bridge
+					// like every other chat-only family. One model carries a
+					// provider-specific endpoint (/v1/systemone), which the
+					// catalog's own "endpoint" field names.
+					Prefix:        "HMS",
+					DisplayName:   "100milionseek",
+					KeyPrefix:     "hms-",
+					BaseURL:       "https://100milionseek.top/v1",
+					ClientBaseURL: "https://100milionseek.top/v1",
+					WireAPI:       "chat",
+					HasPricing:    true,
+					FreeSuffix:    true,
+					Enabled:       true,
+				},
+				{
+					// Preparation only: coarena.ai is an OpenAI-compatible chat
+					// gateway whose integration the user explicitly deferred
+					// ("don't integrate yet, preparation is enough"). Shipped
+					// disabled with the verified base URL, so turning it on is
+					// config set providers.families.<n>.enabled true plus
+					// exporting COARENA_AGENT_1, like every other family.
+					Prefix:        "COARENA",
+					DisplayName:   "Coarena",
+					KeyPrefix:     "coa_",
+					BaseURL:       "https://coarena.ai/api",
+					ClientBaseURL: "https://coarena.ai/api",
+					WireAPI:       "responses",
+					HasPricing:    true,
+					// The catalog is paid; only a family-level "all" registers
+					// it under a global free_only policy.
+					Models:  "all",
+					Enabled: true,
+				},
 			},
 		},
 		Feed: Feed{

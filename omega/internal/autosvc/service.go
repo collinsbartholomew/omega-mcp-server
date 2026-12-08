@@ -302,11 +302,12 @@ func (s *Service) refreshProviderModelList(ctx context.Context, provider Provide
 	modelsCtx, cancel := context.WithTimeout(ctx, s.cfg.ModelsTimeout)
 	catalog, err := prober.fetchModelCatalog(modelsCtx)
 	cancel()
+	prober.SetRoutes(catalog.Endpoints)
 	if err != nil {
 		s.logger.Warn("model list refresh failed", "provider", provider.ID, "error", err)
 		return
 	}
-	models := allowedModels(catalog, account, s.cfg.ModelsPolicy, provider.HasPricing)
+	models := allowedModels(catalog, account, policyFor(provider.ModelsPolicy, s.cfg.ModelsPolicy), provider.HasPricing)
 
 	// Diff against the endpoint's current model list: models no longer listed
 	// (preview-only or paid models outside the free NVIDIA endpoints) are
@@ -433,6 +434,7 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 	modelsCtx, cancelModels := context.WithTimeout(cycleCtx, s.cfg.ModelsTimeout)
 	catalog, err := prober.fetchModelCatalog(modelsCtx)
 	cancelModels()
+	prober.SetRoutes(catalog.Endpoints)
 	if err != nil {
 		message := err.Error()
 		report.Reason = "model list failed"
@@ -442,7 +444,7 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 	}
 	account := s.refreshAccountTier(cycleCtx, provider, key, now)
 	report.Tier = string(account.Tier)
-	models := allowedModels(catalog, account, s.cfg.ModelsPolicy, provider.HasPricing)
+	models := allowedModels(catalog, account, policyFor(provider.ModelsPolicy, s.cfg.ModelsPolicy), provider.HasPricing)
 	report.Total = len(models)
 
 	// Filter models to probe: during full rerun, probe every model.
@@ -485,8 +487,14 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 
 	results, media, timedOut := prober.probeAllFull(cycleCtx, modelsToProbe, s.cfg.Concurrency, mediaTargets)
 	if !timedOut {
+		// A model whose modality verdict is still unknown is NOT marked
+		// checked: consuming the recheck window on an inconclusive probe hides
+		// the capability for another six hours, which is exactly what the
+		// media probe exists to establish.
 		for id := range mediaTargets {
-			s.recordMediaChecked(provider.ID, id, now)
+			if mediaConclusive(media, id) {
+				s.recordMediaChecked(provider.ID, id, now)
+			}
 		}
 	}
 	if overloads := prober.Overloads(); overloads > 0 {
@@ -504,6 +512,15 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 		return report
 	}
 
+	// Catalog entries the policy or the account tier filtered out are recorded
+	// with their reason, so the allowlist explains every absence.
+	for id, reason := range filteredModels(catalog, account, policyFor(provider.ModelsPolicy, s.cfg.ModelsPolicy), provider.HasPricing) {
+		if _, present := previous.Models[id]; !present {
+			// Excluded keeps it out of the allowlist (it was never probed) and
+			// the reason annotates why.
+			previous.Models[id] = ModelState{Status: StatusFail, Excluded: true, LastError: reason}
+		}
+	}
 	update := computePlanTimedWithErrors(previous, models, results, media, now, s.cfg.HealthyRecheckInterval, prober)
 	report.ObservedAvailable = update.ObservedAvailable
 	report.PreviousAvailable = update.PreviousAvailable
@@ -615,6 +632,15 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 // allowedModels applies the registration policy to a catalog: free models are
 // always eligible (unless the account's free allowance is spent); paid models
 // only when the policy allows them and the account is on a paid plan.
+// policyFor resolves the effective models policy: a family-level override
+// wins, the global setting is the fallback.
+func policyFor(familyPolicy, globalPolicy string) string {
+	if strings.TrimSpace(familyPolicy) != "" {
+		return strings.TrimSpace(familyPolicy)
+	}
+	return globalPolicy
+}
+
 func allowedModels(catalog modelCatalog, account AccountState, policy string, hasPricing bool) []string {
 	allowPaid := strings.EqualFold(policy, "all")
 	ids := make([]string, 0, len(catalog.IDs))
@@ -638,6 +664,31 @@ func allowedModels(catalog modelCatalog, account AccountState, policy string, ha
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// filteredModels explains why a catalog entry was left out by allowedModels,
+// so an absence is never silent: the reason reaches the state file and the
+// allowlist annotation.
+func filteredModels(catalog modelCatalog, account AccountState, policy string, hasPricing bool) map[string]string {
+	allowPaid := strings.EqualFold(policy, "all")
+	reasons := map[string]string{}
+	for _, id := range catalog.IDs {
+		free, known := catalog.Free[id]
+		if !known {
+			if hasPricing {
+				free = strings.HasSuffix(id, ":free")
+			} else {
+				free = true
+			}
+		}
+		switch {
+		case !account.CanServe(free, id):
+			reasons[id] = "account plan does not serve this model (tier/allowance)"
+		case !free && !allowPaid:
+			reasons[id] = "paid model under providers.models=free_only; set models=all to include it"
+		}
+	}
+	return reasons
 }
 
 // recordProbeLimits copies model-level limits observed during probing into the
@@ -758,4 +809,15 @@ func (s *Service) persistSchedule(provider Provider, update plan, prober *Prober
 		return
 	}
 	recordProbeLimits(&update.State, prober, now, s.cfg)
+}
+
+// mediaConclusive reports whether at least one modality of the model got a
+// definitive answer this cycle.
+func mediaConclusive(media map[string]map[string]mediaResult, id string) bool {
+	for _, result := range media[id] {
+		if result.known {
+			return true
+		}
+	}
+	return false
 }

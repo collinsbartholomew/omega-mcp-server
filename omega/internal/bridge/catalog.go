@@ -151,6 +151,12 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok {
 					catalogEntry.Modalities = modalitiesOf(ms)
 				}
+				// A mixed catalog marks its free entries with :free so a
+				// client can always tell free from billed, the same way the
+				// allowlist writer does.
+				if entry.free() && account.account.FreeSuffix && !strings.HasSuffix(id, ":free") && s.accountMixed(account.account.ID, entry.ID) {
+					id = id + ":free"
+				}
 				byID[id] = catalogEntry
 				order = append(order, id)
 			}
@@ -257,4 +263,29 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// accountMixed reports whether an account serves both free and paid models,
+// which is when the :free marker is worth carrying (an all-free family like
+// NVIDIA would only add noise).
+func (s *Server) accountMixed(accountID, model string) bool {
+	if s.cfg.StateDir == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, accountID+".state.json"))
+	if err != nil {
+		return false
+	}
+	var state persistedProvider
+	if err := json.Unmarshal(data, &state); err != nil {
+		return false
+	}
+	free, total := 0, 0
+	for _, entry := range state.Models {
+		if entry.Free {
+			free++
+		}
+		total++
+	}
+	return free > 0 && free < total
 }

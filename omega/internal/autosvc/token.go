@@ -23,8 +23,8 @@ import (
 //	                                              # for clients pointed at the
 //	                                              # bridge (Codex with NVIDIA)
 const (
-	tokenCommandName = "token"
-	tokenCommandFlag = "--provider"
+	tokenCommandName   = "token"
+	tokenCommandFlag   = "--provider"
 	tokenCommandBridge = "--bridge"
 	// tokenCommandSelf is the absolute-path fallback a client config uses when
 	// the binary is not on its PATH.

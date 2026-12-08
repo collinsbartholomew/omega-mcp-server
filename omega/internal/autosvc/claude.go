@@ -15,6 +15,7 @@ package autosvc
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -47,11 +48,14 @@ func WriteClaudeConfig(cfg Config, logger *slog.Logger) error {
 		}
 	}
 	env := map[string]string{}
-	if raw, ok := doc["env"]; ok {
+	// A non-object env block is the user's own shape; replacing it would
+	// destroy their environment settings, so the writer refuses instead.
+	if raw, ok := doc["env"]; ok && len(strings.TrimSpace(string(raw))) > 0 {
 		var current map[string]string
-		if err := json.Unmarshal(raw, &current); err == nil {
-			env = current
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return fmt.Errorf("claude settings have a non-object env section; remove or fix it and run again")
 		}
+		env = current
 	}
 	for _, key := range claudeManagedEnvKeys {
 		delete(env, key)

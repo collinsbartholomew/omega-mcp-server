@@ -395,3 +395,31 @@ func TestStripControlCharacters(t *testing.T) {
 		t.Errorf("clean text changed: %q", got)
 	}
 }
+
+// The sweep must clean every string of a message part, not only a known key
+// list: a DEL byte in metadata or an input payload is as poisonous as one in
+// the text.
+func TestSanitizeSessionControlsCleansEveryField(t *testing.T) {
+	path := createSessionDB(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	addSession(t, db, "session-a")
+	poisoned := `[{"type":"tool_result","data":{"text":"clean","metadata":{"tool":"xy"},"input":"ab"}}]`
+	addMessage(t, db, "m1", "session-a", poisoned, 100)
+
+	service := &Service{logger: discardLogger()}
+	if updated := service.sanitizeSessionControls(db, path); updated != 1 {
+		t.Fatalf("updated = %d, want 1", updated)
+	}
+	got := messageParts(t, db, "m1")
+	if strings.Contains(got, ``) {
+		t.Errorf("DEL bytes survived in a non-text field: %s", got)
+	}
+	if !strings.Contains(got, "clean") || !strings.Contains(got, `"tool":"xy"`) {
+		t.Errorf("payloads were mangled: %s", got)
+	}
+}

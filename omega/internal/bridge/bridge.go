@@ -113,6 +113,10 @@ type persistedModel struct {
 	// ImageSupport/AudioSupport/VideoSupport carry the daemon's media-probe
 	// verdicts ("yes"/"no") so every surface that lists models can advertise
 	// which modalities a model accepts.
+	Free bool `json:"free,omitempty"`
+	// ImageSupport/AudioSupport/VideoSupport carry the daemon's media-probe
+	// verdicts ("yes"/"no") so every surface that lists models can advertise
+	// which modalities a model accepts.
 	ImageSupport string `json:"image_support,omitempty"`
 	AudioSupport string `json:"audio_support,omitempty"`
 	VideoSupport string `json:"video_support,omitempty"`

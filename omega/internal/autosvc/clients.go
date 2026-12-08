@@ -543,7 +543,13 @@ func WriteHermesConfig(cfg Config, logger *slog.Logger) error {
 			return fmt.Errorf("existing hermes config is invalid YAML: %w", err)
 		}
 	}
-	providers, _ := doc["providers"].(map[string]any)
+	// A providers value that is not a mapping belongs to the user (a string, a
+	// list, a scalar): replacing it would silently destroy their config, so
+	// the writer refuses instead.
+	providers, isMap := doc["providers"].(map[string]any)
+	if doc["providers"] != nil && !isMap {
+		return fmt.Errorf("hermes config has a non-mapping providers section; remove or fix it and run again")
+	}
 	if providers == nil {
 		providers = map[string]any{}
 	}
@@ -619,7 +625,11 @@ func WriteAntigravityConfig(cfg Config, logger *slog.Logger) error {
 			return fmt.Errorf("existing Antigravity mcp_config.json is invalid: %w", err)
 		}
 	}
-	servers, _ := doc["mcpServers"].(map[string]any)
+	// A non-object mcpServers value is a user's own shape; never replace it.
+	servers, isServersMap := doc["mcpServers"].(map[string]any)
+	if doc["mcpServers"] != nil && !isServersMap {
+		return fmt.Errorf("antigravity mcp_config has a non-object mcpServers section; remove or fix it and run again")
+	}
 	if servers == nil {
 		servers = map[string]any{}
 	}
@@ -658,15 +668,19 @@ func WriteAntigravityConfig(cfg Config, logger *slog.Logger) error {
 		}
 	}
 	if strings.TrimSpace(target.GeminiBaseURL) == "" {
-		// This tool previously configured the CLI; remove only its own keys.
-		if _, managed := settingsDoc["customModelsConfig"]; managed {
-			delete(settingsDoc, "modelProvider")
-			delete(settingsDoc, "customModelsConfig")
-			out, err := json.MarshalIndent(settingsDoc, "", "  ")
-			if err != nil {
-				return err
+		// This tool previously configured the CLI; remove only its own keys. A
+		// hand-written customModelsConfig belongs to the user and is never
+		// touched: only a config this writer produced carries omegaManaged.
+		if managed, owned := settingsDoc["customModelsConfig"].(map[string]any); owned {
+			if omega, _ := managed["omegaManaged"].(bool); omega {
+				delete(settingsDoc, "modelProvider")
+				delete(settingsDoc, "customModelsConfig")
+				out, err := json.MarshalIndent(settingsDoc, "", "  ")
+				if err != nil {
+					return err
+				}
+				return backupAndWrite(settingsPath, append(out, '\n'), logger)
 			}
-			return backupAndWrite(settingsPath, append(out, '\n'), logger)
 		}
 		return nil
 	}

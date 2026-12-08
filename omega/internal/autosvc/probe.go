@@ -73,6 +73,11 @@ type Prober struct {
 	// expose a paid and a free surface on the same endpoint (Token Harbor)
 	// must never let a billed route into a Crush allowlist.
 	freeOnly bool
+	// routes maps a model id to its provider-specific route when the catalog
+	// names one, so a model served from /v1/systemone is probed there instead
+	// of the default /chat/completions.
+	routeMu sync.Mutex
+	routes  map[string]string
 	// mediaTimeout bounds one modality probe (image/audio/video). Media models
 	// answer slowly, and a hung endpoint must not hold a provider slot for the
 	// whole cycle context: each modality gets its own deadline.
@@ -235,6 +240,14 @@ type modelCatalog struct {
 	MaxOutput map[string]int
 	// Free marks models served from the free tier (zero pricing or a :free id).
 	Free map[string]bool
+	// Endpoints maps a model id to its provider-specific route when the
+	// catalog names one (100milionseek's /v1/systemone); empty means the
+	// standard /chat/completions.
+	Endpoints map[string]string
+	// Vision carries the provider's own vision declaration per model
+	// (Coarena's capabilities.vision): a fact from the catalog that fills the
+	// same field a media probe would, without spending probes to learn it.
+	Vision map[string]bool
 }
 
 func (p *Prober) fetchModels(ctx context.Context) ([]string, error) {
@@ -249,37 +262,92 @@ func (p *Prober) fetchModels(ctx context.Context) ([]string, error) {
 // only returns id and context_window; Token Harbor additionally returns a
 // label, a context_length, per-model pricing and a reasoning block.
 type catalogEntry struct {
-	ID            string `json:"id"`
-	Label         string `json:"label"`
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Name  string `json:"name"`
+	// Endpoint is a provider-specific route for this model (100milionseek's
+	// /v1/systemone, NVIDIA's /v1/decisions): probing it on /chat/completions
+	// would 404 and drop a working model from the allowlist.
+	Endpoint      string `json:"endpoint"`
 	ContextWindow int    `json:"context_window"`
 	ContextLength int    `json:"context_length"`
 	MaxOutput     int    `json:"max_output_tokens"`
-	Pricing       *struct {
-		Input      float64 `json:"input_usd_per_1m"`
-		Output     float64 `json:"output_usd_per_1m"`
-		CacheRead  float64 `json:"cache_read_usd_per_1m"`
-		CacheWrite float64 `json:"cache_write_usd_per_1m"`
+	// Pricing carries both spellings providers use: Token Harbor's
+	// *_usd_per_1m and Coarena's prompt/completion/input_cache_write, and both
+	// encodings (number or string). A block whose prices are all zero (or
+	// absent) means free.
+	Pricing *struct {
+		Input      priceValue `json:"input_usd_per_1m"`
+		Output     priceValue `json:"output_usd_per_1m"`
+		CacheRead  priceValue `json:"cache_read_usd_per_1m"`
+		CacheWrite priceValue `json:"cache_write_usd_per_1m"`
+		Prompt     priceValue `json:"prompt"`
+		Completion priceValue `json:"completion"`
+		CacheInput priceValue `json:"input_cache_write"`
 	} `json:"pricing"`
 	Reasoning *struct {
 		CanDisable *bool `json:"can_disable"`
 	} `json:"reasoning"`
+	// Capabilities carries what the provider itself declares (Coarena's
+	// vision/tools/max_images block). A declared capability is a fact, not a
+	// guess, so it populates the model state exactly like a probe verdict.
+	Capabilities *struct {
+		Vision        bool `json:"vision"`
+		Tools         bool `json:"tools"`
+		ImageURL      bool `json:"image_url"`
+		ImageBase64   bool `json:"image_base64"`
+		MaxImages     int  `json:"max_images"`
+		MaxImageBytes int  `json:"max_image_bytes"`
+	} `json:"capabilities"`
 }
 
 // isFree reports whether an entry is served from the free tier: an explicit
 // ":free" id or a catalog entry whose every price is zero. A missing pricing
 // block is not treated as free, so a paid-only endpoint (NVIDIA) is unaffected.
 func (e catalogEntry) isFree() bool {
-	if strings.HasSuffix(e.ID, ":free") {
+	if strings.HasSuffix(e.ID, ":free") || strings.HasSuffix(e.ID, "-free") {
 		return true
 	}
 	if e.Pricing == nil {
 		return false
 	}
-	return e.Pricing.Input == 0 && e.Pricing.Output == 0 && e.Pricing.CacheRead == 0 && e.Pricing.CacheWrite == 0
+	// Every price field must be zero; an unrecognised field with a value would
+	// leave the entry paid, which is the safe direction.
+	return e.Pricing.Input.Zero() && e.Pricing.Output.Zero() &&
+		e.Pricing.CacheRead.Zero() && e.Pricing.CacheWrite.Zero() &&
+		e.Pricing.Prompt.Zero() && e.Pricing.Completion.Zero() &&
+		e.Pricing.CacheInput.Zero()
+}
+
+// priceValue is a price that arrives as a JSON number or a JSON string
+// (Coarena sends "0.00000018"). It keeps the safe assumption: unparsable or
+// absent means "not free".
+type priceValue struct {
+	set   bool
+	value float64
+}
+
+func (p *priceValue) UnmarshalJSON(data []byte) error {
+	text := strings.Trim(string(data), `"`)
+	if text == "" || text == "null" {
+		return nil
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return nil // an unreadable price is treated as unknown, not zero
+	}
+	p.set = true
+	p.value = value
+	return nil
+}
+
+// Zero reports whether the price is absent or numerically zero.
+func (p priceValue) Zero() bool {
+	return !p.set || p.value == 0
 }
 
 func (p *Prober) fetchModelCatalog(ctx context.Context) (modelCatalog, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/models", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL(p.baseURL, "/models"), nil)
 	if err != nil {
 		return modelCatalog{}, err
 	}
@@ -309,6 +377,8 @@ func (p *Prober) fetchModelCatalog(ctx context.Context) (modelCatalog, error) {
 		Thinking:       make(map[string]bool),
 		MaxOutput:      make(map[string]int),
 		Free:           make(map[string]bool),
+		Endpoints:      make(map[string]string),
+		Vision:         make(map[string]bool),
 	}
 	seen := make(map[string]struct{}, len(body.Data))
 	for _, entry := range body.Data {
@@ -321,6 +391,15 @@ func (p *Prober) fetchModelCatalog(ctx context.Context) (modelCatalog, error) {
 		}
 		if p.freeOnly && !entry.isFree() {
 			continue
+		}
+		if route := strings.TrimSpace(entry.Endpoint); route != "" {
+			catalog.Endpoints[id] = route
+		}
+		if entry.Capabilities != nil && entry.Capabilities.Vision {
+			catalog.Vision[id] = true
+		}
+		if entry.Label == "" && strings.TrimSpace(entry.Name) != "" {
+			entry.Label = strings.TrimSpace(entry.Name)
 		}
 		contextWindow := entry.ContextWindow
 		if contextWindow <= 0 {
@@ -360,11 +439,20 @@ func (p *Prober) probeOne(ctx context.Context, modelID string) Result {
 func (p *Prober) probeTyped(ctx context.Context, modelID string, mtype ModelType) Result {
 	switch mtype {
 	case TypeEmbedding:
-		return p.probeEmbedding(ctx, modelID)
+		if result := p.probeEmbedding(ctx, modelID); result != ResultNotRouted {
+			return result
+		}
+		return p.probeChat(ctx, modelID)
 	case TypeRerank:
-		return p.probeRerank(ctx, modelID)
+		if result := p.probeRerank(ctx, modelID); result != ResultNotRouted {
+			return result
+		}
+		return p.probeChat(ctx, modelID)
 	case TypeImage, TypeVideo, TypeAudio, Type3D:
-		return p.probeGenAI(ctx, modelID, mtype)
+		if result := p.probeGenAI(ctx, modelID, mtype); result != ResultNotRouted {
+			return result
+		}
+		return p.probeChat(ctx, modelID)
 	default:
 		return p.probeChat(ctx, modelID)
 	}
@@ -390,7 +478,7 @@ func (p *Prober) probeChat(ctx context.Context, modelID string) Result {
 		return ResultTransient
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL(p.baseURL, p.route(modelID)), bytes.NewReader(payload))
 	if err != nil {
 		return ResultTransient
 	}
@@ -407,7 +495,7 @@ func (p *Prober) probeEmbedding(ctx context.Context, modelID string) Result {
 	if err != nil {
 		return ResultTransient
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/embeddings", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL(p.baseURL, "/embeddings"), bytes.NewReader(payload))
 	if err != nil {
 		return ResultTransient
 	}
@@ -425,7 +513,7 @@ func (p *Prober) probeRerank(ctx context.Context, modelID string) Result {
 	if err != nil {
 		return ResultTransient
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/reranking", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL(p.baseURL, "/reranking"), bytes.NewReader(payload))
 	if err != nil {
 		return ResultTransient
 	}
@@ -602,7 +690,7 @@ func (p *Prober) probeChatMedia(ctx context.Context, modelID, modality string) m
 	if err != nil {
 		return mediaResult{}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL(p.baseURL, "/chat/completions"), bytes.NewReader(payload))
 	if err != nil {
 		return mediaResult{}
 	}
@@ -810,4 +898,46 @@ func probeErrorDetail(body []byte) string {
 		trimmed = trimmed[:200] + "..."
 	}
 	return trimmed
+}
+
+// SetRoutes installs the per-model route map from a catalog fetch.
+func (p *Prober) SetRoutes(routes map[string]string) {
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	if len(routes) == 0 {
+		p.routes = nil
+		return
+	}
+	p.routes = make(map[string]string, len(routes))
+	for id, route := range routes {
+		p.routes[id] = route
+	}
+}
+
+// route returns the route one model must be probed on.
+func (p *Prober) route(modelID string) string {
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	if route, ok := p.routes[modelID]; ok && route != "" {
+		return route
+	}
+	return "/chat/completions"
+}
+
+// apiURL joins a family base URL with an endpoint path, honouring the two
+// shapes providers use: a base that already ends in /v1 (".../v1" + a route
+// like /chat/completions) and a base that does not (Coarena's ".../api", whose
+// routes are /v1/chat/completions).
+func apiURL(base, path string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(base), "/")
+	route := path
+	switch {
+	case strings.HasPrefix(route, "/v1/"):
+		// A catalog route carries its own version segment: drop the base's.
+		return strings.TrimSuffix(trimmed, "/v1") + route
+	case strings.HasSuffix(trimmed, "/v1"):
+		return trimmed + route
+	default:
+		return trimmed + "/v1" + route
+	}
 }

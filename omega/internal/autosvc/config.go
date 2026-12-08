@@ -19,6 +19,9 @@ type Provider struct {
 	// environment accounts it is the <FAMILY>_AGENT_<N> variable, which the
 	// pi writer keeps as a "$VAR" reference instead of embedding the secret.
 	KeyVar string
+	// ModelsPolicy is the family-level override of providers.models (empty =
+	// inherit the global setting).
+	ModelsPolicy string
 	// KeyPrefix is the prefix every credential of this family must carry
 	// (nvapi- for NVIDIA, thk_ for Token Harbor). Crush reads the environment
 	// variable itself, so the generated rc file uses it to refuse a key that

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -399,6 +400,9 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	currentCfg := cfg
 	currentService := service
 	stopBridge := startBridge(ctx, currentCfg, logger)
+	// lastProviders detects a provider-set change so every client config is
+	// rewritten, not only the ones a cycle happens to touch.
+	lastProviders := providerSignature(currentCfg)
 	defer stopBridge()
 
 	refreshTicker := time.NewTicker(currentCfg.ModelListRefreshInterval)
@@ -538,6 +542,17 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 			// Full cycle: fetch + probe all models, update health + allowlist
 			cycleStart := currentService.now()
 			report := currentService.RunCycle(ctx)
+			if signature := providerSignature(currentCfg); signature != lastProviders {
+				lastProviders = signature
+				logger.Info("provider set changed; rewriting every client config",
+					"providers", len(currentCfg.Providers))
+				writeClientConfigs(currentCfg, logger)
+			} else if anyApplied(report) {
+				// An allowlist that changed mid-cycle (a recovered limit, a new
+				// catalog entry) must reach every client config now, not at the
+				// next restart: the writers are idempotent, so this is cheap.
+				writeClientConfigs(currentCfg, logger)
+			}
 			now := currentService.now()
 			next := cycleStart.Add(currentCfg.Interval)
 			if !next.After(now) {
@@ -580,6 +595,19 @@ func updateIntervalOr(cfg Config, fallback time.Duration) time.Duration {
 		return cfg.UpdateCheckInterval
 	}
 	return fallback
+}
+
+// providerSignature identifies the set of configured accounts, so the daemon
+// can tell when a settings reload added or removed one. Every client's config
+// is then rewritten: an account that appeared after startup must reach all the
+// software configs, not only the ones that happen to be written later.
+func providerSignature(cfg Config) string {
+	ids := make([]string, 0, len(cfg.Providers))
+	for _, provider := range cfg.Providers {
+		ids = append(ids, provider.ID+"|"+provider.KeyVar+"|"+provider.BaseURL)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
 }
 
 // writeClientConfigs refreshes the downstream client configs (Crush rc, Zed,
@@ -711,15 +739,6 @@ func logReport(report CycleReport, logger *slog.Logger) {
 	}
 }
 
-func anyApplied(report CycleReport) bool {
-	for _, provider := range report.Providers {
-		if provider.Applied {
-			return true
-		}
-	}
-	return false
-}
-
 // RegisterCircuitBreaker creates and registers circuit breakers for each provider
 func RegisterCircuitBreakers(providers []Provider, logger *slog.Logger) map[string]*circuit.Breaker {
 	breakers := make(map[string]*circuit.Breaker)
@@ -727,4 +746,14 @@ func RegisterCircuitBreakers(providers []Provider, logger *slog.Logger) map[stri
 		breakers[p.ID] = circuit.GetOrCreateBreaker("provider_"+p.ID, logger)
 	}
 	return breakers
+}
+
+// anyApplied reports whether the cycle applied at least one provider update.
+func anyApplied(report CycleReport) bool {
+	for _, provider := range report.Providers {
+		if provider.Applied {
+			return true
+		}
+	}
+	return false
 }

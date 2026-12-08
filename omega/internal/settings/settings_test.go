@@ -37,7 +37,7 @@ func TestLoadUsesDefaultsWhenFileMissing(t *testing.T) {
 	if loaded.AutoServices.Concurrency != 3 || loaded.AutoServices.ProbingEnabled != true {
 		t.Errorf("defaults = %+v", loaded.AutoServices)
 	}
-	if len(loaded.Providers.Families) != 2 {
+	if len(loaded.Providers.Families) != 4 {
 		t.Fatalf("families = %d", len(loaded.Providers.Families))
 	}
 	if loaded.MediaFix.Threshold != 2 || !loaded.MediaFix.Enabled {

@@ -83,14 +83,22 @@ func accountStatePath(cfg Config, provider Provider) string {
 func loadAccountState(cfg Config, provider Provider) AccountState {
 	data, err := readLimited(accountStatePath(cfg, provider), 1<<20)
 	if err != nil {
-		return AccountState{Tier: TierUnknown}
+		// No account file yet. A family with no tier endpoint bills its key
+		// directly (the key IS the paid access), so paid models are servable;
+		// a family with a tier endpoint has not been probed yet, which is
+		// the unknown state.
+		return AccountState{Tier: TierUnknown, OnPlan: provider.TierURL == ""}
 	}
 	var state AccountState
 	if err := json.Unmarshal(data, &state); err != nil {
-		return AccountState{Tier: TierUnknown}
+		return AccountState{Tier: TierUnknown, OnPlan: provider.TierURL == ""}
 	}
 	if state.Tier == "" {
 		state.Tier = TierUnknown
+	}
+	if provider.TierURL == "" && state.Tier == TierUnknown {
+		// Same rule for a file written before the family carried a tier URL.
+		state.OnPlan = true
 	}
 	return state
 }

@@ -443,3 +443,25 @@ current build; live configs (`~/.codex/config.toml`, `~/.config/crush/crushrc`,
 
 Not done (out of scope this pass): Claude Code compaction client integration,
 vLLM/other families, and the daemon-side Claude `customHeaders` nuance.
+
+
+---
+
+## Phase 15 — Provider completeness, capabilities, and per-client parity (2026-12-08)
+
+Instructions addressed: "the model discovering is still lacking, some models are being missed", "the config entries are not giving the software the information to know whether the models accept media inputs or not... varies by configs too", "all the providers must be configured for all the softwares' configs properly too not just one", "the tool must be able to know which is free and which is not free... be able to prefix :free for free models", "all the capabilities of the models must be probed before registration to ensure that it is valid instead of manually doing or blindly hardcoding values", plus the pasted session-poisoning report.
+
+Providers added/changed:
+- **100milionseek (HMS)**: 6 accounts added; provider probed live (chat works, /v1/responses does not, context_length/max_output_tokens discovered). Its custom model endpoint (/v1/systemone) is honoured through the catalog's `endpoint` field with a version-aware URL join.
+- **Coarena**: 6 accounts added; base URL corrected to https://coarena.ai/api (the /v1 was doubling); family models policy set to "all" because its catalog is paid; free/paid detection fixed for its pricing spellings (prompt/completion, string-encoded) — every paid model was parsing as free before.
+
+Fixes:
+- **Missing models**: a not-routed probe result retries once on /chat/completions, so the name heuristic can never hide a chat model; fragile "unavailable" models are annotated in the rc with the provider's own reason.
+- **Capabilities**: provider-declared capabilities (Coarena's vision block) populate the same state fields as a media probe; media verdicts reach deepai-code (input lists), Zed, the bridge catalog (modalities + capabilities for Codex/Claude clients); intermittent media verdicts no longer consume the six-hour recheck window.
+- **Per-client parity**: the daemon rewrites every client config when the provider set changes or any cycle applies, so a new account reaches Crush, Codex, Claude, Zed, pi/deepai-code, Goose and Hermes in the same sweep.
+- **Free/paid**: both pricing spellings and both encodings parse; stale free flags clear when the catalog stops claiming them; a mixed catalog synthesizes the :free marker on free ids (allowlist and bridge catalog).
+- **Paid access**: a family with no tier endpoint bills its key directly, so its paid models are servable (they were all being filtered out).
+- **Session poisoning** (the pasted report): the media-fix sweeper also strips NUL/C0 control bytes from message parts with a compare-and-swap update and a post-write verification pass; the MCP server sanitizes and caps every tool result so a hostile output can never poison a client session.
+- **Isolation**: writers refuse to touch a non-object section rather than replacing it (hermes, antigravity, claude, goose), and only omega-owned entries are deleted.
+
+Verification: all 17 packages green, vet, crossbuild (6 platforms), live daemon + MCP on the final build; every client config carries every provider (Crush 4 families, Codex via the bridge, Zed, pi/deepai-code, Goose, Claude Code).
