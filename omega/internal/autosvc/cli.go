@@ -669,7 +669,10 @@ func withLock(cfg Config, fn func() error) error {
 			return err
 		}
 	}
-	lock, err := acquireLock(cfg.LockFile)
+	// Wait for a running cycle instead of failing an operator's write command
+	// instantly: a full probe cycle (media probes are slow on purpose) can
+	// hold the lock for many minutes.
+	lock, err := acquireLockWait(cfg.LockFile, 30*time.Second)
 	if err != nil {
 		return err
 	}

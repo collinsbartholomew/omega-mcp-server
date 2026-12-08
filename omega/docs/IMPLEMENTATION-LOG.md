@@ -497,3 +497,12 @@ Instructions served: "make the tool a full blown system service that will restar
 - **Non-chat endpoints**: a model the catalog serves from a custom route (HMS judge models on POST /v1/systemone) is excluded from every chat allowlist with the provider's own reason, so no client registers a model it cannot call.
 - **Media re-probe gate**: a model with no verdict at all is re-probed instead of consuming the six-hour recheck window (the previous binary marked models checked with no verdicts, which silently hid image support for hours).
 - **Disk hygiene**: the test suite is hermetic and temp-cleaned; /tmp preamble bloat removed.
+
+---
+
+## Phase 19 — Operator lock UX (2026-12-08)
+
+- `withLock` now waits up to 30 s for a running probe cycle instead of
+  failing an operator's `write-*` command instantly; a full cycle with media
+  probes can hold the lock for many minutes, which made every manual writer
+  invocation fail. `acquireLockWait` (files.go) is the bounded retry.

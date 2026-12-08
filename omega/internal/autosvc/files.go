@@ -1,12 +1,14 @@
 package autosvc
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 func ensureStateDirs(cfg Config) error {
@@ -97,5 +99,23 @@ func checkKeyPermissions(path string, logger *slog.Logger) {
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		logger.Warn("key file is readable by group or others", "path", path, "mode", fmt.Sprintf("%04o", info.Mode().Perm()))
+	}
+}
+
+// acquireLockWait waits up to the timeout for the daemon lock instead of
+// failing immediately. A probe cycle can hold the lock for a long time (media
+// probes are slow by design), and an operator running a write command by hand
+// during a cycle should queue, not be turned away.
+func acquireLockWait(path string, timeout time.Duration) (*fileLock, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		lock, err := acquireLock(path)
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, ErrLockBusy) || !time.Now().Before(deadline) {
+			return nil, err
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 }
