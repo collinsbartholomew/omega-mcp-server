@@ -108,6 +108,9 @@ omega-auto-services config set update.manifest_url \
   https://github.com/collinsbartholomew/omega-mcp-server/releases/latest/download/latest.json
 ```
 
+The release repository is public, so installations fetch the manifest
+anonymously; no token is needed (one is only for private repositories).
+
 The daemon checks on `update.check_interval` (default 6h), verifies the
 archive's sha256 (always on unless you disable it), replaces the binary and
 re-execs without dropping the lock; on Unix the same PID is reused. A failed
