@@ -265,9 +265,27 @@ func computePlanTimedWithErrors(prev ProviderState, models []string, results map
 					NextRetry:  now.Add(retryBackoff(1)),
 				}
 			}
-		default: // transient, not routed
-			// A model that doesn't respond to a prompt is immediately removed
-			// from the allowlist. It gets a fresh chance after the backoff.
+		case ResultNotRouted:
+			// 404/410: the endpoint does not serve this id with this key. The
+			// model is excluded so the offline writers (write-rc, the model
+			// list refresh, the limit re-check) cannot resurrect it, and the
+			// provider's own reason is kept for the allowlist annotation.
+			retry := nextRetryCount(prior, hadPrior)
+			ms := ModelState{
+				Type:           classifyModel(id),
+				Status:         StatusFail,
+				Excluded:       true,
+				CheckedAt:      now,
+				RetryCount:     retry,
+				NextRetry:      now.Add(retryBackoff(retry)),
+				MediaCheckedAt: mediaCheckedAt,
+				LastError:      failureReason(id, result),
+			}
+			setMediaSupport(&ms, id, media)
+			next.Models[id] = ms
+		default: // transient
+			// A model that does not answer right now is removed from the
+			// allowlist until it does; the backoff grows with each failure.
 			retry := nextRetryCount(prior, hadPrior)
 			ms := ModelState{
 				Type:                classifyModel(id),

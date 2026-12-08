@@ -445,6 +445,25 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 	account := s.refreshAccountTier(cycleCtx, provider, key, now)
 	report.Tier = string(account.Tier)
 	models := allowedModels(catalog, account, policyFor(provider.ModelsPolicy, s.cfg.ModelsPolicy), provider.HasPricing)
+	// A model the catalog serves from a non-chat endpoint (a judge/decision/
+	// custom API route) cannot be registered as a chat model: Crush and every
+	// other chat client can only speak chat/completions. It is excluded with
+	// the provider's own reason so no writer registers it and the allowlist
+	// explains why.
+	for _, id := range catalog.NonChatModels() {
+		reason := fmt.Sprintf("served only on POST %s, not a chat model", catalog.Endpoints[id])
+		prior := previous.Models[id]
+		if prior.Excluded && prior.LastError == reason {
+			continue
+		}
+		prior.Excluded = true
+		prior.LastError = reason
+		if prior.Type == "" || prior.Type == TypeChat {
+			prior.Type = classifyModel(id)
+		}
+		previous.Models[id] = prior
+	}
+	models = withoutExcludedNonChat(models, catalog)
 	report.Total = len(models)
 
 	// Filter models to probe: during full rerun, probe every model.
@@ -480,7 +499,11 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 			continue
 		}
 		checked := s.mediaCheckedAt(provider.ID, id, prior.MediaCheckedAt)
-		if checked.IsZero() || now.Sub(checked) >= s.cfg.MediaRecheckInterval {
+		noVerdict := prior.ImageSupport == "" && prior.AudioSupport == "" && prior.VideoSupport == ""
+		if noVerdict || checked.IsZero() || now.Sub(checked) >= s.cfg.MediaRecheckInterval {
+			// A model with no verdict keeps its capability unknown, so it is
+			// re-probed until one modality answers conclusively; consuming the
+			// recheck window without a verdict hides the capability for hours.
 			mediaTargets[id] = true
 		}
 	}
@@ -725,8 +748,15 @@ func (s *Service) RunLimitRecheck(ctx context.Context) {
 		if len(limited) > 0 {
 			prober := NewProber(s.client, provider.BaseURL, key)
 			prober.SetSlots(s.probeSlots)
+			prober.SetMediaTimeout(time.Duration(s.cfg.ProbeTimeout))
 			for _, id := range limited {
-				switch prober.probeOne(ctx, id) {
+				// A provider that accepts the connection and never answers must
+				// not hang the limit watcher: each re-probe gets its own
+				// deadline.
+				probeCtx, cancelProbe := context.WithTimeout(ctx, time.Duration(s.cfg.ProbeTimeout))
+				status := prober.probeOne(probeCtx, id)
+				cancelProbe()
+				switch status {
 				case ResultOK:
 					ClearModelLimit(&state, id)
 					changed = true
@@ -820,4 +850,24 @@ func mediaConclusive(media map[string]map[string]mediaResult, id string) bool {
 		}
 	}
 	return false
+}
+
+// withoutExcludedNonChat drops the models the catalog serves from a non-chat
+// endpoint, so they are never probed as chat models and never registered.
+func withoutExcludedNonChat(models []string, catalog modelCatalog) []string {
+	if len(catalog.NonChatModels()) == 0 {
+		return models
+	}
+	skip := make(map[string]bool, len(catalog.Endpoints))
+	for _, id := range catalog.NonChatModels() {
+		skip[id] = true
+	}
+	out := make([]string, 0, len(models))
+	for _, id := range models {
+		if skip[id] {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }

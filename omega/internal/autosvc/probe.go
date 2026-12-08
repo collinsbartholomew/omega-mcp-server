@@ -995,3 +995,33 @@ func bumpMaxTokens(req *http.Request) (*http.Request, bool) {
 	cloned.ContentLength = int64(len(encoded))
 	return cloned, true
 }
+
+// NonChatModels lists the catalog ids the provider serves from a route that is
+// not a chat endpoint (a judge/decision/custom surface such as /v1/systemone).
+// They are excluded from every chat allowlist: a chat client cannot speak them.
+func (c modelCatalog) NonChatModels() []string {
+	if len(c.Endpoints) == 0 {
+		return nil
+	}
+	var out []string
+	for id, route := range c.Endpoints {
+		if isChatRoute(route) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// isChatRoute reports whether an endpoint route is a chat-completions route.
+// A responses route is also a chat route for families that speak Responses
+// (the probe uses chat, which Responses-only gateways do not expose, so it is
+// listed here for documentation; the prober treats it as non-chat only when
+// the family has no chat route).
+func isChatRoute(route string) bool {
+	switch strings.TrimRight(route, "/") {
+	case "/v1/chat/completions", "/chat/completions", "/v1/completions":
+		return true
+	}
+	return false
+}
