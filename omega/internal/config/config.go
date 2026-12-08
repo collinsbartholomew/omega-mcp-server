@@ -84,8 +84,8 @@ type NVIDIAConfig struct {
 }
 
 type MCPConfig struct {
-	Enabled bool
-	Models []string
+	Enabled       bool
+	Models        []string
 	Name          string
 	Version       string
 	Transport     string // "stdio" or "http"
@@ -223,6 +223,8 @@ func FromSettings(s settings.Settings) *Config {
 			Version:       s.MCP.Version,
 			Transport:     s.MCP.Transport,
 			ToolOutputCap: s.MCP.ToolOutputCap,
+			Enabled:       s.MCP.Enabled,
+			Models:        append([]string(nil), s.MCP.Models...),
 		},
 		Memory: memoryConfigFromSettings(s.Memory),
 		Job: JobConfig{

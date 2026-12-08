@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -86,7 +87,32 @@ func PlatformFromArchive(name string) (string, bool) {
 // HTTPClient is the default client: bounded so a stuck update server can never
 // hang the daemon.
 func HTTPClient() *http.Client {
-	return &http.Client{Timeout: 2 * time.Minute}
+	return &http.Client{Timeout: 2 * time.Minute, Transport: updateTransport()}
+}
+
+// updateTransport sends a GitHub token when the private repository needs one.
+// The token is read from OMEGA_UPDATE_TOKEN (or the GitHub Actions default);
+// without it a public repository still works, a private one 404s.
+func updateTransport() http.RoundTripper {
+	token := strings.TrimSpace(os.Getenv("OMEGA_UPDATE_TOKEN"))
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("GH_TOKEN"))
+	}
+	if token == "" {
+		return http.DefaultTransport
+	}
+	return &tokenTransport{base: http.DefaultTransport, token: token}
+}
+
+type tokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "token "+t.token)
+	return t.base.RoundTrip(clone)
 }
 
 // FetchManifest downloads and normalizes a manifest. url may point at a
@@ -101,6 +127,22 @@ func FetchManifest(ctx context.Context, client *http.Client, rawURL string, allo
 	}
 	if err := requireHTTPS(rawURL, "manifest"); err != nil {
 		return Manifest{}, err
+	}
+	// A private repository does not serve the browser download URL
+	// (releases/latest/download/...) anonymously, so the updater first asks
+	// the GitHub API for the release and fetches the manifest asset from it.
+	// A public repository needs no token and still works.
+	if apiURL, ok := githubLatestAssetURL(rawURL); ok {
+		if body, err := fetchGitHubAsset(ctx, client, apiURL); err == nil && len(body) > 0 {
+			var manifest Manifest
+			if json.Unmarshal(body, &manifest) == nil && manifest.Version != "" && len(manifest.Platforms) > 0 {
+				// The artifacts still download from the release page; only the
+				// manifest itself came through the API.
+				manifest.artifactBase = assetBase(rawURL)
+				manifest.Platforms = withArtifactBase(manifest.Platforms, manifest.artifactBase)
+				return manifest, nil
+			}
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -277,4 +319,66 @@ func CompareVersions(a, b string) int {
 		return -1
 	}
 	return 0
+}
+
+// githubLatestAssetURL maps a GitHub release download URL onto the API asset
+// URL of the same file, authenticating with the configured token.
+func githubLatestAssetURL(rawURL string) (string, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host != "github.com" {
+		return "", false
+	}
+	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	if len(parts) < 5 || parts[2] != "releases" || parts[3] != "latest" || parts[4] != "download" || len(parts) < 6 {
+		return "", false
+	}
+	return "https://api.github.com/repos/" + parts[0] + "/" + parts[1] + "/releases/latest", true
+}
+
+// fetchGitHubAsset downloads the named asset from a GitHub release through the
+// API (private repositories require the token on every request).
+func fetchGitHubAsset(ctx context.Context, client *http.Client, apiURL string) ([]byte, error) {
+	releaseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	releaseReq.Header.Set("Accept", "application/vnd.github+json")
+	releaseResp, err := client.Do(releaseReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = releaseResp.Body.Close() }()
+	if releaseResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("release request: HTTP %d", releaseResp.StatusCode)
+	}
+	var release struct {
+		Assets []struct {
+			Name string `json:"name"`
+			URL  string `json:"url"`
+		} `json:"assets"`
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(releaseResp.Body, 4<<20)).Decode(&release); err != nil {
+		return nil, err
+	}
+	for _, asset := range release.Assets {
+		if asset.Name != "latest.json" {
+			continue
+		}
+		assetReq, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		assetReq.Header.Set("Accept", "application/octet-stream")
+		assetResp, err := client.Do(assetReq)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = assetResp.Body.Close() }()
+		if assetResp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("asset request: HTTP %d", assetResp.StatusCode)
+		}
+		return io.ReadAll(io.LimitReader(assetResp.Body, 8<<20))
+	}
+	return nil, fmt.Errorf("latest.json asset not found in release %s", release.TagName)
 }
