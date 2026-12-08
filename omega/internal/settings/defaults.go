@@ -124,11 +124,15 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 					// disabled with the verified base URL, so turning it on is
 					// config set providers.families.<n>.enabled true plus
 					// exporting COARENA_AGENT_1, like every other family.
-					Prefix:        "COARENA",
-					DisplayName:   "Coarena",
+					Prefix:      "COARENA",
+					DisplayName: "Coarena",
+					// The OpenAI-compatible base is /api/v1: every client appends
+					// its own /chat/completions, which only exists under the
+					// version segment (the bare /api is the Anthropic SDK base
+					// and answers 404 to a chat route).
 					KeyPrefix:     "coa_",
-					BaseURL:       "https://coarena.ai/api",
-					ClientBaseURL: "https://coarena.ai/api",
+					BaseURL:       "https://coarena.ai/api/v1",
+					ClientBaseURL: "https://coarena.ai/api/v1",
 					WireAPI:       "responses",
 					HasPricing:    true,
 					// The catalog is paid; only a family-level "all" registers

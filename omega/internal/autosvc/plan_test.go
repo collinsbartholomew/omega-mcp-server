@@ -537,3 +537,41 @@ func TestComputePlanExcludesNotRouted(t *testing.T) {
 		t.Errorf("available = %v, want not-routed model excluded", got)
 	}
 }
+
+// A degraded cycle still admits models that probed healthy: the guard protects
+// the previous allowlist from a bad cycle, it must not let a working model
+// wait for a sibling's failure to clear.
+func TestComputePlanDegradedAdmitsNewOKModels(t *testing.T) {
+	now := time.Unix(0, 0)
+	prev := providerState(map[string]ModelState{
+		"m0": okModel(3, now.Add(-time.Hour)),
+		"m1": okModel(3, now.Add(-time.Hour)),
+		"m2": okModel(3, now.Add(-time.Hour)),
+		"m3": okModel(3, now.Add(-time.Hour)),
+		"m4": okModel(3, now.Add(-time.Hour)),
+		"m5": okModel(3, now.Add(-time.Hour)),
+	})
+	models := []string{"m0", "m1", "m2", "m3", "m4", "m5", "m6"}
+	update := computePlan(prev, models, map[string]Result{
+		"m0": ResultOK,
+		"m1": ResultTransient,
+		"m2": ResultTransient,
+		"m3": ResultTransient,
+		"m4": ResultTransient,
+		"m5": ResultTransient,
+		"m6": ResultOK, // newly added model, healthy
+	}, now)
+
+	if update.Apply {
+		t.Fatal("the degraded cycle must still refuse to replace the allowlist")
+	}
+	if !containsString(update.Available, "m6") {
+		t.Error("a healthy new model must be admitted despite the degraded cycle")
+	}
+	if len(update.Available) != 7 {
+		t.Errorf("available = %v", update.Available)
+	}
+	if !update.StateDirty {
+		t.Error("the probe schedule must still be persisted")
+	}
+}

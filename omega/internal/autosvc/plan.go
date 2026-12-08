@@ -304,11 +304,25 @@ func computePlanTimedWithErrors(prev ProviderState, models []string, results map
 			}
 			nonDefinitive := nextOKCount + deadCount
 			if nonDefinitive*2 < previousAvailable {
+				// The previous allowlist is protected from a bad cycle, but
+				// models that DID probe healthy are still added: withholding
+				// them hides a working model behind a sibling's failure until
+				// the next full cycle.
+				available := listedOK(prev, models)
+				for _, id := range models {
+					if results[id] != ResultOK {
+						continue
+					}
+					if containsString(available, id) {
+						continue
+					}
+					available = append(available, id)
+				}
 				return plan{
 					Apply:             false,
-					Reason:            fmt.Sprintf("degraded: %d of %d models probe OK; previous allowlist kept", nextOKCount, previousAvailable),
+					Reason:            fmt.Sprintf("degraded: %d of %d models probe OK; previous allowlist kept, %d new models admitted", nextOKCount, previousAvailable, len(available)-len(listedOK(prev, models))),
 					State:             backoffState(prev, results, now, recheck),
-					Available:         listedOK(prev, models),
+					Available:         available,
 					ObservedAvailable: successes,
 					PreviousAvailable: previousAvailable,
 					StateDirty:        len(results) > 0,
