@@ -1,0 +1,161 @@
+GO          ?= go
+GOFUMPT     ?= gofumpt
+VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo devel)
+COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE  ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS     = -s -w -X omega/internal/version.Version=$(VERSION) -X omega/internal/version.Commit=$(COMMIT) -X omega/internal/version.BuildDate=$(BUILD_DATE)
+BUILDDIR    ?= bin
+BINS        = media-mcp api worker auto-services
+
+# Installation layout. PREFIX follows the usual convention, DESTDIR is the
+# packaging staging directory and BINDIR the directory the binaries land in.
+PREFIX      ?= $(HOME)/.local
+BINDIR      ?= $(PREFIX)/bin
+DESTDIR     ?=
+INSTALL_DIR := $(DESTDIR)$(BINDIR)
+
+# The file primitives are plain POSIX tools (available on Linux, macOS and in
+# the Git Bash shell on Windows); they are variables so a platform without
+# them can be pointed at an alternative.
+MKDIR       ?= mkdir -p
+CP          ?= cp
+CHMOD       ?= chmod
+RM          ?= rm -f
+RMRF        ?= rm -rf
+TAR         ?= tar
+
+.PHONY: all fmt gofumpt gofumpt-check gofumpt-install vet test build clean install \
+        uninstall audit crossbuild dist zip-file $(BINS:%=$(BUILDDIR)/%)
+
+all: fmt vet test build
+
+fmt:
+	$(GO) fmt ./...
+
+# gofumpt is the stricter formatter CI and the pre-commit hooks enforce.
+# Install it with: go install mvdan.cc/gofumpt@latest
+
+gofumpt:
+	@files="$$($(GOFUMPT) -l . || true)"; \
+	if [ -n "$$files" ]; then $(GOFUMPT) -w $$files; fi
+
+gofumpt-check:
+	@files="$$($(GOFUMPT) -l . || true)"; \
+	if [ -n "$$files" ]; then \
+	  echo "$$files"; \
+	  $(GOFUMPT) -d $$files; \
+	  echo "gofumpt: the files above are not formatted (run: make gofumpt)"; \
+	  exit 1; \
+	fi
+
+gofumpt-install:
+	$(GO) install mvdan.cc/gofumpt@latest
+
+vet:
+	$(GO) vet ./...
+
+test:
+	$(GO) test -race -count=1 ./...
+
+build: $(BINS:%=$(BUILDDIR)/%)
+
+$(BUILDDIR):
+	$(MKDIR) $(BUILDDIR)
+
+$(BUILDDIR)/media-mcp: $(BUILDDIR)
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $@ ./cmd/media-mcp
+
+$(BUILDDIR)/api: $(BUILDDIR)
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $@ ./cmd/api
+
+$(BUILDDIR)/worker: $(BUILDDIR)
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $@ ./cmd/worker
+
+$(BUILDDIR)/auto-services: $(BUILDDIR)
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $@ ./cmd/auto-services
+
+# The install target only uses portable tools (mkdir, cp, chmod), so it works
+# the same on Linux, macOS and Windows (Git Bash / MSYS).
+install: build
+	$(MKDIR) "$(INSTALL_DIR)"
+	$(CP) $(BUILDDIR)/media-mcp "$(INSTALL_DIR)/omega-media-mcp"
+	$(CP) $(BUILDDIR)/api "$(INSTALL_DIR)/omega-api"
+	$(CP) $(BUILDDIR)/worker "$(INSTALL_DIR)/omega-worker"
+	$(CP) $(BUILDDIR)/auto-services "$(INSTALL_DIR)/omega-auto-services"
+	$(CHMOD) 0755 \
+	  "$(INSTALL_DIR)/omega-media-mcp" \
+	  "$(INSTALL_DIR)/omega-api" \
+	  "$(INSTALL_DIR)/omega-worker" \
+	  "$(INSTALL_DIR)/omega-auto-services"
+	@echo "installed into $(INSTALL_DIR)"
+
+uninstall:
+	$(RM) \
+	  "$(INSTALL_DIR)/omega-media-mcp" \
+	  "$(INSTALL_DIR)/omega-api" \
+	  "$(INSTALL_DIR)/omega-worker" \
+	  "$(INSTALL_DIR)/omega-auto-services"
+
+clean:
+	$(RMRF) $(BUILDDIR)
+
+
+# crossbuild proves the daemon is portable: every binary compiles for Linux,
+# macOS and Windows (amd64/arm64) with CGO disabled. Keep the SQLite driver
+# pure Go (modernc.org/sqlite) or this target breaks.
+crossbuild:
+	@for os in linux darwin windows; do \
+	  for arch in amd64 arm64; do \
+	    GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 $(GO) build ./... || exit 1; \
+	    echo "cross build $$os/$$arch ok"; \
+	  done; \
+	done
+	GOOS=windows CGO_ENABLED=0 $(GO) vet ./...
+	GOOS=darwin CGO_ENABLED=0 $(GO) vet ./...
+
+# dist builds signed-by-checksum release archives for every supported
+# platform (linux/darwin/windows x amd64/arm64), plus latest.json for the
+# self-updater. Output: dist/<version>/
+dist:
+	$(RMRF) dist
+	@version="$(VERSION)"; commit="$(COMMIT)"; date="$(BUILD_DATE)"; \
+	for os in linux darwin windows; do \
+	  for arch in amd64 arm64; do \
+	    out="dist/$$version"; name="omega-auto-services_$${version}_$${os}_$${arch}"; \
+	    mkdir -p "$$out"; \
+	    GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 $(GO) build -trimpath \
+	      -ldflags="-s -w -X omega/internal/version.Version=$$version -X omega/internal/version.Commit=$$commit -X omega/internal/version.BuildDate=$$date" \
+	      -o "$$out/$$name" ./cmd/auto-services || exit 1; \
+	    if [ "$$os" = "windows" ]; then \
+	      mv "$$out/$$name" "$$out/$$name.exe"; \
+	      ( cd "$$out" && $(MAKE) -f "$(CURDIR)/Makefile" --no-print-directory zip-file FILE="$$name.exe" ARCHIVE="$$name.zip" ) || exit 1; \
+	      $(RM) "$$out/$$name.exe"; \
+	    else \
+	      ( cd "$$out" && $(TAR) -czf "$$name.tar.gz" "$$name" ) || exit 1; \
+	      $(RM) "$$out/$$name"; \
+	    fi; \
+	  done; \
+	done
+	$(GO) run ./cmd/release-manifest -dir dist/$(VERSION) -version $(VERSION)
+	@echo "release artifacts:"; ls -1 dist/$(VERSION)
+
+# zip-file creates the archive ARCHIVE from FILE (both relative to the current
+# directory). It prefers the zip binary and falls back to python, which is
+# available on every developer machine and every CI runner.
+zip-file:
+	@set -e; \
+	if command -v zip >/dev/null 2>&1; then \
+	  zip -q "$(ARCHIVE)" "$(FILE)"; \
+	elif command -v python3 >/dev/null 2>&1; then \
+	  python3 -m zipfile -c "$(ARCHIVE)" "$(FILE)"; \
+	elif command -v python >/dev/null 2>&1; then \
+	  python -m zipfile -c "$(ARCHIVE)" "$(FILE)"; \
+	else \
+	  echo "no zip tool found: install zip or python" >&2; \
+	  exit 1; \
+	fi
+
+audit:
+	$(GO) vet ./...
+	@command -v govulncheck >/dev/null 2>&1 && govulncheck ./... || echo "govulncheck not installed; run: go install golang.org/x/vuln/cmd/govulncheck@latest"
+	$(GO) mod verify

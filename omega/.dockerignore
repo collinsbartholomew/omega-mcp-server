@@ -1,0 +1,12 @@
+.git
+.idea/
+.vscode/
+.DS_*
+*.swp
+*.swo
+*~
+.env
+*.log
+coverage.out
+dist/
+bin/

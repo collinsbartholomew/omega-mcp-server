@@ -1,0 +1,39 @@
+# Local machine state that must never enter the repository
+#
+# The agent session DB (99 MB) records full tool output, including any key that
+# was ever pasted into a prompt; the settings and state dirs hold real
+# credentials and machine-specific paths.
+.crush/
+crush.db
+crush.db-shm
+crush.db-wal
+.omega-config/
+.omega-state/
+.analysis/
+.pre-commit-cache/
+# Real credentials: the example files are the documented surface, everything
+# else is machine-local.
+.env
+.env.*
+!.env.example
+*.env.local
+# Config backups written by the daemon's writers and by manual edits; they can
+# contain live tokens from the version they replaced.
+*.bak
+*.bak2
+*.bak3
+*.restored
+# Build output
+bin/
+dist/
+coverage.out
+omega/media-mcp
+omega/omega-auto-services
+# Go workspace
+go.work
+# OS and editor noise
+.DS_Store
+*.swp
+Thumbs.db
+# Tool-generated per-project config (machine-local, no secrets but generated)
+.omega/

@@ -1,0 +1,504 @@
+openapi: 3.0.3
+info:
+  title: Omega Production API
+  description: |
+    Omega Production - AI media production platform HTTP API.
+    
+    Provides endpoints for model management, job submission, job status tracking,
+    and media asset operations. The MCP server (stdio transport) is the primary
+    interface for AI agents; this HTTP API serves dashboards and external clients.
+  version: 1.0.0
+  contact:
+    name: Omega Production Team
+    email: production@omega.example.com
+  license:
+    name: Proprietary
+    url: https://omega.example.com/license
+
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+  - url: https://api.omega.example.com
+    description: Production server
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      description: Returns the health status of the Omega Production API.
+      tags:
+        - System
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: healthy
+                  service:
+                    type: string
+                    example: omega-production
+
+  /models:
+    get:
+      summary: List available models
+      description: Returns all registered models with their capabilities, access status, and health information.
+      tags:
+        - Models
+      parameters:
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [image, video, audio, 3d]
+          description: Filter by model category
+        - name: approved
+          in: query
+          schema:
+            type: boolean
+          description: Only return production-approved models
+      responses:
+        "200":
+          description: List of models
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  models:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ModelEntry'
+
+  /jobs:
+    get:
+      summary: List jobs
+      description: Returns a list of generation jobs with optional filtering by status.
+      tags:
+        - Jobs
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, queued, running, completed, failed, cancelled]
+          description: Filter by job status
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+          description: Maximum number of jobs to return
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          description: Number of jobs to skip
+      responses:
+        "200":
+          description: List of jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Job'
+                  total:
+                    type: integer
+
+    post:
+      summary: Submit a generation job
+      description: Submits a new media generation job to the queue.
+      tags:
+        - Jobs
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitJobRequest'
+      responses:
+        "201":
+          description: Job submitted successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitJobResponse'
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /jobs/{job_id}:
+    get:
+      summary: Get job status
+      description: Returns the current status of a generation job.
+      tags:
+        - Jobs
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Job ID
+      responses:
+        "200":
+          description: Job status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      summary: Cancel a job
+      description: Cancels a running or pending generation job.
+      tags:
+        - Jobs
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Job ID
+      responses:
+        "200":
+          description: Job cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id:
+                    type: string
+                  status:
+                    type: string
+                    example: cancelled
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /jobs/{job_id}/retry:
+    post:
+      summary: Retry a failed job
+      description: Retries a failed generation job.
+      tags:
+        - Jobs
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Job ID
+      responses:
+        "200":
+          description: Job retried
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        "400":
+          description: Job cannot be retried
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /jobs/{job_id}/result:
+    get:
+      summary: Get job result
+      description: Returns the result of a completed generation job, including media asset reference.
+      tags:
+        - Jobs
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Job ID
+      responses:
+        "200":
+          description: Job result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResult'
+        "404":
+          description: Job not found or no result available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: "API Key"
+      description: NVIDIA API key or Omega Production API key
+
+  schemas:
+    ModelEntry:
+      type: object
+      properties:
+        id:
+          type: string
+          example: nvidia.flux.1-dev
+        provider:
+          type: string
+          example: nvidia
+        category:
+          type: string
+          enum: [image, video, audio, 3d]
+          example: image
+        capabilities:
+          type: array
+          items:
+            type: string
+          example: [text_to_image]
+        access:
+          $ref: '#/components/schemas/AccessInfo'
+        endpoint:
+          $ref: '#/components/schemas/EndpointInfo'
+        limits:
+          $ref: '#/components/schemas/ModelLimits'
+        output:
+          $ref: '#/components/schemas/OutputInfo'
+        production:
+          $ref: '#/components/schemas/ProductionInfo'
+        health:
+          $ref: '#/components/schemas/HealthInfo'
+
+    AccessInfo:
+      type: object
+      properties:
+        type:
+          type: string
+          example: hosted
+        verification:
+          type: string
+          example: pending
+        account_status:
+          type: string
+          example: unverified
+
+    EndpointInfo:
+      type: object
+      properties:
+        base_url:
+          type: string
+          example: https://ai.api.nvidia.com
+        path:
+          type: string
+          example: /v1/genai/black-forest-labs/flux.1-dev
+        method:
+          type: string
+          example: POST
+        auth_type:
+          type: string
+          example: bearer
+
+    ModelLimits:
+      type: object
+      properties:
+        max_resolution:
+          type: string
+          example: "1440x1440"
+        max_duration_sec:
+          type: integer
+          example: 10
+        requires_reference_image:
+          type: boolean
+          example: false
+        asynchronous:
+          type: boolean
+          example: false
+        rate_limit_rpm:
+          type: integer
+          example: 60
+
+    OutputInfo:
+      type: object
+      properties:
+        media_type:
+          type: string
+          example: image/png
+        file_extensions:
+          type: array
+          items:
+            type: string
+          example: [png]
+
+    ProductionInfo:
+      type: object
+      properties:
+        approved:
+          type: boolean
+          example: false
+        commercial_use:
+          type: boolean
+          example: false
+        licensing_notes:
+          type: string
+          example: NVIDIA trial endpoint - evaluation only
+
+    HealthInfo:
+      type: object
+      properties:
+        is_healthy:
+          type: boolean
+          example: false
+        consecutive_failures:
+          type: integer
+          example: 0
+        known_errors:
+          type: array
+          items:
+            type: string
+          example: []
+
+    Job:
+      type: object
+      properties:
+        id:
+          type: string
+          example: job_12345
+        model_id:
+          type: string
+          example: nvidia.flux.1-dev
+        category:
+          type: string
+          enum: [image, video, audio, 3d]
+          example: image
+        status:
+          type: string
+          enum: [pending, queued, running, completed, failed, cancelled]
+          example: running
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        retry_count:
+          type: integer
+          example: 0
+        max_retries:
+          type: integer
+          example: 3
+        error:
+          type: string
+          nullable: true
+
+    SubmitJobRequest:
+      type: object
+      required:
+        - model_id
+        - prompt
+      properties:
+        model_id:
+          type: string
+          example: nvidia.flux.1-dev
+        prompt:
+          type: string
+          example: A cinematic shot of a boy in a ruined settlement at night
+        params:
+          type: object
+          description: Model-specific parameters
+          example:
+            width: 1024
+            height: 1024
+
+    SubmitJobResponse:
+      type: object
+      properties:
+        job_id:
+          type: string
+        status:
+          type: string
+          example: pending
+
+    JobResult:
+      type: object
+      properties:
+        job_id:
+          type: string
+        status:
+          type: string
+        asset_ref:
+          type: string
+          nullable: true
+        media_type:
+          type: string
+          nullable: true
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: Invalid model ID
+
+tags:
+  - name: System
+    description: System health and status
+  - name: Models
+    description: Model registry and availability
+  - name: Jobs
+    description: Job submission and management

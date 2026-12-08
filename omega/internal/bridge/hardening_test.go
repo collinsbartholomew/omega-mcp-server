@@ -1,0 +1,568 @@
+package bridge
+
+// Production-hardening tests: SSE passthrough flushing, rotation on every
+// rate-limit status class, Retry-After propagation, request body limits,
+// multi-source auth, catalog resilience and concurrent rotation.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestSSEPassthroughFlushesEveryChunk proves the client receives the first SSE
+// chunk before the upstream handler finishes: the upstream writes a chunk,
+// flushes, sleeps, then finishes. A buffering bridge would deliver everything
+// only after the sleep.
+func TestSSEPassthroughFlushesEveryChunk(t *testing.T) {
+	firstSent := make(chan time.Time, 1)
+	handlerDone := make(chan time.Time, 1)
+	upstream := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		firstSent <- time.Now()
+		time.Sleep(400 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n")
+		handlerDone <- time.Now()
+	})
+	s := newBridge(t, t.TempDir(), Account{ID: "thsesa", Family: "thsesa", BaseURL: upstream.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "thsesa/a:free", Family: "thsesa", Model: "a:free", Free: true}})
+
+	bridgeServer := httptest.NewServer(s.Handler())
+	t.Cleanup(bridgeServer.Close)
+
+	request, err := http.NewRequest(http.MethodPost, bridgeServer.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"thsesa/a:free","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Errorf("X-Accel-Buffering = %q, want no", resp.Header.Get("X-Accel-Buffering"))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	firstAt := time.Time{}
+	chunks := 0
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, "first") {
+			firstAt = time.Now()
+			chunks++
+			break
+		}
+	}
+	if firstAt.IsZero() {
+		t.Fatal("first chunk never arrived")
+	}
+	sent := <-firstSent
+	done := <-handlerDone
+	// Drain the rest so the handler can finish.
+	go func() {
+		for scanner.Scan() {
+		}
+	}()
+	if firstAt.After(done) {
+		t.Fatalf("first chunk arrived after the upstream handler finished (buffering): first=%v done=%v", firstAt, done)
+	}
+	if firstAt.Before(sent.Add(-50 * time.Millisecond)) {
+		t.Fatalf("implausible timing: first=%v sent=%v", firstAt, sent)
+	}
+	_ = chunks
+}
+
+// TestSSEDetectedFromUpstreamContentType covers a client that did not ask for
+// streaming but an upstream that answers text/event-stream anyway.
+func TestSSEDetectedFromUpstreamContentType(t *testing.T) {
+	upstream := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: one\n\n")
+		time.Sleep(150 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: two\n\n")
+	})
+	s := newBridge(t, t.TempDir(), Account{ID: "thses", Family: "thses", BaseURL: upstream.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "tokenharbor/a", Family: "thses", Model: "a", Free: true}})
+	bridgeServer := httptest.NewServer(s.Handler())
+	t.Cleanup(bridgeServer.Close)
+
+	request, _ := http.NewRequest(http.MethodPost, bridgeServer.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"tokenharbor/a","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Errorf("X-Accel-Buffering = %q, want no (upstream SSE must disable buffering)", resp.Header.Get("X-Accel-Buffering"))
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "data: two") {
+		t.Fatalf("stream truncated: %q", string(body))
+	}
+}
+
+// TestRotateOnPaymentRequiredAndServerError verifies 402 and 5xx rotate to the
+// next account while 400/404 pass through without rotating.
+func TestRotateOnPaymentRequiredAndServerError(t *testing.T) {
+	for i, status := range []int{http.StatusPaymentRequired, http.StatusInternalServerError, http.StatusBadGateway} {
+		stateDir := t.TempDir()
+		var used atomic.Int64
+		first := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+			used.Add(1)
+			w.WriteHeader(status)
+		})
+		second := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+		})
+		// Unique account ids per iteration: modelCooldowns is a package-global
+		// keyed by account id, so reusing ids would leak cooldowns across runs.
+		firstID, secondID := fmt.Sprintf("throt%d", i), fmt.Sprintf("throt%db", i)
+		s := newBridge(t, stateDir,
+			Account{ID: firstID, Family: "throt", BaseURL: first.URL, Key: "k1"},
+			Account{ID: secondID, Family: "throt", BaseURL: second.URL, Key: "k2"})
+		s.SetCatalog([]CatalogEntry{{ID: "throt/a:free", Family: "throt", Model: "a:free", Free: true}})
+
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"throt/a:free","messages":[{"role":"user","content":"hi"}]}`))
+		request.Header.Set("Authorization", "Bearer tok")
+		s.Handler().ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status %d: status=%d body=%s", status, recorder.Code, recorder.Body.String())
+		}
+		if used.Load() != 1 {
+			t.Fatalf("status %d: first account used %d times, want 1 (rotate on failure)", status, used.Load())
+		}
+		if eligible := s.eligible("throt", "a:free", true); len(eligible) != 1 || eligible[0].account.ID != secondID {
+			t.Fatalf("status %d: failed account not cooling down: %+v", status, eligible)
+		}
+	}
+}
+
+// TestClientErrorsDoNotRotate verifies 400/404 pass through untouched: no
+// rotation to another account and no cooldown on the account.
+func TestClientErrorsDoNotRotate(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+		var used atomic.Int64
+		only := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+			used.Add(1)
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":"bad request"}`)
+		})
+		other := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+			otherUsed.Add(1)
+		})
+		s := newBridge(t, t.TempDir(),
+			Account{ID: "thcli", Family: "thcli", BaseURL: only.URL, Key: "k1"},
+			Account{ID: "thcli2", Family: "thcli", BaseURL: other.URL, Key: "k2"})
+		s.SetCatalog([]CatalogEntry{{ID: "thcli/a:free", Family: "thcli", Model: "a:free", Free: true}})
+
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"thcli/a:free","messages":[{"role":"user","content":"hi"}]}`))
+		request.Header.Set("Authorization", "Bearer tok")
+		s.Handler().ServeHTTP(recorder, request)
+		if recorder.Code != status {
+			t.Fatalf("status %d passthrough: got %d", status, recorder.Code)
+		}
+		if used.Load() != 1 || otherUsed.Load() != 0 {
+			t.Fatalf("client error rotated accounts: used=%d other=%d", used.Load(), otherUsed.Load())
+		}
+		if eligible := s.eligible("thcli", "a:free", true); len(eligible) != 2 {
+			t.Fatalf("client error cooled the account down: %+v", eligible)
+		}
+	}
+}
+
+var otherUsed atomic.Int64
+
+// TestRetryAfterCarriedToClient verifies the maximum Retry-After across failed
+// upstream responses is emitted on the bridge's 429 for both surfaces.
+func TestRetryAfterCarriedToClient(t *testing.T) {
+	first := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	second := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "12")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	s := newBridge(t, t.TempDir(),
+		Account{ID: "thraf", Family: "thraf", BaseURL: first.URL, Key: "k1"},
+		Account{ID: "thraf2", Family: "thraf", BaseURL: second.URL, Key: "k2"})
+	s.SetCatalog([]CatalogEntry{{ID: "thraf/a:free", Family: "thraf", Model: "a:free", Free: true}})
+
+	// OpenAI surface: both accounts rate-limit, so every account is benched and
+	// the request falls through to LimitExhausted with the max Retry-After.
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"thraf/a:free","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("openai status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "12" {
+		t.Fatalf("openai Retry-After = %q, want 12 (max across upstreams)", got)
+	}
+
+	// Gemini surface: the earlier 429s benched both accounts for a:free, so
+	// clear the cooldowns first. The same LimitExhausted Retry-After must
+	// surface on this endpoint too.
+	modelCooldowns.Range(func(key, _ any) bool {
+		modelCooldowns.Delete(key)
+		return true
+	})
+	for _, accounts := range s.accounts {
+		for _, account := range accounts {
+			account.cooldownUntil.Store(0)
+		}
+	}
+	recorder = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPost, "/v1beta/models/thraf/a:free:generateContent",
+		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	request.Header.Set("x-goog-api-key", "tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("gemini status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "12" {
+		t.Fatalf("gemini Retry-After = %q, want 12", got)
+	}
+	var response map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response["error"].(map[string]any)["status"] != "RESOURCE_EXHAUSTED" {
+		t.Fatalf("gemini error envelope = %v", response)
+	}
+}
+
+// TestChatBodyTooLargeReturns413 verifies the OpenAI surface answers 413 for an
+// oversized body instead of decoding a truncated one.
+func TestChatBodyTooLargeReturns413(t *testing.T) {
+	var hit atomic.Bool
+	upstream := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		hit.Store(true)
+	})
+	s := newBridge(t, t.TempDir(), Account{ID: "th413", Family: "th413", BaseURL: upstream.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "th413/a:free", Family: "th413", Model: "a:free", Free: true}})
+
+	oversized := `{"model":"th413/a:free","messages":[{"role":"user","content":"` +
+		strings.Repeat("x", int(maxRequestBodyBytes)) + `"}]}`
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(oversized))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", recorder.Code)
+	}
+	if hit.Load() {
+		t.Fatal("oversized body reached the upstream")
+	}
+}
+
+// TestAuthAcceptsAnyMatchingCredential verifies every credential source is
+// checked, not just the first non-empty one.
+func TestAuthAcceptsAnyMatchingCredential(t *testing.T) {
+	s := newBridge(t, t.TempDir(), Account{ID: "tokenharbor", Family: "tokenharbor", BaseURL: "http://127.0.0.1:1", Key: "k"})
+	handler := s.Handler()
+
+	cases := []struct {
+		name   string
+		setter func(r *http.Request)
+		want   int
+	}{
+		{"wrong bearer plus matching x-goog-api-key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer wrong")
+			r.Header.Set("x-goog-api-key", "tok")
+		}, http.StatusOK},
+		{"wrong bearer plus matching query key", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer wrong")
+			r.URL.RawQuery = "key=tok"
+		}, http.StatusOK},
+		{"wrong x-goog-api-key plus matching bearer", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer tok")
+			r.Header.Set("x-goog-api-key", "wrong")
+		}, http.StatusOK},
+		{"all wrong", func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer wrong")
+			r.Header.Set("x-goog-api-key", "wrong")
+			r.URL.RawQuery = "key=wrong"
+		}, http.StatusUnauthorized},
+		{"no credentials", func(r *http.Request) {}, http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		tc.setter(request)
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != tc.want {
+			t.Fatalf("%s: status = %d, want %d", tc.name, recorder.Code, tc.want)
+		}
+	}
+}
+
+// TestRunRefusesEmptyToken verifies the bridge refuses to start unauthenticated
+// unless AllowAnonymous is explicitly set.
+func TestRunRefusesEmptyToken(t *testing.T) {
+	s := New(Config{Bind: "127.0.0.1", Port: 0, AuthToken: "", Logger: discard()})
+	err := s.Run(context.Background())
+	if err == nil {
+		t.Fatal("expected Run to refuse an empty auth token")
+	}
+	if !strings.Contains(err.Error(), "auth token") {
+		t.Fatalf("error = %v", err)
+	}
+
+	// Explicit AllowAnonymous is allowed to start (and must stop cleanly).
+	allowed := New(Config{Bind: "127.0.0.1", Port: 0, AuthToken: "", AllowAnonymous: true, Logger: discard()})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- allowed.Run(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("anonymous run failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("anonymous run did not stop")
+	}
+}
+
+// TestRefreshCatalogKeepsPreviousOnFailure verifies a failed /models fetch keeps
+// the previously served catalog instead of clearing it.
+func TestRefreshCatalogKeepsPreviousOnFailure(t *testing.T) {
+	var fail atomic.Bool
+	server := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":"a:free","context_length":1000}]}`)
+	})
+	stateDir := t.TempDir()
+	s := newBridge(t, stateDir, Account{ID: "tokenharbor", Family: "tokenharbor", BaseURL: server.URL, Key: "k", FreeSuffix: true})
+	writeState(t, stateDir, "tokenharbor", map[string]any{"tier": "free"}, nil)
+
+	if err := s.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Catalog()); got != 1 {
+		t.Fatalf("initial catalog = %d models", got)
+	}
+
+	fail.Store(true)
+	if err := s.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	catalog := s.Catalog()
+	if len(catalog) != 1 || catalog[0].Model != "a:free" {
+		t.Fatalf("failed fetch cleared the catalog: %+v", catalog)
+	}
+}
+
+// TestRefreshCatalogRespectsModelsEnabled verifies the models_enabled gate uses
+// the same rules as tier eligibility.
+func TestRefreshCatalogRespectsModelsEnabled(t *testing.T) {
+	server := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"a:free","context_length":1000}]}`)
+	})
+	stateDir := t.TempDir()
+	s := newBridge(t, stateDir, Account{ID: "tokenharbor", Family: "tokenharbor", BaseURL: server.URL, Key: "k", FreeSuffix: true})
+
+	writeState(t, stateDir, "tokenharbor", map[string]any{"tier": "free", "models_enabled": false, "models_enabled_known": true}, nil)
+	if err := s.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Catalog()); got != 0 {
+		t.Fatalf("models_enabled=false served %d models", got)
+	}
+
+	// Unknown flag (not known) must not gate anything.
+	writeState(t, stateDir, "tokenharbor", map[string]any{"tier": "free", "models_enabled": false}, nil)
+	if err := s.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Catalog()); got != 1 {
+		t.Fatalf("unknown models_enabled served %d models, want 1", got)
+	}
+
+	writeState(t, stateDir, "tokenharbor", map[string]any{"tier": "free", "models_enabled": true, "models_enabled_known": true}, nil)
+	if err := s.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.Catalog()); got != 1 {
+		t.Fatalf("models_enabled=true served %d models, want 1", got)
+	}
+
+	// eligible() must gate the same way.
+	s2 := newBridge(t, stateDir, Account{ID: "tokenharbor", Family: "tokenharbor", BaseURL: server.URL, Key: "k", FreeSuffix: true})
+	writeState(t, stateDir, "tokenharbor", map[string]any{"tier": "free", "models_enabled": false, "models_enabled_known": true}, nil)
+	if eligible := s2.eligible("tokenharbor", "a:free", true); len(eligible) != 0 {
+		t.Fatalf("eligible ignored models_enabled=false: %+v", eligible)
+	}
+}
+
+// TestNonStreamUpstreamTimeout verifies non-streaming upstream calls are
+// bounded (shortened timeout for the test) while streaming calls carry no total
+// deadline and outlive it.
+func TestNonStreamUpstreamTimeout(t *testing.T) {
+	original := nonStreamUpstreamTimeout
+	nonStreamUpstreamTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { nonStreamUpstreamTimeout = original })
+
+	// Non-streaming: the 500ms upstream response must exceed the 50ms budget.
+	blocking := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"late"}}]}`)
+	})
+	s := newBridge(t, t.TempDir(),
+		Account{ID: "thto", Family: "thto", BaseURL: blocking.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "thto/a:free", Family: "thto", Model: "a:free", Free: true}})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"thto/a:free","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("non-stream status = %d, want 503 (context deadline), body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	// Streaming: the same slow upstream must succeed, proving no total deadline.
+	resetCooldowns()
+	streaming := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		time.Sleep(300 * time.Millisecond) // far beyond the shortened budget
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n")
+	})
+	s2 := newBridge(t, t.TempDir(),
+		Account{ID: "thto2", Family: "thto2", BaseURL: streaming.URL, Key: "k"})
+	s2.SetCatalog([]CatalogEntry{{ID: "thto2/a:free", Family: "thto2", Model: "a:free", Free: true}})
+
+	recorder = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"thto2/a:free","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s2.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "late") {
+		t.Fatalf("stream status = %d body=%s (streaming must not inherit the non-stream deadline)", recorder.Code, recorder.Body.String())
+	}
+}
+
+// TestConcurrentRotation exercises 50 goroutines against 2 accounts where the
+// first always rate-limits: every request must rotate to the healthy account
+// and succeed. Run with -race.
+func TestConcurrentRotation(t *testing.T) {
+	resetCooldowns()
+	var firstHits, secondHits atomic.Int64
+	first := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		firstHits.Add(1)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	second := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		secondHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	})
+	s := newBridge(t, t.TempDir(),
+		Account{ID: "thcon", Family: "thcon", BaseURL: first.URL, Key: "k1"},
+		Account{ID: "thcon2", Family: "thcon", BaseURL: second.URL, Key: "k2"})
+	s.SetCatalog([]CatalogEntry{{ID: "thcon/a:free", Family: "thcon", Model: "a:free", Free: true}})
+
+	const workers = 50
+	handler := s.Handler()
+	var wg sync.WaitGroup
+	failures := make([]string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(fmt.Sprintf(`{"model":"thcon/a:free","messages":[{"role":"user","content":"hi %d"}]}`, i)))
+			request.Header.Set("Authorization", "Bearer tok")
+			handler.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "ok") {
+				failures[i] = strconv.Itoa(recorder.Code) + ": " + recorder.Body.String()
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i, failure := range failures {
+		if failure != "" {
+			t.Fatalf("worker %d failed: %s", i, failure)
+		}
+	}
+	if secondHits.Load() != workers {
+		t.Fatalf("healthy account served %d requests, want %d", secondHits.Load(), workers)
+	}
+	if firstHits.Load() == 0 {
+		t.Fatal("rate-limited account was never tried")
+	}
+	if eligible := s.eligible("thcon", "a:free", true); len(eligible) != 1 || eligible[0].account.ID != "thcon2" {
+		t.Fatalf("cooldown not applied after concurrent rotation: %+v", eligible)
+	}
+}
+
+// TestRetryAfterFromHTTPDate covers the HTTP-date form of the header.
+func TestRetryAfterFromHTTPDate(t *testing.T) {
+	resp := &http.Response{Header: http.Header{}}
+	resp.Header.Set("Retry-After", time.Now().Add(30*time.Second).UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"))
+	if got := retryAfterFrom(resp); got <= 0 || got > 31*time.Second {
+		t.Fatalf("retryAfterFrom(http-date) = %v", got)
+	}
+	resp.Header.Set("Retry-After", "")
+	if got := retryAfterFrom(resp); got != 0 {
+		t.Fatalf("empty Retry-After = %v", got)
+	}
+}
+
+// TestLargeBodyWithinLimitStillWorks guards against over-eager 413s.
+func TestLargeBodyWithinLimitStillWorks(t *testing.T) {
+	upstream := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if len(body) == 0 {
+			t.Error("empty body reached upstream")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	})
+	s := newBridge(t, t.TempDir(), Account{ID: "thbig", Family: "thbig", BaseURL: upstream.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "thbig/a:free", Family: "thbig", Model: "a:free", Free: true}})
+
+	big := `{"model":"thbig/a:free","messages":[{"role":"user","content":"` +
+		strings.Repeat("x", 4<<20) + `"}]}`
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(big)))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("4MiB body rejected: status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}

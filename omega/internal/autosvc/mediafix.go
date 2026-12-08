@@ -1,0 +1,932 @@
+package autosvc
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// sqliteDSN builds the DSN for the pure-Go SQLite driver (modernc.org/sqlite):
+// WAL journaling plus a busy timeout so a concurrent Crush write makes the
+// fixer wait instead of failing. The driver is CGO-free on purpose, so the
+// binary cross-compiles and runs on Linux, macOS and Windows without a C
+// toolchain.
+func sqliteDSN(path string, busyTimeoutMs int) string {
+	// A URI contains the path, so ?, # and % inside a file name would truncate
+	// or corrupt it; escape them before building the DSN.
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(path)
+	return "file:" + escaped + "?_pragma=busy_timeout(" + strconv.Itoa(busyTimeoutMs) + ")&_pragma=journal_mode(WAL)"
+}
+
+// MediaFixConfig controls the session media-fixer that prevents 422
+// "content safety screening" errors from NVIDIA NIM by stripping base64
+// images from Crush session history before they accumulate past the threshold.
+type MediaFixConfig struct {
+	Enabled    bool
+	Keep       int           // images to keep per session (most recent)
+	Threshold  int           // strip when a session has this many images
+	Interval   time.Duration // poll interval for the daemon ticker
+	DBRoots    []string      // extra directories to search for crush.db
+	MaxDBBytes int64         // skip databases larger than this (0 = no limit)
+	// SanitizeControls strips NUL and other C0 control bytes from message
+	// parts: one such byte makes the provider reject the entire request with
+	// 422 "input rejected by content safety screening", which kills every
+	// later turn of the session.
+	SanitizeControls bool
+}
+
+func defaultMediaFixConfig() MediaFixConfig {
+	return MediaFixConfig{
+		Enabled:   true,
+		Keep:      1,
+		Threshold: 2, // strip when a session has 2+ images in history (422 triggers ~10-15)
+		Interval:  60 * time.Second,
+	}
+}
+
+// imageRef identifies one base64 media blob inside a message parts array.
+type imageRef struct {
+	partIndex int
+	kind      string // "tool_result" | "tool_result_nested" | "binary"
+	size      int
+}
+
+func mediaTypePrefix(mime string) bool {
+	return strings.HasPrefix(mime, "image/") || strings.HasPrefix(mime, "audio/") || strings.HasPrefix(mime, "video/")
+}
+
+// stripMediaFromParts removes base64 media from a JSON parts array, keeping
+// only the most recent `keep` images per message. Returns the modified JSON,
+// bytes removed, and whether any media was present.
+func stripMediaFromParts(partsJSON string, keep int) (string, int, bool) {
+	var parts []map[string]any
+	if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+		return partsJSON, 0, false
+	}
+
+	var refs []imageRef
+	for idx, part := range parts {
+		ptype, _ := part["type"].(string)
+		data, _ := part["data"].(map[string]any)
+		if data == nil {
+			continue
+		}
+
+		switch ptype {
+		case "tool_result":
+			if inner, ok := data["data"].(string); ok && len(inner) > 500 && isBase64Media(inner) {
+				refs = append(refs, imageRef{partIndex: idx, kind: "tool_result", size: len(inner)})
+			} else if innerMap, ok := data["data"].(map[string]any); ok {
+				if b64, ok := innerMap["Data"].(string); ok && len(b64) > 500 && isBase64Media(b64) {
+					refs = append(refs, imageRef{partIndex: idx, kind: "tool_result_nested", size: len(b64)})
+				}
+			}
+		case "binary":
+			mime, _ := data["MIMEType"].(string)
+			b64, _ := data["Data"].(string)
+			if mediaTypePrefix(mime) && len(b64) > 500 {
+				refs = append(refs, imageRef{partIndex: idx, kind: "binary", size: len(b64)})
+			}
+		}
+	}
+
+	hadMedia := len(refs) > 0
+	toStrip := refs
+	if keep >= 0 && len(refs) > keep {
+		toStrip = refs[:len(refs)-keep]
+	} else {
+		return partsJSON, 0, hadMedia
+	}
+
+	removed := 0
+	for _, ref := range toStrip {
+		data, _ := parts[ref.partIndex]["data"].(map[string]any)
+		if data == nil {
+			continue
+		}
+		switch ref.kind {
+		case "tool_result":
+			data["data"] = ""
+		case "tool_result_nested":
+			if inner, ok := data["data"].(map[string]any); ok {
+				inner["Data"] = ""
+			}
+		case "binary":
+			data["Data"] = ""
+		}
+		removed += ref.size
+	}
+
+	out, err := json.Marshal(parts)
+	if err != nil {
+		return partsJSON, 0, hadMedia
+	}
+	return string(out), removed, hadMedia
+}
+
+// isBase64Media reports whether a string is a base64-encoded image, audio or
+// video payload. The first bytes must decode to a known container signature, so
+// a long non-media blob (a text tool result, a generic "AAAA..." string, a log
+// dump) is never mistaken for media and blanked.
+func isBase64Media(s string) bool {
+	head := s
+	if len(head) > 8192 {
+		head = head[:8192]
+	}
+	var compact strings.Builder
+	compact.Grow(len(head))
+	for _, r := range head {
+		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
+			continue
+		}
+		compact.WriteRune(r)
+	}
+	trimmed := strings.TrimRight(compact.String(), "=")
+	decoded, err := base64.RawStdEncoding.DecodeString(trimmed)
+	if err != nil || len(decoded) < 12 {
+		return false
+	}
+	switch {
+	case bytes.HasPrefix(decoded, []byte{0x89, 'P', 'N', 'G'}): // PNG
+		return true
+	case bytes.HasPrefix(decoded, []byte{0xFF, 0xD8, 0xFF}): // JPEG
+		return true
+	case bytes.HasPrefix(decoded, []byte("GIF8")): // GIF
+		return true
+	case bytes.HasPrefix(decoded, []byte("RIFF")) && (string(decoded[8:12]) == "WAVE" || string(decoded[8:12]) == "WEBP"):
+		return true
+	case string(decoded[4:8]) == "ftyp": // MP4/MOV
+		return true
+	case bytes.HasPrefix(decoded, []byte{0x1A, 0x45, 0xDF, 0xA3}): // WebM
+		return true
+	}
+	return false
+}
+
+// mediaSlot locates one base64 media blob inside a message parts array.
+type mediaSlot struct {
+	partIndex int
+	kind      string // "tool_result" | "tool_result_nested" | "binary"
+	size      int
+}
+
+// plannedImage ties a media blob to the message that contains it.
+type plannedImage struct {
+	msgID string
+	slot  mediaSlot
+}
+
+// sessionPlan describes every media blob of one session, in message order. It
+// stores locations only, never payloads, so its memory cost does not depend on
+// the size of the images.
+type sessionPlan struct {
+	images        []plannedImage
+	mediaMessages int
+	// sessionID is the session the plan covers, used by the post-write
+	// verification pass.
+	sessionID string
+}
+
+// mediaCandidatePredicate matches messages that may carry base64 media. It
+// follows the same structure the detection uses, so ordinary text that
+// happens to mention a base64 prefix is not pulled into the scan.
+const mediaCandidatePredicate = `(parts LIKE '%"MIMEType":"image/%' OR parts LIKE '%"MIMEType":"audio/%' OR parts LIKE '%"MIMEType":"video/%' OR parts LIKE '%"data":"iVBOR%' OR parts LIKE '%"data":"/9j/%' OR parts LIKE '%"data":"R0lGOD%' OR parts LIKE '%"data":"UklGR%' OR parts LIKE '%"Data":"iVBOR%' OR parts LIKE '%"Data":"/9j/%' OR parts LIKE '%"Data":"R0lGOD%' OR parts LIKE '%"Data":"UklGR%')`
+
+// findMediaSlots returns the media blobs inside one message parts array.
+func findMediaSlots(partsJSON string) []mediaSlot {
+	var parts []map[string]any
+	if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+		return nil
+	}
+	var slots []mediaSlot
+	for idx, part := range parts {
+		ptype, _ := part["type"].(string)
+		data, _ := part["data"].(map[string]any)
+		if data == nil {
+			continue
+		}
+		switch ptype {
+		case "tool_result":
+			if inner, ok := data["data"].(string); ok && len(inner) > 500 && isBase64Media(inner) {
+				slots = append(slots, mediaSlot{partIndex: idx, kind: "tool_result", size: len(inner)})
+			} else if innerMap, ok := data["data"].(map[string]any); ok {
+				if b64, ok := innerMap["Data"].(string); ok && len(b64) > 500 {
+					slots = append(slots, mediaSlot{partIndex: idx, kind: "tool_result_nested", size: len(b64)})
+				}
+			}
+		case "binary":
+			mime, _ := data["MIMEType"].(string)
+			b64, _ := data["Data"].(string)
+			if mediaTypePrefix(mime) && len(b64) > 500 {
+				slots = append(slots, mediaSlot{partIndex: idx, kind: "binary", size: len(b64)})
+			}
+		}
+	}
+	return slots
+}
+
+// planSessionImages streams the messages of one session and records where the
+// media blobs live. Only one message is held in memory at a time, so the peak
+// memory is bound by the largest single message, not by the session size.
+func planSessionImages(db *sql.DB, sessionID string) (sessionPlan, error) {
+	plan := sessionPlan{sessionID: sessionID}
+	rows, err := db.Query(
+		"SELECT id, parts FROM messages WHERE session_id = ? AND "+mediaCandidatePredicate+
+			" ORDER BY created_at ASC, id ASC", sessionID)
+	if err != nil {
+		return plan, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var parts string
+		if err := rows.Scan(&id, &parts); err != nil {
+			continue
+		}
+		slots := findMediaSlots(parts)
+		parts = ""
+		if len(slots) == 0 {
+			continue
+		}
+		plan.mediaMessages++
+		for _, slot := range slots {
+			plan.images = append(plan.images, plannedImage{msgID: id, slot: slot})
+		}
+	}
+	return plan, rows.Err()
+}
+
+// applySessionPlan blanks every media blob except the most recent `keep` ones.
+// Messages are read and rewritten one at a time.
+func applySessionPlan(db *sql.DB, plan sessionPlan, keep int) (int, int, error) {
+	if len(plan.images) == 0 {
+		return 0, 0, nil
+	}
+	toStrip := plan.images
+	switch {
+	case keep == 0:
+	case len(plan.images) > keep:
+		toStrip = plan.images[:len(plan.images)-keep]
+	default:
+		return 0, 0, nil // keep >= len(plan.images): nothing to strip
+	}
+
+	type messageWork struct {
+		id    string
+		slots []mediaSlot
+		// rawParts is the exact JSON the row held when it was read; the UPDATE
+		// uses it as a compare-and-swap guard so a live session that writes between
+		// the read and the write is never reverted.
+		rawParts string
+	}
+	work := make([]messageWork, 0, len(toStrip))
+	index := make(map[string]int, len(toStrip))
+	for _, image := range toStrip {
+		if at, ok := index[image.msgID]; ok {
+			work[at].slots = append(work[at].slots, image.slot)
+			continue
+		}
+		index[image.msgID] = len(work)
+		work = append(work, messageWork{id: image.msgID, slots: []mediaSlot{image.slot}})
+	}
+
+	updated, removed := 0, 0
+	skipped := 0
+	for _, item := range work {
+		var partsJSON string
+		if err := db.QueryRow("SELECT parts FROM messages WHERE id = ?", item.id).Scan(&partsJSON); err != nil {
+			return updated, removed, err
+		}
+		item.rawParts = partsJSON
+		var parts []map[string]any
+		if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+			continue
+		}
+		changed := false
+		for _, slot := range item.slots {
+			if slot.partIndex >= len(parts) {
+				continue
+			}
+			data, _ := parts[slot.partIndex]["data"].(map[string]any)
+			if data == nil {
+				continue
+			}
+			switch slot.kind {
+			case "tool_result":
+				if value, ok := data["data"].(string); ok && value != "" {
+					data["data"] = ""
+					changed = true
+					removed += len(value)
+				}
+			case "tool_result_nested":
+				if inner, ok := data["data"].(map[string]any); ok {
+					if value, ok := inner["Data"].(string); ok && value != "" {
+						inner["Data"] = ""
+						changed = true
+						removed += len(value)
+					}
+				}
+			case "binary":
+				if value, ok := data["Data"].(string); ok && value != "" {
+					data["Data"] = ""
+					changed = true
+					removed += len(value)
+				}
+			}
+		}
+		if !changed {
+			continue
+		}
+		out, err := json.Marshal(parts)
+		if err != nil {
+			continue
+		}
+		// Compare-and-swap: only the process that last wrote the message may
+		// rewrite it. A session streaming an assistant message between the
+		// SELECT above and this UPDATE keeps its content instead of being
+		// silently reverted.
+		result, err := db.Exec("UPDATE messages SET parts = ? WHERE id = ? AND parts = ?",
+			string(out), item.id, item.rawParts)
+		if err != nil {
+			return updated, removed, err
+		}
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			// The message changed underneath us (the session is live); leave it
+			// to the next sweep instead of losing the newer content.
+			skipped++
+			continue
+		}
+		updated++
+	}
+	if updated > 0 || skipped > 0 {
+		// Verify the strip actually landed: a sweep that claims success while
+		// the blobs are still on disk is the failure mode that made the
+		// earlier tool look healthy.
+		left, err := countMediaBlobs(db, plan.sessionID)
+		if err != nil {
+			return updated, removed, err
+		}
+		if left > thresholdKept {
+			return updated, removed, fmt.Errorf("session %s still carries %d media blobs after the fix", plan.sessionID, left)
+		}
+	}
+	return updated, removed, nil
+}
+
+// thresholdKept is how many blobs a swept session may still keep (the most
+// recent ones), matching the fixer's keep policy.
+const thresholdKept = 1
+
+// fixSession strips base64 media from messages in one session. It keeps only
+// the most recent `keep` images ACROSS THE ENTIRE SESSION (by message order),
+// stripping all older images. Messages are streamed one at a time, so memory
+// stays bounded by the largest single message. Returns messages updated and
+// bytes removed.
+func fixSession(dbPath, sessionID string, keep int) (int, int) {
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath, 10000))
+	if err != nil {
+		return 0, 0
+	}
+	defer db.Close()
+
+	plan, err := planSessionImages(db, sessionID)
+	if err != nil {
+		return 0, 0
+	}
+	updated, removed, err := applySessionPlan(db, plan, keep)
+	if err != nil {
+		return updated, removed
+	}
+	return updated, removed
+}
+
+// findCrushDBs returns all crush.db files across the system: global data dir,
+// user home .crush, and project-local .crush directories. It walks the entire
+// home directory with depth limits and skips VCS/dependency dirs.
+func findCrushDBs(extraRoots []string) ([]string, error) {
+	seen := make(map[string]struct{})
+	var dbs []string
+
+	add := func(p string) {
+		if _, ok := seen[p]; ok {
+			return
+		}
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && strings.HasSuffix(p, "crush.db") {
+			seen[p] = struct{}{}
+			dbs = append(dbs, p)
+		}
+	}
+
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		home = os.Getenv("HOME")
+	}
+
+	// Walk the entire home directory for .crush/crush.db files.
+	// Skip VCS, dependency, and cache dirs to avoid walking huge trees.
+	skipDirs := map[string]bool{
+		".git": true, "node_modules": true, ".cache": true,
+		"__pycache__": true, ".npm": true, ".cargo": true,
+		".rustup": true, ".volta": true, "target": true,
+		"build": true, "dist": true, ".next": true,
+	}
+	filepath.Walk(home, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.IsDir() {
+			if skipDirs[info.Name()] {
+				return filepath.SkipDir
+			}
+			// Limit depth to 6 levels below home to avoid deep recursion
+			depth := strings.Count(strings.TrimPrefix(path, home), string(os.PathSeparator))
+			if depth > 6 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if info.Name() == "crush.db" {
+			add(path)
+		}
+		return nil
+	})
+
+	// Also check any explicitly provided roots
+	for _, root := range extraRoots {
+		filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info == nil {
+				return nil
+			}
+			if info.IsDir() && skipDirs[info.Name()] {
+				return filepath.SkipDir
+			}
+			if !info.IsDir() && info.Name() == "crush.db" {
+				add(path)
+			}
+			return nil
+		})
+	}
+
+	sort.Strings(dbs)
+	return dbs, nil
+}
+
+// sessionInfo describes one Crush session.
+type sessionInfo struct {
+	ID    string
+	Title string
+	Count int
+}
+
+func listSessions(db *sql.DB) ([]sessionInfo, error) {
+	// Include subagent sessions ($$) too — they also accumulate images.
+	rows, err := db.Query("SELECT id, title, message_count FROM sessions ORDER BY created_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var sessions []sessionInfo
+	for rows.Next() {
+		var s sessionInfo
+		if err := rows.Scan(&s.ID, &s.Title, &s.Count); err == nil {
+			sessions = append(sessions, s)
+		}
+	}
+	return sessions, rows.Err()
+}
+
+// sessionScanState records the size of a session the last time it was
+// scanned, so sessions without new messages are skipped on later cycles.
+type sessionScanState struct {
+	messages int64
+	maxRowID int64
+}
+
+// sessionScanCache remembers the last scan state of every session.
+type sessionScanCache struct {
+	mu      sync.Mutex
+	entries map[string]sessionScanState
+}
+
+const maxSessionScanEntries = 20000
+
+var sessionScans = &sessionScanCache{entries: map[string]sessionScanState{}}
+
+func (c *sessionScanCache) get(key string) (sessionScanState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state, ok := c.entries[key]
+	return state, ok
+}
+
+func (c *sessionScanCache) set(key string, state sessionScanState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= maxSessionScanEntries {
+		c.entries = make(map[string]sessionScanState, maxSessionScanEntries)
+	}
+	c.entries[key] = state
+}
+
+// sessionState returns the message count and the highest row id of a session.
+// Both come from the session index, so no message payload is read.
+func sessionState(db *sql.DB, sessionID string) (sessionScanState, error) {
+	var state sessionScanState
+	err := db.QueryRow("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM messages WHERE session_id = ?", sessionID).
+		Scan(&state.messages, &state.maxRowID)
+	return state, err
+}
+
+// sessionLabel shortens a session id for log output.
+func sessionLabel(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
+}
+
+// discoveryCache caches the list of crush.db files so we don't walk the
+// entire home directory on every fix cycle. Refreshed on the ticker interval.
+type discoveryCache struct {
+	mu      sync.RWMutex
+	dbs     []string
+	roots   string
+	expires time.Time
+}
+
+var crushDBCache = &discoveryCache{}
+
+func (c *discoveryCache) get(extraRoots []string) ([]string, error) {
+	rootsKey := strings.Join(extraRoots, "\x00")
+	c.mu.RLock()
+	if time.Now().Before(c.expires) && len(c.dbs) > 0 && c.roots == rootsKey {
+		dbs := c.dbs
+		c.mu.RUnlock()
+		return dbs, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Double-check after acquiring write lock
+	if time.Now().Before(c.expires) && len(c.dbs) > 0 && c.roots == rootsKey {
+		return c.dbs, nil
+	}
+	dbs, err := findCrushDBs(extraRoots)
+	if err != nil {
+		return nil, err
+	}
+	c.dbs = dbs
+	c.roots = rootsKey
+	c.expires = time.Now().Add(60 * time.Second) // refresh every 60s
+	return dbs, nil
+}
+
+// sessionTotalBytes returns the total size of all message parts in a session.
+// Kept for potential future use; not called in the current fix cycle.
+func sessionTotalBytes(dbPath, sessionID string) int64 {
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath, 5000))
+	if err != nil {
+		return 0
+	}
+	defer db.Close()
+	var total int64
+	err = db.QueryRow("SELECT COALESCE(SUM(LENGTH(parts)),0) FROM messages WHERE session_id = ?", sessionID).Scan(&total)
+	if err != nil {
+		return 0
+	}
+	return total
+}
+
+// trimSessionToSize deletes oldest messages (oldest created_at first) until
+// the session's total parts size is under maxBytes. Kept for potential future
+// use; not called in the current fix cycle because compaction (Summarize)
+// handles large text history once --context-window is set on all models.
+func trimSessionToSize(dbPath, sessionID string, maxBytes int64) (int, int64) {
+	total := sessionTotalBytes(dbPath, sessionID)
+	if total <= maxBytes {
+		return 0, 0
+	}
+
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath, 10000))
+	if err != nil {
+		return 0, 0
+	}
+	defer db.Close()
+
+	// Delete oldest messages in batches of 50 until under the limit.
+	const batchSize = 50
+	deleted, freed := 0, int64(0)
+	for total > maxBytes {
+		rows, err := db.Query("SELECT id, LENGTH(parts) FROM messages WHERE session_id = ? ORDER BY created_at ASC LIMIT ?", sessionID, batchSize)
+		if err != nil {
+			return deleted, freed
+		}
+		var ids []string
+		var sizes []int64
+		for rows.Next() {
+			var id string
+			var sz int64
+			if err := rows.Scan(&id, &sz); err == nil {
+				ids = append(ids, id)
+				sizes = append(sizes, sz)
+			}
+		}
+		rows.Close()
+		if len(ids) == 0 {
+			break
+		}
+		for i, id := range ids {
+			if total <= maxBytes {
+				break
+			}
+			if _, err := db.Exec("DELETE FROM messages WHERE id = ?", id); err == nil {
+				deleted++
+				freed += sizes[i]
+				total -= sizes[i]
+			}
+		}
+		if len(ids) < batchSize {
+			break
+		}
+	}
+	return deleted, freed
+}
+
+// RunMediaFix scans all crush DBs and strips base64 media from sessions that
+// have at least cfg.Threshold images in history, keeping the most recent
+// cfg.Keep images per session. It logs and returns the number of sessions fixed.
+func (s *Service) RunMediaFix(ctx context.Context, cfg MediaFixConfig) (int, error) {
+	if !cfg.Enabled {
+		return 0, nil
+	}
+	if !s.mediaFixMu.TryLock() {
+		return 0, nil
+	}
+	defer s.mediaFixMu.Unlock()
+	dbs, err := crushDBCache.get(cfg.DBRoots)
+	if err != nil {
+		return 0, fmt.Errorf("discover crush DBs: %w", err)
+	}
+
+	fixed := 0
+	for _, dbPath := range dbs {
+		select {
+		case <-ctx.Done():
+			return fixed, ctx.Err()
+		default:
+		}
+		if cfg.MaxDBBytes > 0 {
+			info, statErr := os.Stat(dbPath)
+			if statErr == nil && info.Size() > cfg.MaxDBBytes {
+				s.logger.Warn("media-fix skipped oversized database",
+					"db", dbPath,
+					"size_bytes", info.Size(),
+					"max_bytes", cfg.MaxDBBytes,
+				)
+				continue
+			}
+		}
+		db, err := sql.Open("sqlite", sqliteDSN(dbPath, 10000))
+		if err != nil {
+			continue
+		}
+		sessions, err := listSessions(db)
+		if err != nil {
+			db.Close()
+			continue
+		}
+		for _, sess := range sessions {
+			select {
+			case <-ctx.Done():
+				db.Close()
+				return fixed, ctx.Err()
+			default:
+			}
+			state, stateErr := sessionState(db, sess.ID)
+			if stateErr != nil {
+				continue
+			}
+			key := dbPath + "\x00" + sess.ID
+			if cached, ok := sessionScans.get(key); ok && cached == state {
+				continue
+			}
+			plan, planErr := planSessionImages(db, sess.ID)
+			if planErr != nil {
+				continue
+			}
+			if len(plan.images) < cfg.Threshold {
+				sessionScans.set(key, state)
+				continue
+			}
+			updated, removed, applyErr := applySessionPlan(db, plan, cfg.Keep)
+			if applyErr != nil {
+				s.logger.Warn("media-fix update failed",
+					"db", filepath.Base(filepath.Dir(dbPath)),
+					"session", sessionLabel(sess.ID),
+					"error", applyErr,
+				)
+				continue
+			}
+			sessionScans.set(key, state)
+			if updated > 0 {
+				s.logger.Info("media-fix stripped images",
+					"db", filepath.Base(filepath.Dir(dbPath)),
+					"session", sessionLabel(sess.ID),
+					"images_before", plan.mediaMessages,
+					"messages_updated", updated,
+					"bytes_removed", removed,
+					"kept", cfg.Keep,
+				)
+				fixed++
+			}
+		}
+		if cfg.SanitizeControls {
+			cleaned := s.sanitizeSessionControls(db, dbPath)
+			fixed += cleaned
+		}
+		db.Close()
+	}
+	return fixed, nil
+}
+
+// sanitizeSessionControls strips NUL and other C0 control bytes from message
+// parts. A provider screens the request body and answers 422 "input rejected by
+// content safety screening" for the WHOLE payload when one message carries a
+// control byte (a sparse NUL hole in a log file dumped into the session is
+// enough), so this sweep keeps the session usable. It runs per database, not
+// per session: control bytes are rare and tiny, and the SQL predicate only
+// matches messages that actually contain an escape.
+func (s *Service) sanitizeSessionControls(db *sql.DB, dbPath string) int {
+	rows, err := db.Query("SELECT id, session_id, parts FROM messages WHERE " + controlEscapePredicate)
+	if err != nil {
+		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
+		return 0
+	}
+	type target struct{ id, session, raw string }
+	var targets []target
+	for rows.Next() {
+		var t target
+		if err := rows.Scan(&t.id, &t.session, &t.raw); err == nil {
+			targets = append(targets, t)
+		}
+	}
+	_ = rows.Close()
+	if len(targets) == 0 {
+		return 0
+	}
+	updated := 0
+	for _, t := range targets {
+		var parts []map[string]any
+		if err := json.Unmarshal([]byte(t.raw), &parts); err != nil {
+			continue
+		}
+		changed := false
+		for _, part := range parts {
+			data, ok := part["data"].(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, key := range []string{"text", "Text", "Data", "data", "content", "Content", "output", "Output"} {
+				text, ok := data[key].(string)
+				if !ok {
+					continue
+				}
+				clean := stripControlCharacters(text)
+				if clean != text {
+					data[key] = clean
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			continue
+		}
+		out, err := json.Marshal(parts)
+		if err != nil {
+			continue
+		}
+		result, err := db.Exec("UPDATE messages SET parts = ? WHERE id = ? AND parts = ?",
+			string(out), t.id, t.raw)
+		if err != nil {
+			continue
+		}
+		if rows, _ := result.RowsAffected(); rows > 0 {
+			updated++
+		}
+	}
+	if updated > 0 {
+		s.logger.Info("control bytes stripped from session",
+			"db", filepath.Base(filepath.Dir(dbPath)),
+			"messages_updated", updated,
+		)
+	}
+	return updated
+}
+
+// controlEscapePredicate matches the JSON escapes Go's encoder writes for C0
+// control bytes. \t (09), \n (0a) and \r (0d) are legal and never appear as
+// \u escapes, so every escaped \u00xx in a parts blob is a poisoned byte.
+const controlEscapePredicate = `parts LIKE '%\u00%'`
+
+// stripControlCharacters removes every C0 control byte except tab, newline and
+// carriage return; a NUL hole becomes nothing, so the surrounding text survives.
+func stripControlCharacters(text string) string {
+	if !strings.ContainsFunc(text, isControlByte) {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if isControlByte(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isControlByte(r rune) bool {
+	switch r {
+	case '\t', '\n', '\r':
+		return false
+	}
+	return r < 0x20 || r == 0x7f
+}
+
+// FixSessionByID strips base64 media from one session across all known crush
+// DBs. It returns the number of sessions fixed (0 or 1).
+func (s *Service) FixSessionByID(ctx context.Context, uuid string, keep int) (int, error) {
+	dbs, err := crushDBCache.get(nil)
+	if err != nil {
+		return 0, err
+	}
+	for _, db := range dbs {
+		updated, removed := fixSession(db, uuid, keep)
+		if updated > 0 {
+			s.logger.Info("media-fix session", "db", db, "session", sessionLabel(uuid), "bytes_removed", removed)
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+// countMediaBlobs counts the base64 media blobs still present in a session, so
+// a sweep can prove it worked. It mirrors the planner's signature check instead
+// of a substring count.
+func countMediaBlobs(db *sql.DB, sessionID string) (int, error) {
+	rows, err := db.Query("SELECT parts FROM messages WHERE session_id = ?", sessionID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var partsJSON string
+		if err := rows.Scan(&partsJSON); err != nil {
+			return 0, err
+		}
+		var parts []map[string]any
+		if err := json.Unmarshal([]byte(partsJSON), &parts); err != nil {
+			continue
+		}
+		for _, part := range parts {
+			kind, _ := part["type"].(string)
+			data, _ := part["data"].(map[string]any)
+			if data == nil {
+				continue
+			}
+			switch kind {
+			case "binary", "tool_result":
+				payload, _ := data["Data"].(string)
+				if len(payload) > 500 && isBase64Media(payload) {
+					count++
+				}
+			case "tool_result_nested":
+				inner, _ := data["data"].(map[string]any)
+				if inner == nil {
+					continue
+				}
+				payload, _ := inner["Data"].(string)
+				if len(payload) > 500 && isBase64Media(payload) {
+					count++
+				}
+			}
+		}
+	}
+	return count, rows.Err()
+}

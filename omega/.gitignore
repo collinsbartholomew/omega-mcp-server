@@ -1,0 +1,47 @@
+# Binaries
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+media-mcp
+omega-auto-services
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+secrets/
+*.env.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+/dist/
+/build/
+coverage.out
+*.coverprofile
+
+# Logs
+*.log
+logs/
+
+# Test artifacts
+/tmp/
+*.test
+
+# Crush state (may contain keys)
+.crush/

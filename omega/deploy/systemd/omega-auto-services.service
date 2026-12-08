@@ -1,0 +1,39 @@
+# Session media fix only: the daemon must not probe providers or rewrite the
+# model allowlists Crush reads. Model discovery runs from omega-model-sync.
+[Unit]
+Description=Omega auto-services (Crush session media fix, no provider probing)
+
+[Service]
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadWritePaths=%h/.local/state/omega-auto-services %h/.config/omega %h/.config/crush
+Type=simple
+ExecStart=%h/.local/bin/omega-auto-services run
+Restart=on-failure
+RestartSec=10
+UMask=0077
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=OMEGA_PROBING_ENABLED=false
+SyslogIdentifier=omega-auto-services
+MemoryMax=512M
+MemoryHigh=256M
+MemorySwapMax=256M
+CPUQuota=25%
+TasksMax=64
+
+[Install]
+WantedBy=default.target

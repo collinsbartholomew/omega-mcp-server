@@ -1,0 +1,122 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: omega
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: omega_production
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U omega -d omega_production"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  media-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY}
+      DB_HOST: postgres
+      DB_USER: omega
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_NAME: omega_production
+      STORAGE_ENDPOINT: minio:9000
+      STORAGE_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      STORAGE_BUCKET: omega-assets
+      # The image defaults are production-safe (DB_SSL_MODE=require,
+      # STORAGE_USE_SSL=true); this compose stack runs plain postgres and
+      # plain minio on an internal network, so it opts out explicitly.
+      DB_SSL_MODE: disable
+      STORAGE_USE_SSL: "false"
+    ports:
+      - "8080:8080"
+    command: media-mcp
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY}
+      DB_HOST: postgres
+      DB_USER: omega
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_NAME: omega_production
+      STORAGE_ENDPOINT: minio:9000
+      STORAGE_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      STORAGE_BUCKET: omega-assets
+      # The image defaults are production-safe (DB_SSL_MODE=require,
+      # STORAGE_USE_SSL=true); this compose stack runs plain postgres and
+      # plain minio on an internal network, so it opts out explicitly.
+      DB_SSL_MODE: disable
+      STORAGE_USE_SSL: "false"
+    ports:
+      - "8081:8080"
+    command: api
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY}
+      DB_HOST: postgres
+      DB_USER: omega
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_NAME: omega_production
+      STORAGE_ENDPOINT: minio:9000
+      STORAGE_ACCESS_KEY: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      STORAGE_BUCKET: omega-assets
+      # The image defaults are production-safe (DB_SSL_MODE=require,
+      # STORAGE_USE_SSL=true); this compose stack runs plain postgres and
+      # plain minio on an internal network, so it opts out explicitly.
+      DB_SSL_MODE: disable
+      STORAGE_USE_SSL: "false"
+    command: worker
+
+volumes:
+  postgres_data:
+  minio_data:

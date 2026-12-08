@@ -1,0 +1,352 @@
+models:
+  - id: nvidia.flux.1-dev
+    provider: nvidia
+    category: image
+    capabilities:
+      - text_to_image
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/black-forest-labs/flux.1-dev
+      method: POST
+      auth_type: bearer
+    limits:
+      max_resolution: "1440x1440"
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: image/png
+      file_extensions:
+        - png
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.flux.1-schnell
+    provider: nvidia
+    category: image
+    capabilities:
+      - text_to_image
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/black-forest-labs/flux.1-schnell
+      method: POST
+      auth_type: bearer
+    limits:
+      max_resolution: "1440x1440"
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: image/png
+      file_extensions:
+        - png
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.flux.2-klein-4b
+    provider: nvidia
+    category: image
+    capabilities:
+      - text_to_image
+      - image_to_image
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/black-forest-labs/flux.2-klein-4b
+      method: POST
+      auth_type: bearer
+    limits:
+      max_resolution: "1440x1440"
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: image/png
+      file_extensions:
+        - png
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.flux-3-image-klein
+    provider: nvidia
+    category: image
+    capabilities:
+      - text_to_image
+      - image_to_image
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/black-forest-labs/flux-3-image-klein
+      method: POST
+      auth_type: bearer
+    limits:
+      max_resolution: "1440x1440"
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: image/png
+      file_extensions:
+        - png
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.stable-diffusion-3-medium
+    provider: nvidia
+    category: image
+    capabilities:
+      - text_to_image
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/stabilityai/stable-diffusion-3-medium
+      method: POST
+      auth_type: bearer
+    limits:
+      max_resolution: "1024x1024"
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: image/png
+      file_extensions:
+        - png
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.stable-diffusion-xl
+    provider: nvidia
+    category: image
+    capabilities:
+      - text_to_image
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/stabilityai/stable-diffusion-xl
+      method: POST
+      auth_type: bearer
+    limits:
+      max_resolution: "1024x1024"
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: image/png
+      file_extensions:
+        - png
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.microsoft-trellis
+    provider: nvidia
+    category: 3d
+    capabilities:
+      - text_to_3d
+      - image_to_3d
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/microsoft/trellis
+      method: POST
+      auth_type: bearer
+    limits:
+      requires_reference_image: false
+      asynchronous: true
+      rate_limit_rpm: 30
+    output:
+      media_type: model/gltf-binary
+      file_extensions:
+        - glb
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.cosmos3-nano
+    provider: nvidia
+    category: video
+    capabilities:
+      - text_to_video
+      - image_to_video
+      - video_to_video
+    access:
+      type: hosted_preview
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/cosmos/nvidia/cosmos3-nano
+      method: POST
+      auth_type: bearer
+    limits:
+      max_duration_sec: 10
+      requires_reference_image: false
+      asynchronous: false
+      rate_limit_rpm: 30
+    output:
+      media_type: video/mp4
+      file_extensions:
+        - mp4
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA hosted preview - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.stable-video-diffusion
+    provider: nvidia
+    category: video
+    capabilities:
+      - image_to_video
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/stabilityai/stable-video-diffusion
+      method: POST
+      auth_type: bearer
+    limits:
+      max_duration_sec: 5
+      requires_reference_image: true
+      asynchronous: false
+      rate_limit_rpm: 30
+    output:
+      media_type: video/mp4
+      file_extensions:
+        - mp4
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA trial endpoint - checkpoint/licensing conditions apply"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.magpie-tts-zeroshot
+    provider: nvidia
+    category: audio
+    capabilities:
+      - text_to_speech
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/nvidia/magpie-tts-zeroshot
+      method: POST
+      auth_type: bearer
+    limits:
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: audio/wav
+      file_extensions:
+        - wav
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA free endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []
+
+  - id: nvidia.nemotron-voicechat
+    provider: nvidia
+    category: audio
+    capabilities:
+      - speech_to_speech
+    access:
+      type: hosted
+      verification: pending
+      account_status: unverified
+    endpoint:
+      base_url: https://ai.api.nvidia.com
+      path: /v1/genai/nvidia/nemotron-voicechat
+      method: POST
+      auth_type: bearer
+    limits:
+      asynchronous: false
+      rate_limit_rpm: 60
+    output:
+      media_type: audio/wav
+      file_extensions:
+        - wav
+    production:
+      approved: false
+      commercial_use: false
+      licensing_notes: "NVIDIA free endpoint - evaluation only"
+    health:
+      is_healthy: false
+      consecutive_failures: 0
+      known_errors: []

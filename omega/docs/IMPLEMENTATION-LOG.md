@@ -1,0 +1,445 @@
+# Implementation log
+
+Chronological record of every instruction received and every step taken, with
+verification notes. Newest phases at the bottom. Kept up to date as work
+proceeds (instruction from the user: document every step of the way and every
+instruction properly).
+
+---
+
+## Phase 1 — Token Harbor accounts wired into every client
+
+Instructions: "this key is for token harbor, set it up but only the free models",
+then four more keys, then "nvidia5 not tokenharbor", "context handling and
+thinking level needs work", "add it for zeditor", "the zed configuration is still
+not perfect", "it should show the models".
+
+Steps:
+
+- Added the Token Harbor provider to Crush (`~/.config/crush/crushrc`), the pi
+  agent dir (`~/.pi/agent/models.json` + `auth.json`) and Zed
+  (`~/.config/zed/settings.json`), following the existing multi-account pattern.
+- Discovered the deepai-code app rewrites its own `models.json`; a pi agent dir appeared to be the durable target. (The whole pi/DeepAI writer was removed in Phase 12 at the user's request.)
+- Found Zed ignores a flat `language_models.<name>`; a custom provider must nest
+  under `language_models.openai_compatible.<name>`. Fixed.
+- Fetched the live catalog for context/thinking/price: `context_length`,
+  `reasoning.can_disable`, `pricing`, `label`, `max_output_tokens`.
+- Free-tier rules and rate limits documented (60/min, 1,800/h per account,
+  4 MB request cap, 7-day free allowance).
+- Nvidia5 added alongside nvidia1-4.
+
+Verification: `crush models` shows all providers; live completions passed;
+Zed JSON validated.
+
+## Phase 2 — "No external runners, everything in the Go project"
+
+Instructions: remove the external sync script, implement in the Go project;
+agents may only use Token Harbor free models.
+
+Steps:
+
+- Deleted `~/bin/sync-llm-providers.py` and the deepai extension hack; moved the
+  logic into `internal/autosvc` (prober, free-only catalog selection, writers).
+- Added `FreeOnly` catalog filtering, `--thinking toggleable` (later `always`),
+  label-driven `--name`, per-provider base URLs in the pi writer, a Zed writer
+  (`write-zed`) and `nvidia5` provider support.
+- `write-rc` / `write-zed` subcommands (the pi/DeepAI writer added here was removed later); daemon runs the writers.
+
+Verification: daemon cycle probed all accounts and wrote configs; tests added.
+
+## Phase 3 — Credentials in the environment with unique, validated names
+
+Instructions: move every key to `~/.zshrc` as `<FAMILY>_AGENT_<N>`, make the tool
+read providers from the env on all platforms, handle every edge case (wrong,
+broken, duplicated keys).
+
+Steps:
+
+- `internal/autosvc/env.go`: numbering scan with gaps, quote/whitespace
+  normalisation, key-prefix validation (`nvapi-`, `thk_`), duplicate rejection,
+  per-family disable switch, legacy key-file fallback, `OMEGA_KEYS_FILE`,
+  shell-rc parsing restricted to credential variables.
+- Wrote the ten export lines into `~/.zshrc`; deleted the legacy `*.env` files;
+  scrubbed stale key entries from `~/.local/share/crush/crush.json`.
+- Rewrote `crushrc` as env loops with a shell-rc fallback (works even in a shell
+  that never sourced the profile).
+- `crushrc`/daemon verified: 100 provider-model rows, 10 pi providers, 10 Zed
+  providers.
+
+## Phase 4 — Cross-platform hardening and audits
+
+Instructions: production-ready on Linux/macOS/Windows; then a plan agent +
+implementation; then bug/perf audits.
+
+Steps:
+
+- Build-tagged file lock (`flock` / `LockFileEx`), `replaceFile` with Windows
+  read-only/sharing-violation retries, pure-Go `modernc.org/sqlite`, per-OS Zed
+  path, Windows-safe permission checks.
+- `make crossbuild` (6 OS/arch pairs, CGO off) + cross `go vet`; CI job; deploy
+  templates for systemd/launchd/Task Scheduler.
+- Audit fixes: feed chat-proxy auth + constant-time compare, retry body rewind,
+  transient errors no longer kill keys, media-fix signature validation + image
+  threshold + DSN escaping + cache keying, per-model exponential backoff,
+  excluded-model filtering, log level wiring, `once` exit semantics, subcommand
+  locks, atomic-replace safety.
+
+Verification: full suite + race, cross-builds, scoped linters to zero on new code.
+
+## Phase 5 — Runtime configuration system
+
+Instructions: a professional config system with every runtime value, defaults
+retained, instant regeneration, live reload; then "the configs are empty" and
+"thinking was turned off".
+
+Steps:
+
+- `internal/settings`: defaults → file → env precedence, strict unknown-field
+  rejection, aggregated validation, atomic 0600 save, polling watcher with
+  invalid-edit rejection.
+- `config` CLI (`path/show/init/get/set/unset/validate/reset-defaults`), strict
+  value coercion, dot-path edits with default fallback on unset.
+- Daemon live reload applies intervals, timeouts, concurrency, media fix,
+  writers, providers and logging without a restart.
+- `internal/config` (api/worker/media-mcp) reads the same file when present.
+- Generated `~/.config/omega/settings.json`; preserved prior service defaults.
+- Thinking fix: `--thinking always` (a `toggleable` flag had let a session
+  toggle reasoning off silently).
+
+Verification: live reload observed in logs, settings lint clean, tests green.
+
+## Phase 6 — Releases, self-update, privileged install
+
+Instructions: production executables for all platforms, install/execute with
+admin rights, auto-updating from a GitHub release manifest without interrupting
+execution.
+
+Steps:
+
+- `internal/version` + ldflags; `make dist` builds 6 archives, `.sha256` files
+  and `latest.json` via `cmd/release-manifest`; `.github/workflows/release.yml`
+  on `v*` tags; CI runs `make dist`.
+- `internal/updater`: manifest (own shape or GitHub API), semver compare,
+  mandatory sha256, archive extraction, `.previous` snapshot, atomic replace,
+  re-exec (Unix `syscall.Exec`, Windows rename + child), `update check|apply|status`
+  and a daemon-side check that only runs between cycles.
+- `internal/installer`: privileged install/uninstall with plans (systemd units +
+  sync timer, launchd plists, `sc.exe` + scheduled task), root/Administrator
+  enforcement, `--dry-run`, `--user`.
+
+Verification: E2E update from a local release server (devel → 1.0.0 with checksum
+and backup) and a live daemon that re-execed itself on the same PID.
+
+## Phase 7 — Three new clients: research first
+
+Instructions: add Codex CLI, Antigravity and Hermes CLI support with their native
+providers; research extensively first; expand the instruction's context before
+any implementation; use todos; document everything.
+
+Steps:
+
+- Wrote `docs/EXPANDED-CONTEXT.md` (the bigger picture, constraints, open
+  questions) and `docs/CLIENT-SUPPORT-RESEARCH.md` (per-client facts with
+  sources).
+- Findings: Codex (`~/.codex/config.toml`, `[model_providers.x]` with
+  `base_url`/`env_key`/`wire_api`, `[mcp_servers.*]`, profiles, Windows path);
+  Hermes (`~/.hermes/config.yaml` `providers.<name>` dict + `.env`,
+  `model.provider/default`, `mcp_servers`); Antigravity (CLI `agy`,
+  `~/.gemini/antigravity-cli/settings.json`, MCP `~/.gemini/config/mcp_config.json`,
+  Gemini-only: `modelProvider: "gemini"` + `GEMINI_API_KEY` + `customModelsConfig`
+  `gemini-api://<base_url>/models/<model>` + `GOOGLE_GEMINI_BASE_URL`; enterprise
+  `AGY_LLM_GATEWAY_*`; App/IDE have no custom endpoint).
+- Two delegated research agents failed because the Token Harbor `:free` allowance
+  on their accounts was exhausted by earlier probing; a third (Antigravity) later
+  succeeded and is folded into the research doc.
+
+## Phase 8 — Unique env names, bridge, tier detection, marking, rotation
+
+Instructions: ensure unique/correct provider env names; build a production,
+fast, multithreaded MCP server in our tool for clients that cannot take custom
+providers (also toggleable for clients that can); detect whether a key is pro so
+models can be marked free/pro like the `:free` convention (free keys register
+free models only; configurable to register both); rotate multiple keys per model
+until usage limits are exhausted.
+
+Steps taken so far:
+
+- `docs/EXPANDED-CONTEXT.md` v2 appended with the requirements and the decisions
+  taken (bridge bind/port/token, family-qualified model ids, `least_used`
+  rotation default, tier probe cadence, MCP registration plan).
+- Settings: new `bridge` section, `providers.models` policy
+  (`free_only`/`all`), `providers.tier_recheck_interval`, per-family `tier_url`
+  and `free_suffix`; env overrides and validation for all of them.
+- Tier detection: `internal/autosvc/tier.go` probes Token Harbor's
+  `GET /api/cli/free-tier` (plan_name, on_plan, plan_used_pct, plan_exhausted,
+  used_pct, exhausted, models, models_enabled, reset_at) and persists per-account
+  state (`<provider>.account.json`, 0600). NVIDIA is free by definition.
+- Model marking: catalog now records free models; `ModelState.Free` persists it;
+  registration policy filters paid models out on free accounts (and honours
+  `models: all` on paid accounts); labels get a `(Free)` marker where the id
+  lacks a `:free` suffix.
+- Verified: `go test ./internal/autosvc ./internal/settings` green.
+
+Pending from this instruction: the bridge HTTP/MCP server with per-model
+rotation, the Gemini-compatible surface for Antigravity, MCP registration
+writers for the three clients, and tests for rotation eligibility.
+
+## Phase 9 — Context management (PROGRESS.md + compaction)
+
+Instructions: research better context management to cut token cost; a hidden,
+unique PROGRESS.md for the MCP that the agent can read to remember; compact the
+live context after a number of requests so nothing is lost but the unnecessary is
+dropped, materially shrinking the window; design the system prompt for it;
+research deeply, document each step, expand the idea; implement it in our MCP.
+
+Steps taken so far:
+
+- Read Anthropic's "Effective context engineering for AI agents" (compaction,
+  structured note-taking, sub-agents; context-rot references) plus the MCP memory
+  pattern.
+- Wrote `docs/CONTEXT-MANAGEMENT.md`: evidence, requirements, artifact layout
+  (`.omega/progress/PROGRESS-<session>.md`, checkpoints, index), ledger schema
+  with stable ids, compaction triggers/algorithm/invariants, system-prompt block,
+  the six MCP tools, the `memory` settings section, a step-by-step implementation
+  plan, and risks.
+- This log created to satisfy "document every step of the way and every
+  instruction properly".
+
+Pending: implement `internal/memory`, wire the MCP tools, the system-prompt
+injection, tests and docs updates.
+
+---
+
+## Documentation set
+
+| File | Purpose |
+|---|---|
+| `docs/EXPANDED-CONTEXT.md` | expanded instruction context, decisions, open questions |
+| `docs/CLIENT-SUPPORT-RESEARCH.md` | per-client research with sources and writer proposals |
+| `docs/CONTEXT-MANAGEMENT.md` | context-management research, design and step plan |
+| `docs/IMPLEMENTATION-LOG.md` | this chronological record |
+| `AGENTS.md` | living codebase/operating notes (settings, updater, installer, writers) |
+| `deploy/README.md` | install, scheduling and self-update instructions |
+## Phase 10 — Real-time limit tracking (models + keys)
+
+Instruction: the always-running tool must know when a model or an API key hits
+its limit, update the configs, keep monitoring until the limit lifts, and the
+MCP/bridge must use that state for rotation.
+
+Steps:
+
+- `settings.limits`: enabled, monitor interval, model/account cooldowns,
+  honour Retry-After, drop-limited-models.
+- Probe layer records 429/402/503 observations with Retry-After
+  (`Prober.Limits()`), and the service persists per-model
+  `LimitKind/LimitUntil/LimitReason`; account-level quota limits come from the
+  tier endpoint (`exhausted`, `plan_exhausted`, `reset_at`).
+- Allowlist writer suppresses limited models (`# limited model ...`), and a new
+  daemon ticker (`RunLimitRecheck`) re-probes only limited models/accounts,
+  clears what recovered, rewrites configs, and keeps repeating until lifted.
+- Verified: fake-429 cycle records a rate limit; recheck with a healthy upstream
+  clears it and restores the model; tier probe detects plan/quota and reset.
+
+## Phase 11 — Context management for the MCP (PROGRESS.md + compaction)
+
+Instruction: research better context management to cut token cost; hidden,
+unique PROGRESS.md the agent can re-read; compact after N requests without
+losing anything; design the system prompt; implement it in our MCP.
+
+Steps:
+
+- Research recorded in `docs/CONTEXT-MANAGEMENT.md` (Anthropic context
+  engineering: compaction, structured note-taking, sub-agents, context rot).
+- `internal/memory`: `.omega/` (0700, self-ignored) with
+  `progress/PROGRESS-<session>.md` (append-only ledger, stable ids D/F/Q/E/CP,
+  redaction, atomic writes, per-session locks), structured checkpoints under
+  `summaries/`, digest builder, status triggers (turns/tokens/window %), search
+  across ledger + checkpoints, invariant check that nothing supplied was lost.
+- `settings.memory` (enabled, dir, compaction knobs, strategy, redaction) with
+  env overrides; wired into `internal/config` and `cmd/media-mcp`.
+- MCP tools: `memory_instructions`, `progress_read`, `progress_append`,
+  `progress_set_goal`, `context_compact`, `memory_search`, `context_status`.
+- Note: an MCP server cannot rewrite a client's conversation window; the tools
+  provide the durable half (ledger + checkpoint + digest + triggers), and the
+  instructions block tells the agent to read/append/compact.
+- Verified: ids/redaction/atomicity, checkpoint loss invariants, search after
+  compaction, concurrent appends under `-race`.
+
+## Phase 12 — Bridge, client writers, and the 401 diagnosis
+
+Instruction: unique provider env names; a production, fast, multithreaded MCP
+server for clients that cannot use custom providers (toggleable elsewhere); key
+tier detection with free/pro model marking; rotate keys per model until limits;
+then: fix "unauthorized access on every run", keep all keys in ~/.zshrc, and the
+MCP is only for clients without custom providers (Crush has native providers).
+
+Steps:
+
+- Diagnosed the 401s: `~/.local/share/crush/crush.json` still carried nvidia1-4
+  provider entries whose `api_key` referenced the retired
+  `$NVIDIA_NIM_API_KEY*` variables. That file merges last, so the providers lost
+  their keys. Removed the stale entries; crushrc (env-based) is authoritative
+  again. Verified `crush run` on tokenharbor5, tokenharbor2 and nvidia1.
+- Key inventory: all ten env keys authenticate. Free allowance status:
+  tok1/tok3/tok4 exhausted (reset 14 Dec), tok2 borderline, tok5 active (39%).
+  Added client-facing aliases in `~/.zshrc`: `NVIDIA_API_KEY[_N]`,
+  `TOKENHARBOR_API_KEY[_N]` (unique per account).
+- `internal/bridge`: OpenAI `/v1/models` + `/v1/chat/completions`, Gemini
+  `/v1beta/models` + `:generateContent`/`:streamGenerateContent`, `/v1/limits`,
+  `/healthz`; token auth (Bearer, x-goog-api-key, ?key); per-model account
+  rotation (least_used/round_robin/sticky) with tier/limit eligibility from the
+  persisted state, cooldowns on 429/403; catalog refresh (free/paid policy,
+  exhaustion-aware); MCP server with `list_models`, `chat`, `limits_status` plus
+  the memory tools. CLI: `bridge run|mcp|models|limits`; the daemon starts it
+  when `settings.bridge.enabled`.
+- `settings.clients` + writers: Codex `config.toml` managed block
+  (`[model_providers.*]`, `env_key`, `wire_api`), Hermes `config.yaml` providers
+  with `${VAR}` refs + `.env` seeding, Antigravity `mcp_config.json`
+  (`mcpServers.omega` -> `bridge mcp`) and optional Gemini-compatible
+  `customModelsConfig` for the CLI; unique env-name validation; merge-only with
+  backups and idempotency; `write-codex|write-hermes|write-antigravity`.
+- MCP scope decision (per the user): the bridge/MCP is for clients without custom
+  provider support (Antigravity App/IDE; CLI via the Gemini surface). Crush,
+  pi, Zed, Codex and Hermes keep native providers; MCP registration is optional
+  for them.
+- Verified: bridge smoke (models 36, OpenAI chat `BRIDGE`, Gemini `GEMINI`,
+  limits 10 accounts), writer smoke (Codex/Hermes/Antigravity files produced and
+  merged), full suite green.
+
+## Phase 13 — Provider-specific hardening and the user guide
+
+Instructions: remember providers differ, apply provider-specific fixes wherever
+possible; write documentation a user can read and understand perfectly with
+visual clarity; revisit every instruction and improve what is lacking.
+
+Steps:
+
+- Provider capability flags on families: `has_pricing`, `wire_api`,
+  `free_models_field` (alongside `tier_url`, `free_suffix`). Free/paid
+  classification no longer guesses: no pricing means the family is free (NVIDIA),
+  pricing/suffix means mixed (Token Harbor).
+- Per-key gating is now precise: `models_enabled=false` blocks free models for
+  that account, and when the tier endpoint lists the exact free model ids the key
+  may call, models outside that list are skipped (daemon allowlists and bridge
+  rotation both honour it).
+- Codex writer uses the family `wire_api` (`responses` for Token Harbor, `chat`
+  for NVIDIA) instead of a substring heuristic.
+- Bridge no longer forwards client credentials upstream (Authorization,
+  `x-goog-api-key`, `x-api-key`, `api-key`, Host, Content-Length are stripped
+  before the account key is applied). Verified in tests.
+- Tests added for models_enabled/free-list gating, wire-API parenting, and
+  credential isolation.
+- Wrote the user documentation set: `docs/README.md` (index + diagram) and
+  `docs/user/01..09` covering overview, quickstart, provider differences,
+  clients, bridge, memory/compaction, configuration, install/self-update, and
+  troubleshooting, plus `docs/TRACEABILITY.md` mapping every instruction to its
+  implementation and listing honest limitations.
+
+## Phase 14 — DeepAI removed, writers hardened, services activated, audit archive
+
+Instructions: "remove deepai from the setup, and focus on the rest of the work";
+"check all the instructions i gave and see if they were well carried out";
+record every sub-agent report; keep a comprehensive todo list.
+
+Steps:
+
+- DeepAI removal: deleted `internal/autosvc/deepai.go` and its tests, the
+  `write-deepai` subcommand and every usage line, `WriteDeepaiModels`, and the
+  `autoservices.deepai` settings block (`DeepaiEnabled/AgentDir/BaseURL`, env
+  bindings). Only the disabled `clients.deepai` struct field stays decoded so an
+  older settings file still loads. `crushrc`, clients, AGENTS.md and
+  `docs/user/*` were scrubbed of pi/DeepAI references (IMPLEMENTATION-LOG keeps
+  the historical phases as written history).
+- `internal/autosvc/crushrc.go`: the daemon now writes the provider blocks of
+  `~/.config/crush/crushrc` itself (managed delimited block, no credential
+  values, `(NVIDIA|TOKENHARBOR)_AGENT_N` fallback loop, `option
+  request-timeout`, `provider add` guarded by `[[ -n ${VAR:-} ]]`, sourcing of
+  `<id>-models.rc`), wired into `writeClientConfigs` and `write-crushrc`.
+- Client writers: Codex strips foreign `[model_providers.<id>]` tables it owns,
+  Hermes merges `.env` (exported/commented lines replaced, quoted only when
+  needed) and prunes dead providers, Antigravity writes to the explicit
+  `settings_path`, parses JSONC and dedupes model ids, Zed drops duplicated
+  `custom_headers` and prunes flat/stale provider entries. Tests added for each
+  (duplicate table, stale table, rotated env, pruned provider, dedupe, cleanup,
+  stale flat entry removal).
+- Version identity in telemetry: probe and tier `User-Agent` now carry
+  `version.Version` instead of hard-coded `omega-auto-services/2|3`.
+- Services activated for real: rebuilt the binaries, refreshed
+  `~/.local/bin/omega-auto-services`, killed a stale manual daemon that held the
+  lock (the only reason systemd kept reporting `another cycle is already
+  running`), and enabled and started the systemd **user** unit plus the
+  30-minute `omega-auto-services-sync.timer`. The root unit was written by
+  mistake and removed: a system unit runs with `$HOME=/root` and cannot read the
+  operator's settings or `~/.zshrc` accounts.
+- Installer templates learned the lesson: macOS launchd plists now set `HOME`,
+  and the Linux unit sets `HOME` + `XDG_CONFIG_HOME` so a system-scope install
+  reads the same settings file the `config` command writes.
+- Wrote `docs/AUDIT-REPORTS.md`: every substantive sub-agent report from the
+  session database, verbatim, so no audit finding is lost.
+
+Verification: `go build ./...`, `go test -race -count=1 ./...` green;
+`systemctl --user status omega-auto-services` active and a full probe cycle
+applied provider updates; `omega-auto-services install --dry-run` output
+matches the installed units.
+
+---
+
+## Phase 14 — Session reconstruction and the continuation pass (2026-12-08)
+
+Instructions (verbatim): "you lost the context of what we were working on, this
+is the first instruction I gave you [study the ai session in the db file and
+make a deep analysis of the project to know how to continue from where the agent
+stopped] and the second is [take another tour of the db file and then continue
+from where the agents stopped; run multiple agents; most of the implementations
+are still lacking so research expansion and analysis very seriously]" +
+"check the prompts that I gave and make them a priority" + "remove deepai from
+the setup, and focus on the rest of the work" + "use more than 2 agents... check
+all the instructions... see if they were well carried out" + "one more
+capability: if it finds any project with the agent folder... create a config
+specifically for that project... protected and hidden... the user can still
+modify... a backup... a command to restore... another to generate one manually"
++ the Codex `wire_api = "chat"` error + the Codex/Crush diagnostic prompt.
+
+Steps:
+
+- **Context recovery**: read the previous session out of
+  `.crush/crush.db` (5,803 messages, Nov 5 – Dec 8) and reconstructed every
+  instruction, the audit reports (all 15 preserved in
+  `docs/AUDIT-REPORTS.md`) and the exact stopping point (the agent was
+  mid-fix on the memory ledger cap test).
+- **Nine agents** ran in parallel: five code audits (autosvc core, autosvc
+  writers, bridge/MCP, settings/feed, build/CI) and four instruction-coverage
+  verifications (early instructions, platform, bridge, deepai/docs), plus web
+  research (Codex wire API, NVIDIA Responses support, the JWT error's origin).
+- **Root causes proved, not guessed**: NVIDIA has no `/v1/responses` (live probe:
+  404); NVIDIA parses any non-`nvapi-` credential as a JWT and answers
+  401 "Invalid JWT serialization: Missing dot delimiter(s)" (live probe);
+  Codex 0.174 removed `wire_api = "chat"` (openai/codex PR #10157) and the
+  documented bridge pattern for hosted NVIDIA is exactly the one this tool now
+  writes.
+- **Fixes** (all with tests): bridge routing for Codex + `token --bridge` +
+  no `models` array; crushrc strict parser (never `eval`) + family key-prefix
+  guards; settings family decode by prefix (a cross-provider key-routing bug);
+  feed fail-closed + URL join + Retry-After + no body reflection; auth token
+  actually stored on the feed server; limited-model aware rc writers in every
+  path; probe-schedule persistence on failure; per-model backoff escalation;
+  per-modality probe timeouts; mediafix CAS + post-write verification; Gemini
+  tool calling + streaming usage; Responses stream lifecycle + incomplete
+  status; Claude Code (bridge `/v1/messages` + `write-claude`); deepai provider
+  removal + deepai-code writer restored; project config capability; compose
+  SSL opt-out; systemd/installer unit sandboxing; memory ceiling; updater size
+  verification; Zed null-map, Antigravity, goose, .bak hardening.
+- **Deployment**: every fix was rebuilt and installed on the running daemon
+  (bin/auto-services, bin/media-mcp) as it landed; the Codex chain and the
+  crushrc were regenerated and verified end-to-end (bridge
+  `/v1/responses` → NVIDIA → 200).
+- **Documentation**: AGENTS.md (subcommands, bridge surface, project config,
+  coarena, media timeout, memory limit), TRACEABILITY rows 19-37, .env.example.
+
+Verification: `go build ./...`, `go vet ./...`, `go test ./...` (15 packages)
+green throughout; final binaries built; daemon and MCP server running the
+current build; live configs (`~/.codex/config.toml`, `~/.config/crush/crushrc`,
+`~/.pi/agent/models.json`, `.omega/project.json`) regenerated and syntax-checked.
+
+Not done (out of scope this pass): Claude Code compaction client integration,
+vLLM/other families, and the daemon-side Claude `customHeaders` nuance.

@@ -1,0 +1,51 @@
+---
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: ['--maxkb=500']
+      - id: detect-private-key
+      - id: detect-secrets
+        args: ['--baseline', '.secrets.baseline']
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.22.1
+    hooks:
+      - id: gitleaks
+
+  - repo: local
+    hooks:
+      # The Go module lives in omega/, so every Go hook runs there.
+      - id: go-fmt
+        name: go fmt
+        entry: bash -c 'cd omega && go fmt ./...'
+        language: system
+        files: \.go$
+        pass_filenames: false
+
+      - id: go-vet
+        name: go vet
+        entry: bash -c 'cd omega && go vet ./...'
+        language: system
+        files: \.go$
+        pass_filenames: false
+
+      - id: go-test-short
+        name: go test -short
+        entry: bash -c 'cd omega && go test -short -count=1 ./...'
+        language: system
+        files: \.go$
+        pass_filenames: false
+
+      - id: gofumpt
+        name: gofumpt check
+        entry: >-
+          bash -c 'cd omega && out="$(gofumpt -l -d .)";
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi'
+        language: system
+        files: \.go$
+        pass_filenames: false

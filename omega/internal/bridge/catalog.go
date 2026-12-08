@@ -1,0 +1,260 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// loadAccountState reads the daemon's persisted tier/limit state for an account.
+func (s *Server) loadAccountState(accountID string) persistedAccount {
+	var state persistedAccount
+	if s.cfg.StateDir == "" {
+		return state
+	}
+	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, accountID+".account.json"))
+	if err != nil {
+		return state
+	}
+	_ = json.Unmarshal(data, &state)
+	return state
+}
+
+// loadModelState reads the daemon's persisted model state for one model.
+func (s *Server) loadModelState(accountID, model string) (persistedModel, bool) {
+	if s.cfg.StateDir == "" {
+		return persistedModel{}, false
+	}
+	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, accountID+".state.json"))
+	if err != nil {
+		return persistedModel{}, false
+	}
+	var state persistedProvider
+	if err := json.Unmarshal(data, &state); err != nil {
+		return persistedModel{}, false
+	}
+	entry, ok := state.Models[model]
+	return entry, ok
+}
+
+type upstreamEntry struct {
+	ID            string `json:"id"`
+	Label         string `json:"label"`
+	ContextLength int    `json:"context_length"`
+	ContextWindow int    `json:"context_window"`
+	Pricing       *struct {
+		Input      float64 `json:"input_usd_per_1m"`
+		Output     float64 `json:"output_usd_per_1m"`
+		CacheRead  float64 `json:"cache_read_usd_per_1m"`
+		CacheWrite float64 `json:"cache_write_usd_per_1m"`
+	} `json:"pricing"`
+}
+
+func (e upstreamEntry) free() bool {
+	if strings.HasSuffix(e.ID, ":free") {
+		return true
+	}
+	if e.Pricing == nil {
+		return false
+	}
+	return e.Pricing.Input == 0 && e.Pricing.Output == 0 && e.Pricing.CacheRead == 0 && e.Pricing.CacheWrite == 0
+}
+
+// modelGated reports whether the persisted per-model limit excludes this model
+// right now (same rule as tier eligibility in eligible()).
+func modelGated(state persistedModel, now time.Time) bool {
+	return state.LimitKind != "" && (state.LimitUntil.IsZero() || state.LimitUntil.After(now))
+}
+
+// accountGated reports whether the persisted account-level limit excludes this
+// account right now.
+func accountGated(state persistedAccount, now time.Time) bool {
+	return state.LimitKind != "" && (state.LimitUntil.IsZero() || state.LimitUntil.After(now))
+}
+
+// tierEligible applies the same gating rules as eligible() to a catalog entry
+// candidate: free vs paid tier, exhaustion and the models_enabled flag.
+func tierEligible(state persistedAccount, free bool, modelsPolicy string) bool {
+	if free {
+		if state.FreeExhausted {
+			return false
+		}
+	} else if !state.OnPlan || state.PlanExhausted {
+		return false
+	}
+	// models_enabled gates every model from this account, free or paid, once
+	// the daemon knows the flag (same rule as tier eligibility in eligible()).
+	if state.ModelsEnabledKnown && !state.ModelsEnabled {
+		return false
+	}
+	if !free && !strings.EqualFold(modelsPolicy, "all") {
+		return false
+	}
+	return true
+}
+
+// RefreshCatalog fetches every account's model list and rebuilds the served
+// catalog, filtered by tier eligibility and the registration policy. Models
+// whose id collides across accounts collapse to one entry (first family wins).
+// On a failed fetch for any account the previously served catalog is kept for
+// that account's models instead of dropping or caching an empty list.
+func (s *Server) RefreshCatalog(ctx context.Context) error {
+	now := time.Now()
+	byID := map[string]CatalogEntry{}
+	var order []string
+	seenAccount := map[string]bool{}
+	for _, accounts := range s.accounts {
+		for _, account := range accounts {
+			if seenAccount[account.account.ID] {
+				continue
+			}
+			seenAccount[account.account.ID] = true
+			entries, err := s.fetchModels(ctx, account)
+			if err != nil {
+				s.logger.Warn("bridge catalog fetch failed; keeping previous model list", "provider", account.account.ID, "error", err)
+				s.retainAccountModels(account, byID, &order)
+				continue
+			}
+			state := s.loadAccountState(account.account.ID)
+			for _, entry := range entries {
+				// Families without a free/paid split (NVIDIA) are free by
+				// definition even when their catalog carries no pricing.
+				free := entry.free() || !account.account.FreeSuffix
+				if !tierEligible(state, free, s.cfg.ModelsPolicy) {
+					continue
+				}
+				if accountGated(state, now) {
+					continue
+				}
+				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok && modelGated(ms, now) {
+					continue
+				}
+				id := account.account.Family + "/" + entry.ID
+				if _, exists := byID[id]; exists {
+					continue
+				}
+				ctxWindow := entry.ContextLength
+				if ctxWindow == 0 {
+					ctxWindow = entry.ContextWindow
+				}
+				catalogEntry := CatalogEntry{
+					ID: id, Family: account.account.Family, Model: entry.ID,
+					Free: free, Label: entry.Label, Context: ctxWindow,
+				}
+				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok {
+					catalogEntry.Modalities = modalitiesOf(ms)
+				}
+				byID[id] = catalogEntry
+				order = append(order, id)
+			}
+		}
+	}
+	sort.Strings(order)
+	catalog := make([]CatalogEntry, 0, len(order))
+	for _, id := range order {
+		catalog = append(catalog, byID[id])
+	}
+	s.mu.Lock()
+	s.catalog = catalog
+	s.byID = byID
+	s.mu.Unlock()
+	s.logger.Info("bridge catalog refreshed", "models", len(catalog))
+	return nil
+}
+
+// retainAccountModels carries an account's currently served models over to a
+// rebuilt catalog so a failed upstream /models fetch never empties the list.
+func (s *Server) retainAccountModels(account *accountState, byID map[string]CatalogEntry, order *[]string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, entry := range s.catalog {
+		if entry.Family != account.account.Family {
+			continue
+		}
+		if _, ok := s.byID[entry.ID]; !ok {
+			continue
+		}
+		if _, exists := byID[entry.ID]; exists {
+			continue
+		}
+		byID[entry.ID] = entry
+		*order = append(*order, entry.ID)
+	}
+}
+
+func (s *Server) fetchModels(ctx context.Context, account *accountState) ([]upstreamEntry, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(account.account.BaseURL, "/")+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+account.account.Key)
+	request.Header.Set("Accept", "application/json")
+	resp, err := s.client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("model list HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Data []upstreamEntry `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&body); err != nil {
+		return nil, err
+	}
+	return body.Data, nil
+}
+
+// StartCatalogRefresher refreshes the catalog on an interval until ctx ends.
+func (s *Server) StartCatalogRefresher(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = s.RefreshCatalog(ctx)
+			}
+		}
+	}()
+}
+
+// modalitiesOf turns the daemon's per-model probe verdicts into the input list
+// the surfaces advertise. Text is always present; anything the probe has not
+// answered conclusively stays out, so a client never gets a modality the
+// provider would reject.
+func modalitiesOf(state persistedModel) []string {
+	modalities := []string{"text"}
+	for _, verdict := range []struct{ flag, name string }{
+		{state.ImageSupport, "image"},
+		{state.AudioSupport, "audio"},
+		{state.VideoSupport, "video"},
+	} {
+		if verdict.flag == "yes" {
+			modalities = append(modalities, verdict.name)
+		}
+	}
+	return modalities
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}

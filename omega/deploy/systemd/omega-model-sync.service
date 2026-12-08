@@ -1,0 +1,14 @@
+# One probe/sync pass: refreshes the Crush allowlists, then the pi and Zed
+# configs, from the live provider catalogs. Credentials are read from the
+# environment or, because this is a service, from ~/.zshrc (the daemon parses
+# only <FAMILY>_AGENT_<N> lines; nothing is executed).
+[Unit]
+Description=Omega model sync (Crush/pi/Zed allowlists)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omega-auto-services once
+UMask=0077
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+SyslogIdentifier=omega-model-sync

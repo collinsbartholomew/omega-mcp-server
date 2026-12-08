@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.27.3"
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build every platform and the update manifest
+        working-directory: omega
+        run: |
+          make dist \
+            VERSION="${GITHUB_REF_NAME#v}" \
+            COMMIT="${GITHUB_SHA::7}"
+
+      - name: Publish the release
+        working-directory: omega
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*/*.tar.gz dist/*/*.zip dist/*/*.sha256 dist/*/latest.json \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

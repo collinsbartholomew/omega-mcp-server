@@ -1,0 +1,101 @@
+package autosvc
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+func ensureStateDirs(cfg Config) error {
+	for _, dir := range []string{cfg.StateDir, cfg.ProviderDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureConfigDir(cfg Config) error {
+	if err := os.MkdirAll(cfg.ConfigDir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(cfg.ConfigDir, 0o700)
+}
+
+func atomicWrite(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	file, err := os.CreateTemp(dir, ".omega-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
+	defer func() {
+		if tmp != "" {
+			os.Remove(tmp)
+		}
+	}()
+
+	if err := file.Chmod(perm); err != nil {
+		file.Close()
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := replaceFile(tmp, path); err != nil {
+		return err
+	}
+	tmp = ""
+
+	if dirFile, err := os.Open(dir); err == nil {
+		dirFile.Sync()
+		dirFile.Close()
+	}
+	return nil
+}
+
+func readLimited(path string, limit int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+	}
+	return io.ReadAll(io.LimitReader(file, limit))
+}
+
+func checkKeyPermissions(path string, logger *slog.Logger) {
+	// Windows has no POSIX mode bits; os.FileMode there is synthesized and
+	// would produce a false warning.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		logger.Warn("key file is readable by group or others", "path", path, "mode", fmt.Sprintf("%04o", info.Mode().Perm()))
+	}
+}

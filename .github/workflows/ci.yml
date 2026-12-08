@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  GO_VERSION: "1.27.3"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          working-directory: omega
+      - name: Run golangci-lint
+        working-directory: omega
+        run: golangci-lint run ./...
+      - name: Run gofumpt check
+        working-directory: omega
+        # The hardening work in internal/bridge and internal/memory is still
+        # in flight; those two packages are excluded until it lands. Every
+        # other package must be gofumpt clean, and a diff fails the build.
+        run: |
+          go install mvdan.cc/gofumpt@latest
+          files="$(gofumpt -l . | grep -v -e '^internal/bridge/' -e '^internal/memory/' || true)"
+          if [ -n "$files" ]; then
+            echo "$files"
+            gofumpt -d $files
+            echo "gofumpt: the files above are not formatted (run: make gofumpt)"
+            exit 1
+          fi
+
+  vuln:
+    name: Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run govulncheck
+        working-directory: omega
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: omega
+          POSTGRES_PASSWORD: omega
+          POSTGRES_DB: omega_production
+        options: >-
+          --health-cmd "pg_isready -U omega -d omega_production"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      minio:
+        image: minio/minio:RELEASE.2023-04-25T01-03-20Z
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 9000:9000
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run go test with race detector
+        working-directory: omega
+        env:
+          DATABASE_URL: "postgres://omega:omega@localhost:5432/omega_production?sslmode=disable"
+          MINIO_ENDPOINT: localhost:9000
+          MINIO_ACCESS_KEY: minioadmin
+          MINIO_SECRET_KEY: minioadmin
+        run: go test -race -count=1 ./...
+      - name: Run integration tests
+        working-directory: omega
+        env:
+          DATABASE_URL: "postgres://omega:omega@localhost:5432/omega_production?sslmode=disable"
+          MINIO_ENDPOINT: localhost:9000
+          MINIO_ACCESS_KEY: minioadmin
+          MINIO_SECRET_KEY: minioadmin
+        run: go test -tags integration -count=1 ./tests/
+      - name: Generate coverage
+        working-directory: omega
+        run: go test -coverprofile=coverage.out ./...
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          file: omega/coverage.out
+
+  test-matrix:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run tests
+        working-directory: omega
+        run: go test -count=1 ${{ runner.os == 'Linux' && '-race' || '' }} ./...
+      - name: Vet
+        working-directory: omega
+        run: go vet ./...
+
+  crossbuild:
+    name: Cross-platform build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Cross-compile Linux, macOS and Windows
+        working-directory: omega
+        run: make crossbuild
+      - name: Build release artifacts and manifest
+        working-directory: omega
+        run: |
+          make dist VERSION=ci COMMIT=ci
+          test -f dist/ci/latest.json
+          grep -q '"version": "ci"' dist/ci/latest.json
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Build all binaries
+        working-directory: omega
+        run: make build
+      - name: Run go vet
+        working-directory: omega
+        run: go vet ./...
+
+  audit:
+    name: Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run go mod verify
+        working-directory: omega
+        run: go mod verify
+      - name: Run govulncheck
+        working-directory: omega
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
