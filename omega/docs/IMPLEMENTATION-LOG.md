@@ -465,3 +465,11 @@ Fixes:
 - **Isolation**: writers refuse to touch a non-object section rather than replacing it (hermes, antigravity, claude, goose), and only omega-owned entries are deleted.
 
 Verification: all 17 packages green, vet, crossbuild (6 platforms), live daemon + MCP on the final build; every client config carries every provider (Crush 4 families, Codex via the bridge, Zed, pi/deepai-code, Goose, Claude Code).
+
+---
+
+## Phase 16 — Correct provider base URLs and the 404 that followed (2026-12-08)
+
+- Coarena's OpenAI-compatible base is https://coarena.ai/api/v1: every client appends its own /chat/completions, which does not exist under the bare /api (the Anthropic SDK lives there). The "Page not found" paste the user shared is exactly what a client receives from the wrong base.
+- The URL join is version-aware, so the daemon's probes and every client config compose correctly from either shape.
+- Base URLs corrected in the family defaults and the live settings; every client config regenerated (Crush, pi/deepai-code, Zed, Goose, Codex via the bridge); the bridge's rotation path verified end to end against Coarena (200, answered).
