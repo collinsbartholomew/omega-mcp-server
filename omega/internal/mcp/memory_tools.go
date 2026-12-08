@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -263,4 +265,22 @@ func (t *MemoryTools) Status(ctx context.Context, req *mcpsdk.CallToolRequest, i
 		return nil, StatusOutput{}, err
 	}
 	return nil, StatusOutput{Status: store.Status(input.Turns, input.EstimatedTokens, input.ContextWindow), Digest: store.Digest()}, nil
+}
+
+// InstructionsFor renders the handshake block for one deployment: the generic
+// discipline plus the concrete paths and numbers this install uses, because a
+// block that does not name the ledger path or the session id is a block the
+// agent cannot follow.
+func InstructionsFor(root string, cfg memory.Config) string {
+	ledger := "<workspace>/.omega/progress/PROGRESS-<session>.md"
+	if strings.TrimSpace(root) != "" {
+		ledger = filepath.Join(root, ".omega", "progress", "PROGRESS-<session>.md")
+	}
+	return fmt.Sprintf(`Memory discipline (Omega MCP):
+- Your ledger for this workspace is %s. Start each session with progress_read, and report the session id the tools give you back.
+- Append one line with progress_append after every milestone, decision, verified fact, failed approach or expensive command result; pick the section it belongs to (decisions, facts, questions, errors, files).
+- Call context_status periodically; when it reports compaction due (or about every %d turns), call context_compact with a structured summary: decisions, facts, open questions, errors, files, turns and estimated_tokens from your own usage. Never drop decisions, open questions, goal changes or errors.
+- Recover compacted-away detail with memory_search instead of re-reading large files.
+- One line per entry, never store secrets, always report the session id in your replies.`,
+		ledger, cfg.AfterTurns)
 }

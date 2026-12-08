@@ -42,6 +42,8 @@ func bridgeConfig(cfg Config, logger *slog.Logger) bridge.Config {
 		Rotation: cfg.BridgeRotation, Cooldown: cfg.BridgeCooldown,
 		ModelsPolicy: cfg.BridgeModelsPolicy, Accounts: accounts, StateDir: cfg.ProviderDir,
 		Memory: memoryConfigFromSettings(cfg.Memory), Logger: logger,
+		ToolOutputCap: cfg.MCPToolOutputCap,
+		MCPModels:     append([]string(nil), cfg.MCPModels...),
 	}
 }
 
@@ -86,6 +88,12 @@ func runBridgeCommand(args []string, cfg Config, logger *slog.Logger) int {
 		}
 		return 0
 	case "mcp":
+		if !cfg.MCPEnabled {
+			// The MCP surface is a config choice: when it is off the command
+			// refuses to start, so a client launch can never resurrect it.
+			fmt.Fprintln(os.Stderr, "omega MCP is disabled (mcp.enabled=false)")
+			return 2
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if err := server.RefreshCatalog(ctx); err != nil {

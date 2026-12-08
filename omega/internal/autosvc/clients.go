@@ -637,6 +637,20 @@ func WriteAntigravityConfig(cfg Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The MCP registration is a config choice: with mcp.enabled=false the
+	// client keeps its own servers and no omega entry is written.
+	if !cfg.MCPEnabled {
+		if _, managed := servers["omega"]; managed {
+			delete(servers, "omega")
+			doc["mcpServers"] = servers
+			out, err := json.MarshalIndent(doc, "", "  ")
+			if err != nil {
+				return err
+			}
+			return backupAndWrite(target.Path, append(out, '\n'), logger)
+		}
+		return nil
+	}
 	entry := map[string]any{
 		"command": exe,
 		"args":    []string{"bridge", "mcp"},

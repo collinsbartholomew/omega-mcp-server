@@ -51,7 +51,11 @@ type Config struct {
 	// StateDir is the daemon provider state directory (account/model limits).
 	StateDir string
 	Memory   memory.Config
-	Logger   *slog.Logger
+	// ToolOutputCap bounds every MCP tool result in characters (0 = default).
+	ToolOutputCap int
+	// MCPModels scopes the MCP surfaces (empty = everything).
+	MCPModels []string
+	Logger    *slog.Logger
 }
 
 // CatalogEntry is one model served by the bridge.
@@ -605,43 +609,75 @@ func copyHeaders(dst, src http.Header) {
 // passed through untouched and never rotate or bench an account. The largest
 // Retry-After seen across failed upstream responses is carried into
 // LimitExhausted so clients can back off correctly.
+//
+// A provider that answers a server-busy status (503/502/504) is asking the
+// caller to wait, not reporting a broken account: when every account is busy
+// the bridge waits the provider's own hint (five seconds by default, capped at
+// ten) and retries the whole rotation once, so a transient overload serves the
+// turn instead of failing the agent run.
 func (s *Server) forward(ctx context.Context, family, model string, free bool, path string, body []byte, headers http.Header) (*http.Response, string, error) {
 	accounts := s.eligible(family, model, free)
 	if len(accounts) == 0 {
 		return nil, "", fmt.Errorf("no eligible account for %s", model)
 	}
 	order := s.order(accounts)
+	const busyRounds = 2
 	var lastErr error
 	var maxRetryAfter time.Duration
 	anyLimited := false
-	for _, account := range order {
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(account.account.BaseURL, "/")+path, bytesReader(body))
-		if err != nil {
-			return nil, "", err
-		}
-		copyClientHeaders(request.Header, headers)
-		request.Header.Set("Authorization", "Bearer "+account.account.Key)
-		request.Header.Set("Content-Type", "application/json")
-		resp, err := s.client.Do(request)
-		if err != nil {
-			lastErr = err
-			s.noteFailure(account.account.ID, 0, 0)
-			continue
-		}
-		if rateLimitedStatus(resp.StatusCode) {
-			after := retryAfterFrom(resp)
-			if after > maxRetryAfter {
-				maxRetryAfter = after
+	for round := 0; round < busyRounds; round++ {
+		busyOnly := true
+		anyLimited = false
+		if round > 0 {
+			wait := 5 * time.Second
+			if maxRetryAfter > 0 && maxRetryAfter < wait {
+				wait = maxRetryAfter
 			}
-			anyLimited = true
-			s.noteFailure(account.account.ID, resp.StatusCode, after)
-			s.noteModelFailure(account.account.ID, model, resp.StatusCode, after)
-			s.logger.Warn("bridge rotating after provider limit", "provider", account.account.ID, "status", resp.StatusCode, "retry_after", after.String())
-			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("provider %s returned HTTP %d", account.account.ID, resp.StatusCode)
-			continue
+			s.logger.Debug("bridge waiting out provider overload", "wait", wait.String(), "round", round)
+			select {
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			case <-time.After(wait):
+			}
 		}
-		return resp, account.account.ID, nil
+		for _, account := range order {
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(account.account.BaseURL, "/")+path, bytesReader(body))
+			if err != nil {
+				return nil, "", err
+			}
+			copyClientHeaders(request.Header, headers)
+			request.Header.Set("Authorization", "Bearer "+account.account.Key)
+			request.Header.Set("Content-Type", "application/json")
+			resp, err := s.client.Do(request)
+			if err != nil {
+				lastErr = err
+				busyOnly = false
+				s.noteFailure(account.account.ID, 0, 0)
+				continue
+			}
+			if rateLimitedStatus(resp.StatusCode) {
+				after := retryAfterFrom(resp)
+				if after > maxRetryAfter {
+					maxRetryAfter = after
+				}
+				if resp.StatusCode < 500 {
+					busyOnly = false
+				}
+				anyLimited = true
+				s.noteFailure(account.account.ID, resp.StatusCode, after)
+				s.noteModelFailure(account.account.ID, model, resp.StatusCode, after)
+				s.logger.Warn("bridge rotating after provider limit", "provider", account.account.ID, "status", resp.StatusCode, "retry_after", after.String())
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("provider %s returned HTTP %d", account.account.ID, resp.StatusCode)
+				continue
+			}
+			return resp, account.account.ID, nil
+		}
+		// Every account reported a provider-side overload: wait once and try
+		// the whole rotation again before giving up.
+		if !(anyLimited && busyOnly && round+1 < busyRounds) {
+			break
+		}
 	}
 	if anyLimited {
 		return nil, "", &LimitExhausted{RetryAfter: maxRetryAfter}
@@ -839,7 +875,31 @@ func (s *Server) SetCatalog(entries []CatalogEntry) {
 
 // Catalog returns a snapshot of the served models.
 func (s *Server) Catalog() []CatalogEntry {
+	return s.CatalogFor(nil)
+}
+
+// CatalogFor returns the catalog filtered by the operator's scope: an empty
+// scope returns everything.
+func (s *Server) CatalogFor(scope []string) []CatalogEntry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return append([]CatalogEntry(nil), s.catalog...)
+	if len(scope) == 0 {
+		return append([]CatalogEntry(nil), s.catalog...)
+	}
+	allowed := make([]string, 0, len(scope))
+	for _, id := range scope {
+		if id = strings.TrimSpace(id); id != "" {
+			allowed = append(allowed, id)
+		}
+	}
+	out := make([]CatalogEntry, 0, len(s.catalog))
+	for _, entry := range s.catalog {
+		for _, id := range allowed {
+			if entry.ID == id || strings.HasPrefix(entry.ID, strings.TrimSuffix(id, "*")) || id == "*" {
+				out = append(out, entry)
+				break
+			}
+		}
+	}
+	return out
 }

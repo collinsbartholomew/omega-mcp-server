@@ -59,8 +59,10 @@ func TestWriteGooseConfigWritesOneFilePerAccount(t *testing.T) {
 	if err := json.Unmarshal(nvidia, &nim); err != nil {
 		t.Fatal(err)
 	}
-	if nim.APIKeyEnv != "NVIDIA_AGENT_1" {
-		t.Errorf("api_key_env = %q, want the variable name not the key", nim.APIKeyEnv)
+	// goose resolves api_key_env in its own process, so a GUI launch never
+	// sees it: the file carries the literal key (0600, machine-local).
+	if nim.APIKey != "nvapi-a" {
+		t.Errorf("api_key = %q, want the literal key", nim.APIKey)
 	}
 	if nim.BaseURL != "https://integrate.api.nvidia.com/v1" {
 		t.Errorf("base_url = %q", nim.BaseURL)
@@ -72,7 +74,9 @@ func TestWriteGooseConfigWritesOneFilePerAccount(t *testing.T) {
 		t.Errorf("display_name missing:\n%s", nvidia)
 	}
 	// The provider file must never carry the literal account key.
-	assertNoSecretInTree(t, dir, "nvapi-a", "")
+	// The goose file is a machine-local 0600 file (like the Hermes .env and
+	// Zed settings), so the literal key is expected inside it.
+	assertNoSecretInTree(t, dir, "nvapi-a", filepath.Join(dir, "nvidia1.json"))
 }
 
 func TestWriteGooseConfigIsIdempotentAndUnchangedSkipsWrite(t *testing.T) {

@@ -364,3 +364,33 @@ func TestGeminiStreamDeliversUsageOnlyChunk(t *testing.T) {
 		t.Errorf("finish reason missing:\n%s", rec.Body.String())
 	}
 }
+
+// A provider that answers 503 on every account is asking the caller to wait,
+// not reporting a broken account: the bridge must wait once and retry instead
+// of failing the turn.
+func TestForwardWaitsOutBusyOverload(t *testing.T) {
+	var attempts int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"served"}}]}`))
+	}))
+	defer upstream.Close()
+	srv := newBridge(t, t.TempDir(), Account{ID: "hms", Family: "hms", BaseURL: upstream.URL + "/v1", Key: "k"})
+	srv.SetCatalog([]CatalogEntry{{ID: "hms/a:free", Family: "hms", Model: "a:free", Free: true}})
+	resp, _, err := srv.forward(context.Background(), "hms", "a:free", true, "/chat/completions", []byte(`{"model":"a:free"}`), nil)
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200 after the retry", resp.StatusCode)
+	}
+	if attempts != 2 {
+		t.Errorf("attempts = %d, want one retry", attempts)
+	}
+}

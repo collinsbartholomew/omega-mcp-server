@@ -38,9 +38,11 @@ type fakeNIM struct {
 	visionStatus    int
 	visionBody      string
 	modelsHook      func(*http.Request)
-	requests        []string
-	current         int
-	maxConcurrent   int
+	// minMaxTokens emulates providers that reject a too-small request budget.
+	minMaxTokens  int
+	requests      []string
+	current       int
+	maxConcurrent int
 }
 
 func newFakeNIM(t *testing.T, models ...string) *fakeNIM {
@@ -85,6 +87,12 @@ func (f *fakeNIM) setModelsDelay(delay time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.modelsDelay = delay
+}
+
+func (f *fakeNIM) setMinMaxTokens(min int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.minMaxTokens = min
 }
 
 func (f *fakeNIM) setModelsHook(hook func(*http.Request)) {
@@ -186,10 +194,20 @@ func (f *fakeNIM) handle(w http.ResponseWriter, r *http.Request) {
 	case "/chat/completions":
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		var payload struct {
-			Model string `json:"model"`
+			Model     string `json:"model"`
+			MaxTokens int    `json:"max_tokens"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		minMaxTokens := f.minMaxTokens
+		f.mu.Unlock()
+		if minMaxTokens > 0 && payload.MaxTokens > 0 && payload.MaxTokens < minMaxTokens {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"message":"max_tokens must be at least 512"}}`)
 			return
 		}
 		f.mu.Lock()

@@ -16,6 +16,7 @@ func clientTestConfig(t *testing.T) (Config, string) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := testConfig(t)
+	cfg.MCPEnabled = true
 	cfg.ConfigDir = filepath.Join(dir, "crush")
 	cfg.ProviderDir = filepath.Join(dir, "state")
 	if err := os.MkdirAll(cfg.ConfigDir, 0o700); err != nil {

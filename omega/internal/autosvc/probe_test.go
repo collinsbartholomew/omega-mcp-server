@@ -354,3 +354,31 @@ func TestProbeChatMediaTextOnlyRejectionPhrasings(t *testing.T) {
 		})
 	}
 }
+
+// A model that rejects the probe's small token budget is reachable, not dead:
+// the probe retries once with a realistic budget and registers it.
+func TestProbeRetriesOnMaxTokensComplaint(t *testing.T) {
+	fake := newFakeNIM(t, "org/a")
+	fake.setMinMaxTokens(512) // the 16-token probe budget must be retried larger
+	cfg := testConfig(t)
+	provider := nvidia1Provider(cfg, fake.URL())
+	cfg.Providers = []Provider{provider}
+	writeProviderKey(t, provider, "test-key")
+	service := newTestService(t, cfg, discardLogger())
+	report := service.RunCycle(context.Background())
+	if report.TimedOut {
+		t.Fatal("cycle timed out")
+	}
+	state, _ := loadProviderState(cfg, provider, discardLogger())
+	if got := state.Models["org/a"].Status; got != StatusOK {
+		t.Errorf("status = %q, want ok (a token-budget 400 must not kill the model)", got)
+	}
+	// A gated attempt never reaches the request log, so one logged request is
+	// the retry itself.
+	fake.mu.Lock()
+	attempts := len(fake.requests)
+	fake.mu.Unlock()
+	if attempts != 1 {
+		t.Errorf("chat attempts = %d, want exactly the retry", attempts)
+	}
+}

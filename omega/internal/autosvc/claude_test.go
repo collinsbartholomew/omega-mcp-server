@@ -14,6 +14,7 @@ func claudeTestConfig(t *testing.T) Config {
 	t.Helper()
 	t.Setenv("NVIDIA_AGENT_1", "")
 	cfg := testConfig(t)
+	cfg.MCPEnabled = true
 	dir := t.TempDir()
 	cfg.Clients = settings.Clients{
 		Claude: settings.ClaudeTarget{

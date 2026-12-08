@@ -73,7 +73,9 @@ func WriteClaudeConfig(cfg Config, logger *slog.Logger) error {
 	doc["env"] = encoded
 
 	// The bridge also speaks MCP: register omega when the MCP surface is on.
-	if cfg.Clients.Claude.MCP {
+	// mcp.enabled=false (the global switch) turns every writer off, so a
+	// config-population-only install carries no MCP entries at all.
+	if cfg.Clients.Claude.MCP && cfg.MCPEnabled {
 		servers := map[string]any{}
 		if raw, ok := doc["mcpServers"]; ok {
 			if err := json.Unmarshal(raw, &servers); err != nil {

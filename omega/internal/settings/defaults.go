@@ -181,7 +181,7 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			Timeout:    Duration(120 * time.Second),
 			MaxRetries: 3,
 		},
-		MCP: MCP{Name: "omega-media-mcp", Version: "1.0.0", Transport: "stdio", ToolOutputCap: 30000},
+		MCP: MCP{Name: "omega-media-mcp", Version: "1.0.0", Transport: "stdio", ToolOutputCap: 30000, Enabled: true},
 		Job: Job{
 			WorkerCount:      4,
 			QueueSize:        100,

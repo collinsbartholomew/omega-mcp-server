@@ -192,7 +192,16 @@ type CodexTarget struct {
 	// ReasoningEffort is written as a top-level model_reasoning_effort when
 	// set (leaf effort, for example "high"); empty leaves Codex's default.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// Model overrides the top-level model line for this client only: a bare
+	// model id ("gpt-6-luna") or a family-qualified one ("coarena/gpt-6-luna").
+	// Empty inherits the global agents setting.
+	Model           string `json:"model"`
 	OnlyIfInstalled bool   `json:"only_if_installed"`
+	// Rotation selects how credentials are used: "bridge" (default)
+	// rotates the account keys on limit reached; "direct" points this client
+	// at the family's own endpoint without rotation (only possible for
+	// families whose wire API the client speaks).
+	Rotation string `json:"rotation"`
 }
 
 // GooseTarget is goose's declarative custom-provider directory (one JSON file
@@ -204,10 +213,18 @@ type GooseTarget struct {
 }
 
 type HermesTarget struct {
-	Enabled         bool   `json:"enabled"`
-	Path            string `json:"path"`
-	EnvPath         string `json:"env_path"`
+	Enabled bool   `json:"enabled"`
+	Path    string `json:"path"`
+	EnvPath string `json:"env_path"`
+	// Model overrides hermes's active model for this client only (bare or
+	// family-qualified); empty inherits the global agents setting.
+	Model           string `json:"model"`
 	OnlyIfInstalled bool   `json:"only_if_installed"`
+	// Rotation selects how credentials are used: "bridge" (default)
+	// rotates the account keys on limit reached; "direct" points this client
+	// at the family's own endpoint without rotation (only possible for
+	// families whose wire API the client speaks).
+	Rotation string `json:"rotation"`
 }
 
 type AntigravityTarget struct {
@@ -219,8 +236,16 @@ type AntigravityTarget struct {
 	// SettingsPath is the CLI's own settings.json. It is explicit because
 	// deriving it from the MCP config path breaks when the user overrides
 	// that path.
-	SettingsPath    string `json:"settings_path,omitempty"`
+	SettingsPath string `json:"settings_path,omitempty"`
+	// Model overrides the default model advertised to this client; empty
+	// inherits the global agents setting.
+	Model           string `json:"model"`
 	OnlyIfInstalled bool   `json:"only_if_installed"`
+	// Rotation selects how credentials are used: "bridge" (default)
+	// rotates the account keys on limit reached; "direct" points this client
+	// at the family's own endpoint without rotation (only possible for
+	// families whose wire API the client speaks).
+	Rotation string `json:"rotation"`
 }
 
 // Memory configures the MCP context-management store: the hidden PROGRESS.md
@@ -479,12 +504,21 @@ type MCP struct {
 	Name      string `json:"name"`
 	Version   string `json:"version"`
 	Transport string `json:"transport"`
+	// Enabled is the global MCP switch. Off means no client writer registers
+	// an omega MCP server, the bridge's `mcp` command refuses to start, and
+	// the tools are only used for their side effect on the client's own
+	// model list: a config-population-only install.
+	Enabled bool `json:"enabled"`
 	// ToolOutputCap is the per-tool-result character budget. Results larger
 	// than this are truncated with a marker, and every result has its control
 	// bytes stripped, so the server can never hand a client content that
 	// poisons its session (a single NUL makes the provider reject the whole
 	// request with 422).
 	ToolOutputCap int `json:"tool_output_cap"`
+	// Models scopes which models the MCP surfaces expose: a list of
+	// family-qualified ids (empty = every available model). A "family/*"
+	// entry admits that whole family.
+	Models []string `json:"models"`
 }
 
 type Job struct {

@@ -22,8 +22,8 @@ SystemCallArchitectures=native
 ReadWritePaths=%h/.local/state/omega-auto-services %h/.config/omega %h/.config/crush
 Type=simple
 ExecStart=%h/.local/bin/omega-auto-services run
-Restart=on-failure
-RestartSec=10
+Restart=always
+RestartSec=5
 UMask=0077
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=LANG=C.UTF-8

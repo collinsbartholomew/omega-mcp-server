@@ -84,6 +84,8 @@ type NVIDIAConfig struct {
 }
 
 type MCPConfig struct {
+	Enabled bool
+	Models []string
 	Name          string
 	Version       string
 	Transport     string // "stdio" or "http"
@@ -150,6 +152,7 @@ func Load() (*Config, error) {
 			Version:       getEnv("MCP_SERVER_VERSION", "1.0.0"),
 			Transport:     getEnv("MCP_TRANSPORT", "stdio"),
 			ToolOutputCap: getEnvInt("OMEGA_MCP_TOOL_OUTPUT_CAP", 30000),
+			Enabled:       getEnvBool("OMEGA_MCP_ENABLED", true),
 		},
 		Memory: func() MemoryConfig {
 			defaults := settings.Defaults("").Memory

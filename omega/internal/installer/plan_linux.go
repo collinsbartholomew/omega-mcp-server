@@ -15,8 +15,10 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=%s run
-Restart=on-failure
-RestartSec=10
+Restart=always
+RestartSec=5
+# KillSignal/reload keep systemd from treating a normal exit as stopped
+WatchdogSec=0
 UMask=0077
 Environment=OMEGA_PROBING_ENABLED=%s
 SyslogIdentifier=%s

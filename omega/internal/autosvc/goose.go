@@ -19,8 +19,10 @@ import (
 // goose.go owns goose's declarative custom providers. goose reads one JSON file
 // per provider from ~/.config/goose/custom_providers/<id>.json (%APPDATA%\Block
 // \goose\config\custom_providers on Windows) and resolves the API key from the
-// variable named by api_key_env at request time, so the file carries the
-// <FAMILY>_AGENT_<N> name and never a literal key.
+// credentials. The variable named by api_key_env is resolved in goose's own
+// process, which a GUI launch never inherits, so the file carries the literal
+// key (0600, machine-local, exactly like the Hermes .env and Zed settings) and
+// api_key_env as a comment for operators.
 //
 // The schema is goose's DeclarativeProviderConfig / ModelInfo
 // (crates/oi-kit-providers/src/declarative.rs and
@@ -41,11 +43,13 @@ const (
 // sorts map keys, but struct fields follow the declaration order, which keeps
 // the file readable and the writer byte-for-byte idempotent).
 type gooseProvider struct {
-	Name           string            `json:"name"`
-	Engine         string            `json:"engine"`
-	DisplayName    string            `json:"display_name"`
-	Description    string            `json:"description,omitempty"`
-	APIKeyEnv      string            `json:"api_key_env"`
+	Name        string `json:"name"`
+	Engine      string `json:"engine"`
+	DisplayName string `json:"display_name"`
+	Description string `json:"description,omitempty"`
+	// APIKey is the literal credential: goose resolves api_key_env in its own
+	// process, and a GUI launch never exports the shell's variables.
+	APIKey         string            `json:"api_key"`
 	BaseURL        string            `json:"base_url"`
 	Models         []gooseModel      `json:"models"`
 	Headers        map[string]string `json:"headers,omitempty"`
@@ -99,12 +103,17 @@ func WriteGooseConfig(cfg Config, logger *slog.Logger) error {
 			logger.Warn("goose provider skipped: no models in the allowlist", "provider", provider.ID)
 			continue
 		}
+		key, keyErr := loadProviderKey(provider, logger)
+		if keyErr != nil {
+			logger.Warn("goose provider skipped: no usable key", "provider", provider.ID, "error", keyErr)
+			continue
+		}
 		doc := gooseProvider{
 			Name:           provider.ID,
 			Engine:         "openai",
 			DisplayName:    gooseDisplayName(provider),
 			Description:    "Managed by omega-auto-services; edits are overwritten on the next sync.",
-			APIKeyEnv:      provider.KeyVar,
+			APIKey:         key,
 			BaseURL:        baseURL,
 			Models:         models,
 			SupportsStream: true,

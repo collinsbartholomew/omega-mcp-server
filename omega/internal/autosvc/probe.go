@@ -561,11 +561,20 @@ func (p *Prober) probeGenAI(ctx context.Context, modelID string, mtype ModelType
 
 // doProbe executes a probe request and classifies the HTTP result.
 func (p *Prober) doProbe(req *http.Request, modelID string) Result {
+	// The slot is acquired exactly once per probe, including its retry: the
+	// retry must not try to re-acquire a semaphore it already holds.
 	if !p.acquireSlot(req.Context()) {
 		return ResultTransient
 	}
 	defer p.releaseSlot()
+	return p.doProbeOnce(req, modelID, false)
+}
 
+// doProbeOnce performs one probe attempt. When a provider rejects the request
+// with a max_tokens complaint (some models demand a larger minimum), the probe
+// retries once with a realistic budget: marking such a model dead removes a
+// reachable model from the allowlist.
+func (p *Prober) doProbeOnce(req *http.Request, modelID string, retried bool) Result {
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return ResultTransient
@@ -612,6 +621,11 @@ func (p *Prober) doProbe(req *http.Request, modelID string) Result {
 	case resp.StatusCode == http.StatusBadRequest,
 		resp.StatusCode == http.StatusMethodNotAllowed,
 		resp.StatusCode == http.StatusUnprocessableEntity:
+		if !retried && maxTokensComplaint(data) {
+			if bumped, ok := bumpMaxTokens(req); ok {
+				return p.doProbeOnce(bumped, modelID, true)
+			}
+		}
 		return ResultDead
 	case resp.StatusCode == http.StatusTooManyRequests:
 		p.recordLimit(modelID, "rate", retryAfterFrom(resp))
@@ -940,4 +954,44 @@ func apiURL(base, path string) string {
 	default:
 		return trimmed + "/v1" + route
 	}
+}
+
+// maxTokensComplaint reports whether an error body complains about the request
+// token budget (a model whose minimum max_tokens is above the probe's).
+func maxTokensComplaint(body []byte) bool {
+	text := strings.ToLower(string(body))
+	for _, marker := range []string{"max_tokens", "max tokens", "minimum", "too low", "must be greater", "between 1 and"} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// bumpMaxTokens rebuilds a probe request with a realistic token budget.
+func bumpMaxTokens(req *http.Request) (*http.Request, bool) {
+	if req.GetBody == nil {
+		return nil, false
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	if err != nil {
+		return nil, false
+	}
+	var payload map[string]any
+	if json.Unmarshal(data, &payload) != nil {
+		return nil, false
+	}
+	payload["max_tokens"] = 1024
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false
+	}
+	cloned := req.Clone(req.Context())
+	cloned.Body = io.NopCloser(bytes.NewReader(encoded))
+	cloned.ContentLength = int64(len(encoded))
+	return cloned, true
 }

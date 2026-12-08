@@ -158,6 +158,12 @@ type Config struct {
 	KeyPool   KeyPoolConfig
 	Logging   LoggingConfig
 	MediaFix  MediaFixConfig
+	// MCPEnabled is the global MCP switch (settings.mcp.enabled).
+	MCPEnabled bool
+	// MCPModels scopes which models the MCP surfaces expose (empty = all).
+	MCPModels []string
+	// MCPToolOutputCap bounds every MCP tool result in characters.
+	MCPToolOutputCap int
 }
 
 type LoggingConfig struct {
@@ -375,6 +381,9 @@ func configFromSettings(s settings.Settings, lookup func(string) string, path st
 			Level:  s.Logging.Level,
 			Output: s.Logging.Output,
 		},
+		MCPToolOutputCap: s.MCP.ToolOutputCap,
+		MCPEnabled:       s.MCP.Enabled,
+		MCPModels:        append([]string(nil), s.MCP.Models...),
 		MediaFix: MediaFixConfig{
 			Enabled:          s.MediaFix.Enabled,
 			Keep:             s.MediaFix.Keep,

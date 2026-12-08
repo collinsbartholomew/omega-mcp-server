@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	omcp "omega/internal/mcp"
@@ -13,7 +14,11 @@ import (
 // MCPServer builds the stdio/HTTP MCP server exposing the bridge: model catalog,
 // chat through the rotating accounts, live limits, and the memory tools.
 func (s *Server) MCPServer() *mcpsdk.Server {
-	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "omega-bridge", Version: "1.0.0"}, nil)
+	// The instructions travel inside the initialize handshake, so the client
+	// can put them in its system prompt: a discipline the agent is never told
+	// about is a discipline it never follows.
+	srv := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "omega-bridge", Version: "1.0.0"},
+		&mcpsdk.ServerOptions{Instructions: omcp.InstructionsFor(s.memoryRoot(), s.cfg.Memory)})
 	mcpsdk.AddTool(srv, &mcpsdk.Tool{
 		Name:        "list_models",
 		Description: "List every model the bridge can serve, with free/pro markers and context size",
@@ -26,8 +31,22 @@ func (s *Server) MCPServer() *mcpsdk.Server {
 		Name:        "limits_status",
 		Description: "Report per-account tier and active provider limits used for rotation",
 	}, s.mcpLimits)
-	omcp.RegisterMemoryTools(srv, "", s.cfg.Memory)
+	// Bridge tool results are capped and control-byte-free exactly like the
+	// media-mcp server's: one unbounded or NUL-poisoned result 422s the whole
+	// client session.
+	srv.AddSendingMiddleware(omcp.SanitizeSending(s.cfg.ToolOutputCap))
+	omcp.RegisterMemoryTools(srv, s.memoryRoot(), s.cfg.Memory)
 	return srv
+}
+
+// memoryRoot resolves where the ledger lives for this deployment: the
+// configured memory dir wins, then this process's launch directory. Never the
+// client process's cwd (stdio agents launch us with no cwd set).
+func (s *Server) memoryRoot() string {
+	if dir := strings.TrimSpace(s.cfg.Memory.Dir); dir != "" {
+		return dir
+	}
+	return ""
 }
 
 type MCPListModelsOutput struct {
@@ -35,7 +54,13 @@ type MCPListModelsOutput struct {
 }
 
 func (s *Server) mcpListModels(ctx context.Context, req *mcpsdk.CallToolRequest, input struct{}) (*mcpsdk.CallToolResult, MCPListModelsOutput, error) {
-	return nil, MCPListModelsOutput{Models: s.Catalog()}, nil
+	// The operator scopes the MCP surface per model (settings.mcp.models,
+	// family/* admits a whole family); empty means everything available.
+	return nil, MCPListModelsOutput{Models: s.CatalogFor(s.modelScope())}, nil
+}
+
+func (s *Server) modelScope() []string {
+	return s.cfg.MCPModels
 }
 
 type MCPChatInput struct {

@@ -184,27 +184,75 @@ func toDocument(s settings.Settings) (map[string]any, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
+	// JSON drops a nil slice entirely, which would hide every list setting
+	// (mcp.models, chatgpt_accounts) from the schema; an empty list states
+	// "this key exists".
+	mcp, _ := doc["mcp"].(map[string]any)
+	if mcp != nil {
+		if _, ok := mcp["models"]; !ok {
+			mcp["models"] = []any{}
+		}
+	}
+	clients, _ := doc["clients"].(map[string]any)
+	if clients != nil {
+		if codex, _ := clients["codex"].(map[string]any); codex != nil {
+			if _, ok := codex["chatgpt_accounts"]; !ok {
+				codex["chatgpt_accounts"] = []any{}
+			}
+		}
+	}
 	return doc, nil
 }
 
 // shapeDocument builds the schema of the settings: the defaults encoded as a
 // generic document. It tells `set` and `unset` which key paths exist, so a
 // typo fails loudly instead of writing a key nothing reads.
+//
+// A JSON document cannot express "this list exists but is empty", so every
+// slice the schema declares is materialised here as an empty list; otherwise a
+// list setting (mcp.models, chatgpt_accounts) could never be written.
 func shapeDocument(base settings.Settings) (map[string]any, error) {
+	// JSON cannot express "this list exists but is empty", so a nil slice is
+	// dropped from the document and the setting could never be written. The
+	// schema therefore materialises the list settings it knows about.
+	const listPaths = `{"clients":{"codex":{"chatgpt_accounts":[]},"mcp":{"models":[]}}}`
 	doc, err := toDocument(base)
 	if err != nil {
 		return nil, err
 	}
+	var lists map[string]any
+	if err := json.Unmarshal([]byte(listPaths), &lists); err != nil {
+		return nil, err
+	}
+	mergeShapeLists(doc, lists)
+	// The account map is free-form: its keys are credential variable names.
 	providers, _ := doc["providers"].(map[string]any)
 	if providers == nil {
 		providers = map[string]any{}
 		doc["providers"] = providers
 	}
-	// The account map is free-form: its keys are credential variable names.
 	if _, ok := providers["accounts"]; !ok {
 		providers["accounts"] = map[string]any{}
 	}
 	return doc, nil
+}
+
+// mergeShapeLists copies empty lists from src into dst where dst lacks the key
+// or holds a JSON null (a nil slice marshals as null, which is not a list the
+// walker can enter).
+func mergeShapeLists(dst, src map[string]any) {
+	for key, value := range src {
+		target, ok := dst[key]
+		if !ok || target == nil {
+			dst[key] = value
+			continue
+		}
+		dstMap, dstOK := target.(map[string]any)
+		srcMap, srcOK := value.(map[string]any)
+		if dstOK && srcOK {
+			mergeShapeLists(dstMap, srcMap)
+		}
+	}
 }
 
 // documentGet walks a dot path ("providers.families.0.enabled").
@@ -219,7 +267,7 @@ func documentGet(doc map[string]any, path string) (any, bool) {
 			}
 			current = value
 		case []any:
-			index, err := parseIndex(part, len(node))
+			index, err := parseIndex(part)
 			if err != nil {
 				return nil, false
 			}
@@ -285,10 +333,20 @@ func setInNode(node, shape any, parts []string, prefix string, value any) (any, 
 			return nil, fmt.Errorf("no such setting: %s", joinPath(prefix, part))
 		}
 		child, exists := container[part]
-		if !exists {
+		// A JSON null (a list setting that was never filled) is an empty
+		// container, not an unknown key; the next path element decides whether
+		// it is a list or a map when the schema's own value is null too.
+		if !exists || child == nil {
+			if isIndexLike(peekNextPart(parts)) {
+				childShape = []any{}
+			} else if childShape == nil {
+				childShape = map[string]any{}
+			}
 			switch childShape.(type) {
 			case map[string]any:
 				child = map[string]any{}
+			case []any:
+				child = []any{}
 			default:
 				return nil, fmt.Errorf("no such setting: %s", joinPath(prefix, part))
 			}
@@ -301,11 +359,20 @@ func setInNode(node, shape any, parts []string, prefix string, value any) (any, 
 		container[part] = updated
 		return container, nil
 	case []any:
-		index, err := parseIndex(part, len(container))
+		index, err := parseIndex(part)
 		if err != nil {
 			return nil, err
 		}
+		// The file's list can be shorter than the element being written (the
+		// settings were just introduced), so the list grows to the index and
+		// the elements in between stay nil (the CLI fills them).
 		shapeList, _ := shape.([]any)
+		for index >= len(container) {
+			container = append(container, nil)
+		}
+		for index >= len(shapeList) {
+			shapeList = append(shapeList, nil)
+		}
 		if index >= len(shapeList) {
 			return nil, fmt.Errorf("no such setting: %s", joinPath(prefix, part))
 		}
@@ -372,7 +439,7 @@ func unsetInNode(node, shape any, parts []string, prefix string) (any, error) {
 		container[part] = updated
 		return container, nil
 	case []any:
-		index, err := parseIndex(part, len(container))
+		index, err := parseIndex(part)
 		if err != nil {
 			return nil, err
 		}
@@ -412,9 +479,11 @@ func joinPath(prefix, part string) string {
 	return prefix + "." + part
 }
 
-func parseIndex(part string, length int) (int, error) {
+// parseIndex validates the numeric form of a list index; the bound is checked
+// by the caller, which grows the list on demand.
+func parseIndex(part string) (int, error) {
 	index := 0
-	if _, err := fmt.Sscanf(part, "%d", &index); err != nil || index < 0 || index >= length {
+	if _, err := fmt.Sscanf(part, "%d", &index); err != nil || index < 0 || index > 1024 {
 		return 0, fmt.Errorf("invalid list index %q", part)
 	}
 	return index, nil
@@ -442,4 +511,25 @@ func coerceValue(raw string) any {
 		return number
 	}
 	return raw
+}
+
+// isIndexLike reports whether a path element addresses a list element.
+func isIndexLike(part string) bool {
+	if part == "" {
+		return false
+	}
+	for _, r := range part {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// peekNextPart returns the element after the one being walked.
+func peekNextPart(parts []string) string {
+	if len(parts) < 2 {
+		return ""
+	}
+	return parts[1]
 }
