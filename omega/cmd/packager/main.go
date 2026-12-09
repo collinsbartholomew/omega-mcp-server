@@ -18,6 +18,7 @@ func main() {
 	var (
 		out        = flag.String("out", "dist/packages", "output directory")
 		maintainer = flag.String("maintainer", "Omega <noreply@example.com>", "package maintainer")
+		ver        = flag.String("version", "", "release version (defaults to the built-in one)")
 	)
 	flag.Parse()
 	binaries := map[string]map[string]string{}
@@ -58,7 +59,7 @@ func main() {
 		})
 	}
 	if err := packaging.Build(packaging.Options{
-		Output: *out, Targets: targets, Units: units, Maintainer: *maintainer,
+		Version: *ver, Output: *out, Targets: targets, Units: units, Maintainer: *maintainer,
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
