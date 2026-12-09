@@ -341,6 +341,12 @@ func candidateCredentials(r *http.Request) []string {
 	if key := r.Header.Get("x-goog-api-key"); key != "" {
 		candidates = append(candidates, key)
 	}
+	// x-api-key is the Anthropic Messages contract (Claude Code sends it for
+	// ANTHROPIC_API_KEY), and the bridge speaks that surface, so it is a
+	// credential source here too.
+	if key := r.Header.Get("x-api-key"); key != "" {
+		candidates = append(candidates, key)
+	}
 	if key := r.URL.Query().Get("key"); key != "" {
 		candidates = append(candidates, key)
 	}

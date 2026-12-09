@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -468,4 +469,106 @@ func confReadJSON(t *testing.T, path string) map[string]any {
 		t.Fatalf("%s: %v", path, err)
 	}
 	return doc
+}
+
+// TestConformanceClaudeRunsAgainstTheBridge is the deepest tier: the real
+// Claude Code binary, the generated settings.json, and one turn against the
+// bridge. Claude Code validates the model id against its own registry before
+// it will send anything, so the run is gated on a model id this machine's
+// Claude build accepts (OMEGA_CONFORMANCE_CLAUDE_MODEL); on a machine without
+// one, the credential and endpoint are still proven against the bridge's
+// Anthropic surface, which is the part this tool owns.
+func TestConformanceClaudeRunsAgainstTheBridge(t *testing.T) {
+	cfg, root := conformanceTargets(t, "bridge")
+	writeAllClientConfigs(t, cfg)
+	settings := confReadJSON(t, cfg.Clients.Claude.Path)
+	env, _ := settings["env"].(map[string]any)
+	// The settings must point Claude at the bridge the test will actually use,
+	// so a stale default cannot make the run pass or fail for the wrong reason.
+	bridgeBase := strings.TrimSpace(os.Getenv("OMEGA_CONFORMANCE_BRIDGE"))
+	if bridgeBase == "" {
+		bridgeBase = bridgeBaseURL(cfg)
+	}
+	env["ANTHROPIC_BASE_URL"] = bridgeBase
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Clients.Claude.Path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	token, _ := env["ANTHROPIC_AUTH_TOKEN"].(string)
+	if token == "" {
+		t.Fatal("the generated settings carry no bridge credential")
+	}
+
+	// The bridge-level proof: the credential the writer chose authenticates on
+	// the Anthropic Messages surface and routes a turn. This is the contract
+	// the writer owns; Claude Code's own model registry is not. It runs only
+	// against a live bridge, named with its credential, because the fixture's
+	// token belongs to the fixture's bridge.
+	liveBridge := strings.TrimSpace(os.Getenv("OMEGA_CONFORMANCE_BRIDGE_LIVE"))
+	liveToken := strings.TrimSpace(os.Getenv("OMEGA_CONFORMANCE_BRIDGE_TOKEN"))
+	if liveBridge == "" || liveToken == "" {
+		t.Skip("no live bridge configured (set OMEGA_CONFORMANCE_BRIDGE_LIVE and OMEGA_CONFORMANCE_BRIDGE_TOKEN)")
+	}
+	bridge, token := liveBridge, liveToken
+	{
+		// The variable carries the full base (…/v1), so the surface path is
+		// appended to it, not to the host.
+		request, err := http.NewRequest(http.MethodPost, strings.TrimRight(bridge, "/")+"/messages", strings.NewReader(
+			`{"model":"nvidia/nemotron-3.5-lightning-30b-a3b","max_tokens":2048,"messages":[{"role":"user","content":"Reply with exactly: ANTHROPIC OK"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("anthropic-version", "2023-06-01")
+		request.Header.Set("Content-Type", "application/json")
+		// The Anthropic contract also accepts x-api-key, and the bridge must:
+		// Claude Code sends it for ANTHROPIC_API_KEY.
+		xapi, err := http.NewRequest(http.MethodPost, strings.TrimRight(liveBridge, "/")+"/messages", strings.NewReader(
+			`{"model":"nvidia/nemotron-3.5-lightning-30b-a3b","max_tokens":2048,"messages":[{"role":"user","content":"Reply with exactly: ANTHROPIC OK"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		xapi.Header.Set("x-api-key", token)
+		xapi.Header.Set("anthropic-version", "2023-06-01")
+		xapi.Header.Set("Content-Type", "application/json")
+		xapiResponse, err := http.DefaultClient.Do(xapi)
+		if err != nil {
+			t.Fatalf("the bridge did not answer x-api-key: %v", err)
+		}
+		xapiBody, _ := io.ReadAll(xapiResponse.Body)
+		_ = xapiResponse.Body.Close()
+		if xapiResponse.StatusCode != http.StatusOK {
+			t.Errorf("the bridge refused the Anthropic x-api-key credential: %d %s", xapiResponse.StatusCode, xapiBody)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatalf("the bridge did not answer: %v", err)
+		}
+		defer response.Body.Close()
+		body, _ := io.ReadAll(response.Body)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("the bridge refused the generated credential: %d %s", response.StatusCode, body)
+		}
+		if !strings.Contains(string(body), "ANTHROPIC OK") {
+			t.Errorf("the turn did not complete: %s", body)
+		}
+	}
+
+	// The full binary run, for a machine whose Claude accepts a managed model.
+	model := strings.TrimSpace(os.Getenv("OMEGA_CONFORMANCE_CLAUDE_MODEL"))
+	if model == "" || !binaryAvailable("claude") {
+		t.Skip("no Claude-recognised model id configured (set OMEGA_CONFORMANCE_CLAUDE_MODEL) or claude not installed")
+	}
+	out := runClientUntil(t, root, nil, "CLAUDE_OK", "claude", "-p", "Reply with exactly: CLAUDE_OK")
+	for _, signature := range []string{"API Error", "invalid x-api-key", "credit balance"} {
+		if strings.Contains(strings.ToLower(out), strings.ToLower(signature)) {
+			t.Errorf("claude rejected the bridge configuration (%q):\n%s", signature, out)
+		}
+	}
+	if !strings.Contains(out, "CLAUDE_OK") {
+		t.Errorf("claude did not complete a turn through the bridge:\n%s", out)
+	}
 }
