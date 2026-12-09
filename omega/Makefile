@@ -24,7 +24,9 @@ RM          ?= rm -f
 RMRF        ?= rm -rf
 TAR         ?= tar
 
-.PHONY: all fmt gofumpt gofumpt-check gofumpt-install vet test build clean install \
+FORCE:
+
+.PHONY: FORCE all fmt gofumpt gofumpt-check gofumpt-install vet test build clean install \
         uninstall audit crossbuild dist zip-file $(BINS:%=$(BUILDDIR)/%)
 
 all: fmt vet test build
@@ -116,15 +118,36 @@ crossbuild:
 # dist builds signed-by-checksum release archives for every supported
 # platform (linux/darwin/windows x amd64/arm64), plus latest.json for the
 # self-updater. Output: dist/<version>/
+# The Windows setup is one clickable executable with all four binaries embedded
+# (omega/internal/setup embeds bin/windows). A release therefore ships a single
+# file the operator double-clicks; a development build embeds nothing and the
+# setup falls back to the binaries next to it.
+SETUP_ENTRY := omega-setup.exe
+WINSTAGE := bin/windows
+
+$(WINSTAGE)/omega-%.exe: $(BUILDDIR)/% FORCE
+	@mkdir -p $(WINSTAGE)
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath \
+	  -ldflags="-s -w -X omega/internal/version.Version=$(VERSION) -X omega/internal/version.Commit=$(COMMIT) -X omega/internal/version.BuildDate=$(BUILD_DATE)" \
+	  -o $@ ./cmd/$*
+
+$(SETUP_ENTRY): $(WINSTAGE)/omega-auto-services.exe $(WINSTAGE)/omega-media-mcp.exe $(WINSTAGE)/omega-api.exe $(WINSTAGE)/omega-worker.exe
+	$(RMRF) internal/setup/assets/*
+	for bin in $(DIST_BINS); do cp "$(WINSTAGE)/omega-$$bin.exe" "internal/setup/assets/" || exit 1; done; 
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath \
+	  -ldflags="-s -w -X omega/internal/version.Version=$(VERSION) -X omega/internal/version.Commit=$(COMMIT) -X omega/internal/version.BuildDate=$(BUILD_DATE)" \
+	  -o $(SETUP_ENTRY) ./cmd/setup || exit 1
+	$(RMRF) internal/setup/assets/*
+	echo "Omega setup binary: $(SETUP_ENTRY)"
+
+setup: $(SETUP_ENTRY)
+
 # dist builds every binary for every supported platform, wraps each platform's
 # set (binaries + LICENSE + README + the deploy units) in one archive, and
 # publishes a checksums.txt so an installation can verify what it downloaded.
 # The updater's manifest still names the daemon archive per platform.
 DIST_BINS := media-mcp api worker auto-services
 DIST_EXTRAS := README.md ../LICENSE
-# The double-clickable Windows setup entry point: the daemon binary, named for
-# what the operator runs it for (it self-elevates and installs the service).
-SETUP_ENTRY := omega-setup.exe
 
 dist:
 	$(RMRF) dist
