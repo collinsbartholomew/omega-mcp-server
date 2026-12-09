@@ -170,6 +170,38 @@ The bridge picks the account that can actually serve the model, the tier
 (pro/free) and the remaining allowance; models the account cannot serve are
 filtered out of the bridge catalog.
 
+### The routing toggle: bridge (default) or direct
+
+Every client has a `rotation` setting with two values:
+
+- `bridge` (the default, and the value an unset setting means) — the client
+  registers one provider per family against the local bridge
+  (`http://127.0.0.1:8091/v1`) with one credential, and the bridge rotates
+  the account keys on limit reached. No client needs a provider key in its
+  own environment, which is what makes a GUI-launched client work.
+- `direct` — the client registers one provider per *account* against the
+  family's own endpoint with that account's key spread across the client's
+  picker. This is the option to keep when the accounts are meant to be used
+  one at a time (a key with its own quota, a manual swap, a client that
+  cannot reach the bridge). An account the daemon has benched drops out of
+  the client's list on the next sync, so the spread keeps rotating.
+
+```sh
+# Crush talks to the families through the bridge (default)
+omega-auto-services config set clients.crush.rotation bridge
+# Crush talks to each account directly, keys spread across its picker
+omega-auto-services config set clients.crush.rotation direct
+# The same toggle exists for codex, hermes, antigravity, goose, deepai_code
+# and zed (clients.<name>.rotation, and autoservices.zed.rotation for Zed).
+```
+
+In bridge mode the bridge also carries the credential: a literal in a 0600
+file for the clients that take one (Crush rc, Zed settings, pi auth.json,
+Hermes .env, Claude settings), or the OMEGA_BRIDGE_AUTH_TOKEN variable for
+the clients that only read one (goose's api_key_env, Codex's env_key),
+which the daemon exports into the shell rc files those clients launch from.
+No client config runs a subprocess to obtain a credential.
+
 Provider-specific behaviour is handled per family, not guessed: chat families
 (NVIDIA, HMS, DeepInfra-style gateways) are probed on /chat/completions, a
 family that implements /v1/responses natively keeps it (Coarena, Token
