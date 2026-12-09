@@ -43,6 +43,12 @@ type plan struct {
 	// allowlist was not rewritten. The schedule still has to be persisted,
 	// otherwise the same models are probed again on every cycle.
 	StateDirty bool
+	// Deferred marks an apply that was skipped because there was nothing to
+	// do or the provider is transiently unavailable: no model was due for
+	// probing, or no probe succeeded and the previous allowlist was kept.
+	// A deferred pass is a normal outcome (the overloaded provider is asked
+	// again next cycle), not a cycle failure.
+	Deferred bool
 }
 
 // listedOK returns the OK model IDs from prev that are still present in the
@@ -166,6 +172,7 @@ func computePlanTimedWithErrors(prev ProviderState, models []string, results map
 		return plan{
 			Apply:             false,
 			Reason:            "no models due for probing",
+			Deferred:          true,
 			State:             prev,
 			Available:         listedOK(prev, models),
 			ObservedAvailable: previousAvailable,
@@ -177,6 +184,7 @@ func computePlanTimedWithErrors(prev ProviderState, models []string, results map
 		return plan{
 			Apply:             false,
 			Reason:            "no successful probes; previous allowlist kept",
+			Deferred:          true,
 			State:             backoffState(prev, results, now, recheck),
 			Available:         listedOK(prev, models),
 			ObservedAvailable: 0,

@@ -551,6 +551,7 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 	if !update.Apply {
 		message := update.Reason
 		report.Reason = update.Reason
+		report.Deferred = update.Deferred
 		report.Error = &message
 		report.Available = update.PreviousAvailable
 		if update.StateDirty {

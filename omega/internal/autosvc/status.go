@@ -17,9 +17,13 @@ type ProviderReport struct {
 	ObservedAvailable int
 	PreviousAvailable int
 	Applied           bool
-	Reason            string
-	Error             *string
-	Tier              string
+	// Deferred reports a provider that was not updated because nothing was due
+	// or it is transiently unavailable with its previous allowlist kept. It is
+	// not a cycle failure: the provider is asked again next cycle.
+	Deferred bool
+	Reason   string
+	Error    *string
+	Tier     string
 }
 
 type CycleReport struct {
@@ -35,6 +39,7 @@ type ProviderStatus struct {
 	Available         int     `json:"available"`
 	ObservedAvailable int     `json:"observed_available"`
 	Applied           bool    `json:"applied"`
+	Deferred          bool    `json:"deferred,omitempty"`
 	Reason            string  `json:"reason"`
 	Error             *string `json:"error"`
 	Tier              string  `json:"tier,omitempty"`
@@ -73,6 +78,7 @@ func writeStatus(cfg Config, report CycleReport, next *time.Time, now time.Time)
 			Available:         provider.Available,
 			ObservedAvailable: provider.ObservedAvailable,
 			Applied:           provider.Applied,
+			Deferred:          provider.Deferred,
 			Reason:            provider.Reason,
 			Error:             provider.Error,
 			Tier:              provider.Tier,

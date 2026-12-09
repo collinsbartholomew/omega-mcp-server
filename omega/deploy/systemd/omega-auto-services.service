@@ -6,7 +6,11 @@ Description=Omega auto-services (Crush session media fix, no provider probing)
 [Service]
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=read-only
+# ProtectHome=read-only is deliberately absent: the daemon writes the client
+# configs (~/.codex, ~/.config/goose, ~/.pi, ~/.gemini), the per-project
+# .omega/project.json files, and the Crush session databases the media fix
+# maintains (~/.crush and every <project>/.crush). With it every one of those
+# writes fails with "read-only file system".
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true

@@ -377,7 +377,12 @@ type MediaFix struct {
 	Threshold        int      `json:"threshold"`
 	Interval         Duration `json:"interval"`
 	MaxDBBytes       Size     `json:"max_db_bytes"`
-	DBRoots          []string `json:"db_roots,omitempty"`
+	// MaxControlRowsPerSweep caps the control-byte scan at this many messages
+	// per database per sweep. A cleaned message stops matching the scan
+	// predicate, so successive sweeps walk forward through the backlog instead
+	// of holding every poisoned message of a large database in memory at once.
+	MaxControlRowsPerSweep int      `json:"max_control_rows_per_sweep,omitempty"`
+	DBRoots                []string `json:"db_roots,omitempty"`
 }
 
 // Providers describes the account families and where credentials come from.

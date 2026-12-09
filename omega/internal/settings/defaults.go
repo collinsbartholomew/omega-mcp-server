@@ -63,6 +63,9 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			Keep:             1,
 			Threshold:        2,
 			Interval:         Duration(60 * time.Second),
+			// One sweep of a backlog this size keeps memory flat; a database
+			// with more poisoned messages is finished over the next sweeps.
+			MaxControlRowsPerSweep: 2000,
 		},
 		Providers: Providers{
 			MaxAccounts:         99,

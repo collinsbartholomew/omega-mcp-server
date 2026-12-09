@@ -642,9 +642,37 @@ func TestRunCommandOnceWithProbingDisabled(t *testing.T) {
 	}
 }
 
-func TestRunCommandOnceFailsWhenNothingApplied(t *testing.T) {
+// A cycle in which no probe succeeded (every model 404s, say) keeps the
+// previous allowlist and defers: the sync unit is not a failure, it asks again
+// next cycle. Only a cycle that could not even read the provider's model list
+// is a failure the operator must see.
+func TestRunCommandOnceDefersWhenNoProbeSucceeded(t *testing.T) {
 	fake := newFakeNIM(t, "org/a")
 	fake.setDefaultBehavior(fakeBehavior{status: 404})
+	cfg := testConfig(t)
+	provider := nvidia1Provider(cfg, fake.URL())
+	cfg.Providers = []Provider{provider}
+	writeProviderKey(t, provider, "test-key")
+
+	if err := runCommand("once", cfg, discardLogger()); err != nil {
+		t.Fatalf("error = %v, want nil (the provider deferred, it did not fail)", err)
+	}
+	var status Status
+	if err := json.Unmarshal(readFile(t, cfg.StatusFile), &status); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	entry := status.Providers["nvidia1"]
+	if entry.Applied {
+		t.Error("status reports applied")
+	}
+	if !entry.Deferred {
+		t.Errorf("status does not mark the provider deferred: %+v", entry)
+	}
+}
+
+func TestRunCommandOnceFailsWhenModelListFails(t *testing.T) {
+	fake := newFakeNIM(t, "org/a")
+	fake.setModelsStatus(404)
 	cfg := testConfig(t)
 	provider := nvidia1Provider(cfg, fake.URL())
 	cfg.Providers = []Provider{provider}
@@ -653,13 +681,6 @@ func TestRunCommandOnceFailsWhenNothingApplied(t *testing.T) {
 	err := runCommand("once", cfg, discardLogger())
 	if err == nil || !strings.Contains(err.Error(), "no provider was updated") {
 		t.Fatalf("error = %v", err)
-	}
-	var status Status
-	if err := json.Unmarshal(readFile(t, cfg.StatusFile), &status); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
-	}
-	if status.Providers["nvidia1"].Applied {
-		t.Error("status reports applied")
 	}
 }
 

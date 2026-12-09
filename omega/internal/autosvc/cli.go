@@ -465,7 +465,28 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	}
 
 	runMediaFix := func(cfg Config, svc *Service) {
-		if fixed, err := svc.RunMediaFix(ctx, cfg.MediaFix); err != nil {
+		if !cfg.MediaFix.Enabled {
+			return
+		}
+		// The sweep reads and writes session databases only — never the client
+		// configs a manual write-* command owns — and it serialises against
+		// itself through the sweep slot. Holding the daemon lock across it starved
+		// every operator command for the whole sweep (a full home directory is
+		// hundreds of megabytes), so the lock is released for the duration. Only
+		// the sweep that owns the slot may do that: a sweep that has to wait for
+		// the previous one did not release the lock, so touching it would either
+		// unlock a lock someone else holds or leave the daemon without its lock.
+		if !svc.AcquireMediaFix() {
+			return
+		}
+		defer svc.ReleaseMediaFix()
+		lock.Unlock()
+		defer func() {
+			if _, err := acquireLockWait(cfg.LockFile, 30*time.Second); err != nil {
+				logger.Error("could not reacquire the daemon lock after the session sweep", "error", err)
+			}
+		}()
+		if fixed, err := svc.runMediaFix(ctx, cfg.MediaFix); err != nil {
 			logger.Warn("media-fix failed", "error", err)
 		} else if fixed > 0 {
 			logger.Info("media-fix: stripped images from sessions", "sessions", fixed)
@@ -681,10 +702,14 @@ func withLock(cfg Config, fn func() error) error {
 }
 
 // providerFailures counts providers whose cycle reported an error.
+// providerFailures counts providers whose update genuinely failed. A deferred
+// provider (nothing due, or transiently unavailable with its previous allowlist
+// kept) is not a failure: counting those made every overloaded pass fail the
+// sync unit even though the cycle did exactly what it should.
 func providerFailures(report CycleReport) int {
 	count := 0
 	for _, provider := range report.Providers {
-		if provider.Error != nil && !provider.Applied {
+		if provider.Error != nil && !provider.Applied && !provider.Deferred {
 			count++
 		}
 	}

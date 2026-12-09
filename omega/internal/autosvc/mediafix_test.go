@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -367,7 +368,7 @@ func TestSanitizeSessionControlsStripsNUL(t *testing.T) {
 	addMessage(t, db, "m2", "session-a", `[{"type":"text","data":{"text":"clean\ttext\nwith\tlegal\tcontrols"}}]`, 200)
 
 	service := &Service{logger: discardLogger()}
-	updated := service.sanitizeSessionControls(db, path)
+	updated := service.sanitizeSessionControls(context.Background(), db, path, 0)
 	if updated != 1 {
 		t.Fatalf("updated = %d, want 1", updated)
 	}
@@ -412,7 +413,7 @@ func TestSanitizeSessionControlsCleansEveryField(t *testing.T) {
 	addMessage(t, db, "m1", "session-a", poisoned, 100)
 
 	service := &Service{logger: discardLogger()}
-	if updated := service.sanitizeSessionControls(db, path); updated != 1 {
+	if updated := service.sanitizeSessionControls(context.Background(), db, path, 0); updated != 1 {
 		t.Fatalf("updated = %d, want 1", updated)
 	}
 	got := messageParts(t, db, "m1")
@@ -421,5 +422,39 @@ func TestSanitizeSessionControlsCleansEveryField(t *testing.T) {
 	}
 	if !strings.Contains(got, "clean") || !strings.Contains(got, `"tool":"xy"`) {
 		t.Errorf("payloads were mangled: %s", got)
+	}
+}
+
+// A deep control-byte backlog must drain over sweeps, not in one: the cap
+// bounds how many messages a single sweep touches, and each sweep resumes
+// because a cleaned message no longer matches the scan predicate. Reading the
+// whole backlog at once is what pushed the daemon past its memory cap.
+func TestSanitizeSessionControlsDrainsBacklogAcrossSweeps(t *testing.T) {
+	path := createSessionDB(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	addSession(t, db, "session-a")
+	const backlog = 5
+	for i := 0; i < backlog; i++ {
+		addMessage(t, db, fmt.Sprintf("m%d", i), "session-a",
+			`[{"type":"text","data":{"text":"before`+`\u0000`+`after"}}]`, int64(100+i))
+	}
+
+	service := &Service{logger: discardLogger()}
+	cleaned := 0
+	for sweep := 0; sweep < backlog+1 && cleaned < backlog; sweep++ {
+		cleaned += service.sanitizeSessionControls(context.Background(), db, path, 2)
+	}
+	if cleaned != backlog {
+		t.Fatalf("cleaned = %d, want the whole backlog of %d", cleaned, backlog)
+	}
+	for i := 0; i < backlog; i++ {
+		if got := messageParts(t, db, fmt.Sprintf("m%d", i)); strings.Contains(got, `\u0000`) {
+			t.Errorf("message m%d still poisoned: %s", i, got)
+		}
 	}
 }

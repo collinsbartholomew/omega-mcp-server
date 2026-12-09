@@ -138,6 +138,9 @@ func applyEnv(s *Settings, lookup func(string) string) error {
 	if err = setInt(&s.MediaFix.Threshold, "OMEGA_MEDIA_FIX_THRESHOLD", 1); err != nil {
 		return err
 	}
+	if err = setInt(&s.MediaFix.MaxControlRowsPerSweep, "OMEGA_MEDIA_FIX_MAX_CONTROL_ROWS", 1); err != nil {
+		return err
+	}
 	if err = setSeconds(&s.MediaFix.Interval, "OMEGA_MEDIA_FIX_INTERVAL", 10*time.Second); err != nil {
 		return err
 	}

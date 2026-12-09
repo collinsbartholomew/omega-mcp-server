@@ -425,3 +425,27 @@ func assertNoSecretInTree(t *testing.T, root, secret, allowedPath string) {
 		t.Fatalf("walk %s: %v", root, err)
 	}
 }
+
+// A cycle pass counts only genuine failures. A provider that was skipped
+// because nothing was due, or one that is transiently unavailable and kept its
+// previous allowlist, deferred instead of failed: counting those made the
+// periodic sync unit report failure on every overloaded pass even though the
+// cycle did exactly what it should.
+func TestProviderFailuresIgnoresDeferredProviders(t *testing.T) {
+	reason := func(text string) *string { return &text }
+	report := CycleReport{Providers: []ProviderReport{
+		{ID: "hms2", Applied: false, Deferred: true, Reason: "no successful probes; previous allowlist kept", Error: reason("no successful probes; previous allowlist kept")},
+		{ID: "tokenharbor3", Applied: false, Deferred: true, Reason: "no models due for probing", Error: reason("no models due for probing")},
+		{ID: "nvidia1", Applied: true, Reason: "updated"},
+		{ID: "coarena4", Applied: false, Reason: "model list failed", Error: reason("model list failed")},
+	}}
+	if got := providerFailures(report); got != 1 {
+		t.Fatalf("providerFailures = %d, want 1 (only the failed model list)", got)
+	}
+	onlyDeferred := CycleReport{Providers: []ProviderReport{
+		{ID: "hms3", Applied: false, Deferred: true, Reason: "no successful probes; previous allowlist kept", Error: reason("no successful probes; previous allowlist kept")},
+	}}
+	if got := providerFailures(onlyDeferred); got != 0 {
+		t.Fatalf("providerFailures(deferred only) = %d, want 0", got)
+	}
+}

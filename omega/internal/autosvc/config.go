@@ -392,6 +392,8 @@ func configFromSettings(s settings.Settings, lookup func(string) string, path st
 			DBRoots:          s.MediaFix.DBRoots,
 			MaxDBBytes:       int64(s.MediaFix.MaxDBBytes),
 			SanitizeControls: s.MediaFix.SanitizeControls,
+
+			MaxControlRowsPerSweep: s.MediaFix.MaxControlRowsPerSweep,
 		},
 	}
 	cfg.ProviderDir = filepath.Join(cfg.StateDir, "providers")

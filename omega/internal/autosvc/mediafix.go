@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -40,6 +42,11 @@ type MediaFixConfig struct {
 	Interval   time.Duration // poll interval for the daemon ticker
 	DBRoots    []string      // extra directories to search for crush.db
 	MaxDBBytes int64         // skip databases larger than this (0 = no limit)
+	// MaxControlRowsPerSweep caps how many messages one control-byte sweep
+	// cleans per database. A cleaned message stops matching the scan
+	// predicate, so the backlog drains over successive sweeps while memory
+	// stays flat (0 = the built-in default).
+	MaxControlRowsPerSweep int
 	// SanitizeControls strips NUL and other C0 control bytes from message
 	// parts: one such byte makes the provider reject the entire request with
 	// 422 "input rejected by content safety screening", which kills every
@@ -53,6 +60,10 @@ func defaultMediaFixConfig() MediaFixConfig {
 		Keep:      1,
 		Threshold: 2, // strip when a session has 2+ images in history (422 triggers ~10-15)
 		Interval:  60 * time.Second,
+		// The control-byte scan holds one message in memory at a time; the cap
+		// is what stops a database with tens of thousands of poisoned messages
+		// from being scanned (and rewritten) inside a single sweep.
+		MaxControlRowsPerSweep: defaultControlRowsPerSweep,
 	}
 }
 
@@ -413,9 +424,15 @@ func fixSession(dbPath, sessionID string, keep int) (int, int) {
 	return updated, removed
 }
 
-// findCrushDBs returns all crush.db files across the system: global data dir,
-// user home .crush, and project-local .crush directories. It walks the entire
-// home directory with depth limits and skips VCS/dependency dirs.
+// findCrushDBs returns all crush.db files: the well-known locations (the
+// daemon's own data directory and every client's project tree), any explicitly
+// configured roots, and — under a hard time budget — the home directory itself.
+//
+// The home walk rotates one top-level entry per call instead of always starting
+// at the same place: a full-home directory is far too many stat calls for a
+// 60-second ticker, and always starting at the same entry would leave the tail
+// of the tree permanently unvisited. Rotating covers everything over a few
+// sweeps while any single sweep stays bounded.
 func findCrushDBs(extraRoots []string) ([]string, error) {
 	seen := make(map[string]struct{})
 	var dbs []string
@@ -435,53 +452,117 @@ func findCrushDBs(extraRoots []string) ([]string, error) {
 		home = os.Getenv("HOME")
 	}
 
-	// Walk the entire home directory for .crush/crush.db files.
-	// Skip VCS, dependency, and cache dirs to avoid walking huge trees.
-	skipDirs := map[string]bool{
-		".git": true, "node_modules": true, ".cache": true,
-		"__pycache__": true, ".npm": true, ".cargo": true,
-		".rustup": true, ".volta": true, "target": true,
-		"build": true, "dist": true, ".next": true,
-	}
-	filepath.Walk(home, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil {
-			return nil
-		}
-		if info.IsDir() {
-			if skipDirs[info.Name()] {
-				return filepath.SkipDir
-			}
-			// Limit depth to 6 levels below home to avoid deep recursion
-			depth := strings.Count(strings.TrimPrefix(path, home), string(os.PathSeparator))
-			if depth > 6 {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if info.Name() == "crush.db" {
-			add(path)
-		}
-		return nil
-	})
+	// Well-known locations cost a handful of stats, so they are always checked.
+	addWellKnownDBs(add, home, extraRoots)
 
-	// Also check any explicitly provided roots
+	budget := time.Now().Add(crushDBWalkBudget)
 	for _, root := range extraRoots {
-		filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info == nil {
-				return nil
-			}
-			if info.IsDir() && skipDirs[info.Name()] {
-				return filepath.SkipDir
-			}
-			if !info.IsDir() && info.Name() == "crush.db" {
-				add(path)
-			}
-			return nil
-		})
+		if root == "" || root == home {
+			continue
+		}
+		walkForDBs(root, home, budget, add)
+	}
+	if home != "" {
+		walkHomeRotating(home, budget, add)
 	}
 
 	sort.Strings(dbs)
 	return dbs, nil
+}
+
+// crushDBWalkBudget bounds one discovery walk. A walk that runs out of budget
+// returns what it has found; the rotation advances the starting point so the
+// unvisited part is covered by a later sweep.
+const crushDBWalkBudget = 10 * time.Second
+
+// crushDBWalkDepth caps how deep below home the discovery walk descends.
+const crushDBWalkDepth = 6
+
+// crushDBWalkRotation advances the home walk's starting entry by one per call.
+var crushDBWalkRotation atomic.Int64
+
+// skipDirs are directories the discovery walk never enters: version control,
+// dependency, build and cache trees hold no session databases.
+var skipDirs = map[string]bool{
+	".git": true, "node_modules": true, ".cache": true,
+	"__pycache__": true, ".npm": true, ".cargo": true,
+	".rustup": true, ".volta": true, "target": true,
+	"build": true, "dist": true, ".next": true,
+}
+
+// addWellKnownDBs checks the crush database locations that need no walk: the
+// daemon's own data directory, the XDG data and state directories, and the
+// .crush directory directly under each configured root.
+func addWellKnownDBs(add func(string), home string, extraRoots []string) {
+	if home != "" {
+		add(filepath.Join(home, ".crush", "crush.db"))
+	}
+	for _, base := range []string{os.Getenv("XDG_DATA_HOME"), os.Getenv("XDG_STATE_HOME")} {
+		if base != "" {
+			add(filepath.Join(base, "crush", "crush.db"))
+		}
+	}
+	for _, root := range extraRoots {
+		if root == "" {
+			continue
+		}
+		add(filepath.Join(root, "crush.db"))
+		add(filepath.Join(root, ".crush", "crush.db"))
+	}
+}
+
+// walkHomeRotating walks the home directory starting from a rotating top-level
+// entry, so consecutive sweeps together cover the whole tree.
+func walkHomeRotating(home string, deadline time.Time, add func(string)) {
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return
+	}
+	if len(entries) == 0 {
+		return
+	}
+	start := int(crushDBWalkRotation.Add(1)-1) % len(entries)
+	for i := 0; i < len(entries); i++ {
+		if time.Now().After(deadline) {
+			return
+		}
+		entry := entries[(start+i)%len(entries)]
+		if skipDirs[entry.Name()] {
+			continue
+		}
+		walkForDBs(filepath.Join(home, entry.Name()), home, deadline, add)
+	}
+}
+
+// walkForDBs descends one directory tree collecting crush.db files. The depth
+// limit is counted relative to home (an extra root is walked in full, so a
+// configured root is trusted the way the operator wrote it).
+func walkForDBs(root, home string, deadline time.Time, add func(string)) {
+	base := root
+	if home != "" && strings.HasPrefix(root, home) {
+		base = home
+	}
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			if strings.Count(strings.TrimPrefix(path, base), string(os.PathSeparator)) > crushDBWalkDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return filepath.SkipAll
+		}
+		if d.Name() == "crush.db" {
+			add(path)
+		}
+		return nil
+	})
 }
 
 // sessionInfo describes one Crush session.
@@ -516,13 +597,21 @@ type sessionScanState struct {
 	maxRowID int64
 }
 
-// sessionScanCache remembers the last scan state of every session.
+// sessionScanCache remembers the last scan state of every session. The
+// insertion order of the keys lets the oldest entry be evicted on its own;
+// dropping the whole map instead forced every session of every database to be
+// re-planned in one sweep.
 type sessionScanCache struct {
 	mu      sync.Mutex
 	entries map[string]sessionScanState
+	order   []string
 }
 
 const maxSessionScanEntries = 20000
+
+// sessionScanEvictBatch is how many of the oldest entries leave the cache when
+// it is full, so the eviction cost stays proportional to the eviction need.
+const sessionScanEvictBatch = maxSessionScanEntries / 8
 
 var sessionScans = &sessionScanCache{entries: map[string]sessionScanState{}}
 
@@ -536,10 +625,21 @@ func (c *sessionScanCache) get(key string) (sessionScanState, bool) {
 func (c *sessionScanCache) set(key string, state sessionScanState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, seen := c.entries[key]; seen {
+		c.entries[key] = state
+		return
+	}
 	if len(c.entries) >= maxSessionScanEntries {
-		c.entries = make(map[string]sessionScanState, maxSessionScanEntries)
+		// Evict a small batch of the oldest entries instead of clearing the
+		// cache: a full reset re-plans every session in the same sweep.
+		for i := 0; i < sessionScanEvictBatch && len(c.order) > 0; i++ {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, oldest)
+		}
 	}
 	c.entries[key] = state
+	c.order = append(c.order, key)
 }
 
 // sessionState returns the message count and the highest row id of a session.
@@ -561,6 +661,9 @@ func sessionLabel(id string) string {
 
 // discoveryCache caches the list of crush.db files so we don't walk the
 // entire home directory on every fix cycle. Refreshed on the ticker interval.
+// Results merge across refreshes: the home walk is budgeted and rotating, so
+// one sweep may not reach every directory, and a database that was found once
+// stays found until it disappears from disk.
 type discoveryCache struct {
 	mu      sync.RWMutex
 	dbs     []string
@@ -586,14 +689,36 @@ func (c *discoveryCache) get(extraRoots []string) ([]string, error) {
 	if time.Now().Before(c.expires) && len(c.dbs) > 0 && c.roots == rootsKey {
 		return c.dbs, nil
 	}
-	dbs, err := findCrushDBs(extraRoots)
+	found, err := findCrushDBs(extraRoots)
 	if err != nil {
 		return nil, err
 	}
-	c.dbs = dbs
+	c.dbs = mergeKnownDBs(c.dbs, found)
 	c.roots = rootsKey
 	c.expires = time.Now().Add(60 * time.Second) // refresh every 60s
-	return dbs, nil
+	return c.dbs, nil
+}
+
+// mergeKnownDBs unions the previous list with the freshly found one, dropping
+// entries that no longer exist on disk. The stat is one call per known path,
+// far cheaper than re-walking the home directory every cycle.
+func mergeKnownDBs(previous, found []string) []string {
+	seen := make(map[string]struct{}, len(previous)+len(found))
+	merged := make([]string, 0, len(previous)+len(found))
+	for _, list := range [][]string{previous, found} {
+		for _, path := range list {
+			if _, ok := seen[path]; ok {
+				continue
+			}
+			seen[path] = struct{}{}
+			if _, err := os.Stat(path); err != nil {
+				continue // deleted since the last sweep
+			}
+			merged = append(merged, path)
+		}
+	}
+	sort.Strings(merged)
+	return merged
 }
 
 // sessionTotalBytes returns the total size of all message parts in a session.
@@ -670,14 +795,36 @@ func trimSessionToSize(dbPath, sessionID string, maxBytes int64) (int, int64) {
 // RunMediaFix scans all crush DBs and strips base64 media from sessions that
 // have at least cfg.Threshold images in history, keeping the most recent
 // cfg.Keep images per session. It logs and returns the number of sessions fixed.
+// A sweep that finds another one already running returns immediately: one
+// sweep at a time is all a session database can take.
 func (s *Service) RunMediaFix(ctx context.Context, cfg MediaFixConfig) (int, error) {
 	if !cfg.Enabled {
 		return 0, nil
 	}
-	if !s.mediaFixMu.TryLock() {
+	if !s.AcquireMediaFix() {
 		return 0, nil
 	}
-	defer s.mediaFixMu.Unlock()
+	defer s.ReleaseMediaFix()
+	return s.runMediaFix(ctx, cfg)
+}
+
+// AcquireMediaFix claims the single-sweep slot and reports whether the caller
+// now owns it. The owner releases it with ReleaseMediaFix when its sweep ends.
+// A caller that did not get the slot must leave both the slot and any lock it
+// never released alone: unlocking a lock another holder took, or unlocking it
+// twice, is how a daemon ends up running without its lock.
+func (s *Service) AcquireMediaFix() bool {
+	return s.mediaFixMu.TryLock()
+}
+
+// ReleaseMediaFix frees the single-sweep slot.
+func (s *Service) ReleaseMediaFix() {
+	s.mediaFixMu.Unlock()
+}
+
+// runMediaFix performs one sweep. The caller owns the sweep slot for the whole
+// call.
+func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig) (int, error) {
 	dbs, err := crushDBCache.get(cfg.DBRoots)
 	if err != nil {
 		return 0, fmt.Errorf("discover crush DBs: %w", err)
@@ -756,13 +903,17 @@ func (s *Service) RunMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 			}
 		}
 		if cfg.SanitizeControls {
-			cleaned := s.sanitizeSessionControls(db, dbPath)
+			cleaned := s.sanitizeSessionControls(ctx, db, dbPath, cfg.MaxControlRowsPerSweep)
 			fixed += cleaned
 		}
 		db.Close()
 	}
 	return fixed, nil
 }
+
+// defaultControlRowsPerSweep is how many messages one control-byte sweep
+// cleans per database when the setting is unset.
+const defaultControlRowsPerSweep = 2000
 
 // sanitizeSessionControls strips NUL and other C0 control bytes from message
 // parts. A provider screens the request body and answers 422 "input rejected by
@@ -771,52 +922,60 @@ func (s *Service) RunMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 // enough), so this sweep keeps the session usable. It runs per database, not
 // per session: control bytes are rare and tiny, and the SQL predicate only
 // matches messages that actually contain an escape.
-func (s *Service) sanitizeSessionControls(db *sql.DB, dbPath string) int {
-	rows, err := db.Query("SELECT id, session_id, parts FROM messages WHERE " + controlEscapePredicate)
+//
+// The scan streams: one message is held at a time, at most maxRows per sweep,
+// and the updates of a sweep share one transaction. A cleaned message no
+// longer matches the predicate, so successive sweeps walk forward through the
+// backlog. Reading the whole backlog into a slice first is what used to blow
+// the daemon past its memory cap on a large database.
+func (s *Service) sanitizeSessionControls(ctx context.Context, db *sql.DB, dbPath string, maxRows int) int {
+	if maxRows <= 0 {
+		maxRows = defaultControlRowsPerSweep
+	}
+	rows, err := db.QueryContext(ctx, "SELECT id, parts FROM messages WHERE "+controlEscapePredicate+" LIMIT ?", maxRows)
 	if err != nil {
 		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
 		return 0
 	}
-	type target struct{ id, session, raw string }
-	var targets []target
-	for rows.Next() {
-		var t target
-		if err := rows.Scan(&t.id, &t.session, &t.raw); err == nil {
-			targets = append(targets, t)
-		}
-	}
-	_ = rows.Close()
-	if len(targets) == 0 {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		_ = rows.Close()
+		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
 		return 0
 	}
 	updated := 0
-	for _, t := range targets {
-		var parts []map[string]any
-		if err := json.Unmarshal([]byte(t.raw), &parts); err != nil {
+	for rows.Next() {
+		select {
+		case <-ctx.Done():
+			_ = rows.Close()
+			_ = tx.Rollback()
+			return updated
+		default:
+		}
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
 			continue
 		}
-		changed := false
-		// Every string of the message is cleaned, not a known key list: an
-		// allowlist missed metadata/input payloads, which is exactly where a
-		// 0x7f or NUL survives.
-		for _, part := range parts {
-			changed = stripControlsDeep(part) || changed
-		}
-		if !changed {
+		cleaned, ok := stripControlEscapes(raw)
+		if !ok {
 			continue
 		}
-		out, err := json.Marshal(parts)
+		result, err := tx.Exec("UPDATE messages SET parts = ? WHERE id = ? AND parts = ?",
+			cleaned, id, raw)
 		if err != nil {
 			continue
 		}
-		result, err := db.Exec("UPDATE messages SET parts = ? WHERE id = ? AND parts = ?",
-			string(out), t.id, t.raw)
-		if err != nil {
-			continue
-		}
-		if rows, _ := result.RowsAffected(); rows > 0 {
+		if affected, _ := result.RowsAffected(); affected > 0 {
 			updated++
 		}
+	}
+	if err := rows.Err(); err != nil {
+		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
+	}
+	_ = rows.Close()
+	if err := tx.Commit(); err != nil {
+		s.logger.Warn("control-byte cleanup could not be committed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
+		return 0
 	}
 	if updated > 0 {
 		s.logger.Info("control bytes stripped from session",
@@ -824,7 +983,45 @@ func (s *Service) sanitizeSessionControls(db *sql.DB, dbPath string) int {
 			"messages_updated", updated,
 		)
 	}
+	if updated >= maxRows {
+		// The backlog is deeper than one sweep; the next sweep picks up where
+		// the cleaned rows stopped matching the predicate.
+		s.logger.Info("control-byte sweep reached its per-sweep cap; the backlog continues next sweep",
+			"db", filepath.Base(filepath.Dir(dbPath)),
+			"rows", maxRows,
+		)
+	}
 	return updated
+}
+
+// stripControlEscapes returns the message parts with every C0 control byte
+// removed, and whether that changed anything. A blob that cannot be parsed is
+// left untouched, and so is one whose cleaned form is byte-identical: rewriting
+// it would only leave the message matching the scan predicate forever.
+func stripControlEscapes(raw string) (string, bool) {
+	var parts []map[string]any
+	if err := json.Unmarshal([]byte(raw), &parts); err != nil {
+		return "", false
+	}
+	changed := false
+	// Every string of the message is cleaned, not a known key list: an
+	// allowlist missed metadata/input payloads, which is exactly where a
+	// 0x7f or NUL survives.
+	for _, part := range parts {
+		changed = stripControlsDeep(part) || changed
+	}
+	if !changed {
+		return "", false
+	}
+	out, err := json.Marshal(parts)
+	if err != nil {
+		return "", false
+	}
+	cleaned := string(out)
+	if cleaned == raw {
+		return "", false
+	}
+	return cleaned, true
 }
 
 // controlEscapePredicate matches the JSON escapes Go's encoder writes for C0
