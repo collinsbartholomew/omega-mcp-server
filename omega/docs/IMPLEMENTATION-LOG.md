@@ -552,6 +552,17 @@ Instructions served: "let the system stat using the new binary. continuee, you n
   next sweep failed to take its own lock back. releaseAndReacquire now
   installs the lock back into the daemon's variable, and the tests pin both
   halves (the lock is free during the sweep and held after it).
+- **Rotation now covers the statuses that actually need it**: a 401 was
+  handed straight back to the client, so one mis-exported key (NVIDIA answers
+  401 for any non-nvapi credential) broke requests instead of failing over;
+  a 404/410 never rotated at all, so an account that cannot route a model
+  blocked it for every client while other accounts could serve it. Statuses
+  are now classified by scope: 401/403/402/429/5xx (and transport failures)
+  bench the key and rotate; 404/410 bench only that model on that account —
+  the key stays eligible for its other models, the next account gets its
+  chance, and when no account can serve the model the provider's own 404/410
+  is relayed instead of a synthetic 429. Client errors (400/413/422) still
+  pass through untouched.
 - **A deferred provider is not a failed cycle**: "no models due for probing"
   and "no successful probes; previous allowlist kept" were recorded as errors,
   so a pass where eleven providers merely sat in overload cooldown exited 1

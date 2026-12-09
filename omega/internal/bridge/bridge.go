@@ -231,14 +231,45 @@ func retryAfterFrom(resp *http.Response) time.Duration {
 	return 0
 }
 
-// rateLimitedStatus reports whether an HTTP status is a provider rate/account
-// limit that should bench the account; client errors (other 4xx) must not.
-func rateLimitedStatus(status int) bool {
+// limitScope says what a provider status limits: the whole account (the key
+// is rate-limited, out of balance, unauthorized, or the endpoint is busy —
+// bench the key) or one model on one account (the model is not routed on that
+// key, or the request timed out — bench that model and keep the key routable
+// for everything else).
+type limitScope int
+
+const (
+	limitNone limitScope = iota
+	limitAccount
+	limitModel
+)
+
+// limitScopeFor classifies a provider's HTTP status by what it limits. Only
+// the statuses in this table rotate; an error the caller must fix (400, 413,
+// 422) is passed through untouched.
+func limitScopeFor(status int) limitScope {
 	switch status {
-	case http.StatusTooManyRequests, http.StatusForbidden, http.StatusPaymentRequired:
-		return true
+	case 0: // transport error: the host did not answer at all
+		return limitAccount
+	case http.StatusTooManyRequests, http.StatusPaymentRequired, http.StatusForbidden,
+		http.StatusUnauthorized, http.StatusRequestTimeout, http.StatusConflict,
+		http.StatusTooEarly:
+		return limitAccount
+	case http.StatusNotFound, http.StatusGone:
+		// One key not routing a model says nothing about the next account's
+		// copy of it, and nothing about this account's other models.
+		return limitModel
 	}
-	return status >= 500
+	if status >= 500 {
+		return limitAccount
+	}
+	return limitNone
+}
+
+// rateLimitedStatus reports whether an HTTP status is a provider-side limit
+// that should bench something; client errors (other 4xx) must not.
+func rateLimitedStatus(status int) bool {
+	return limitScopeFor(status) != limitNone
 }
 
 // sha256Digest returns a comparable digest so token length is not leaked by an
@@ -625,6 +656,11 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 	var lastErr error
 	var maxRetryAfter time.Duration
 	anyLimited := false
+	accountLimited := false
+	// lastUnroutable is the provider's own answer for a model no account could
+	// serve (404/410): it is relayed instead of a synthetic 429, so the client
+	// sees why the model is unavailable.
+	var lastUnroutable *http.Response
 	for round := 0; round < busyRounds; round++ {
 		busyOnly := true
 		anyLimited = false
@@ -655,7 +691,26 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				s.noteFailure(account.account.ID, 0, 0)
 				continue
 			}
-			if rateLimitedStatus(resp.StatusCode) {
+			switch limitScopeFor(resp.StatusCode) {
+			case limitNone:
+				return resp, account.account.ID, nil
+			case limitModel:
+				// The model is not routable on this key. Bench the model on this
+				// account only — the key stays eligible for its other models and
+				// the next account gets its chance at this one.
+				after := retryAfterFrom(resp)
+				s.noteModelFailure(account.account.ID, model, resp.StatusCode, after)
+				busyOnly = false
+				anyLimited = true
+				if lastUnroutable == nil {
+					lastUnroutable = resp
+				} else {
+					_ = resp.Body.Close()
+				}
+				lastErr = fmt.Errorf("provider %s does not serve %s (HTTP %d)", account.account.ID, model, resp.StatusCode)
+				continue
+			}
+			{
 				after := retryAfterFrom(resp)
 				if after > maxRetryAfter {
 					maxRetryAfter = after
@@ -664,6 +719,7 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 					busyOnly = false
 				}
 				anyLimited = true
+				accountLimited = true
 				s.noteFailure(account.account.ID, resp.StatusCode, after)
 				s.noteModelFailure(account.account.ID, model, resp.StatusCode, after)
 				s.logger.Warn("bridge rotating after provider limit", "provider", account.account.ID, "status", resp.StatusCode, "retry_after", after.String())
@@ -671,7 +727,6 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				lastErr = fmt.Errorf("provider %s returned HTTP %d", account.account.ID, resp.StatusCode)
 				continue
 			}
-			return resp, account.account.ID, nil
 		}
 		// Every account reported a provider-side overload: wait once and try
 		// the whole rotation again before giving up.
@@ -679,8 +734,14 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 			break
 		}
 	}
-	if anyLimited {
+	if accountLimited {
+		if lastUnroutable != nil {
+			_ = lastUnroutable.Body.Close()
+		}
 		return nil, "", &LimitExhausted{RetryAfter: maxRetryAfter}
+	}
+	if lastUnroutable != nil {
+		return lastUnroutable, "", nil
 	}
 	if lastErr == nil {
 		lastErr = &LimitExhausted{}

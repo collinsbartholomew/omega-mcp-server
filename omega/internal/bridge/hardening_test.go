@@ -161,37 +161,151 @@ func TestRotateOnPaymentRequiredAndServerError(t *testing.T) {
 	}
 }
 
-// TestClientErrorsDoNotRotate verifies 400/404 pass through untouched: no
-// rotation to another account and no cooldown on the account.
+// TestClientErrorsDoNotRotate verifies a 400 passes through untouched: no
+// rotation to another account and no cooldown on the account. A 404/410 is a
+// different animal — it means this key does not route the model — so it rotates.
 func TestClientErrorsDoNotRotate(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
-		var used atomic.Int64
-		only := upstream(t, func(w http.ResponseWriter, r *http.Request) {
-			used.Add(1)
-			w.WriteHeader(status)
-			_, _ = io.WriteString(w, `{"error":"bad request"}`)
-		})
-		other := upstream(t, func(w http.ResponseWriter, r *http.Request) {
-			otherUsed.Add(1)
-		})
-		s := newBridge(t, t.TempDir(),
-			Account{ID: "thcli", Family: "thcli", BaseURL: only.URL, Key: "k1"},
-			Account{ID: "thcli2", Family: "thcli", BaseURL: other.URL, Key: "k2"})
-		s.SetCatalog([]CatalogEntry{{ID: "thcli/a:free", Family: "thcli", Model: "a:free", Free: true}})
+	status := http.StatusBadRequest
+	var used atomic.Int64
+	otherUsed.Store(0)
+	only := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		used.Add(1)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"error":"bad request"}`)
+	})
+	other := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		otherUsed.Add(1)
+	})
+	s := newBridge(t, t.TempDir(),
+		Account{ID: "thcli", Family: "thcli", BaseURL: only.URL, Key: "k1"},
+		Account{ID: "thcli2", Family: "thcli", BaseURL: other.URL, Key: "k2"})
+	s.SetCatalog([]CatalogEntry{{ID: "thcli/a:free", Family: "thcli", Model: "a:free", Free: true}})
 
-		recorder := httptest.NewRecorder()
-		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"thcli/a:free","messages":[{"role":"user","content":"hi"}]}`))
-		request.Header.Set("Authorization", "Bearer tok")
-		s.Handler().ServeHTTP(recorder, request)
-		if recorder.Code != status {
-			t.Fatalf("status %d passthrough: got %d", status, recorder.Code)
-		}
-		if used.Load() != 1 || otherUsed.Load() != 0 {
-			t.Fatalf("client error rotated accounts: used=%d other=%d", used.Load(), otherUsed.Load())
-		}
-		if eligible := s.eligible("thcli", "a:free", true); len(eligible) != 2 {
-			t.Fatalf("client error cooled the account down: %+v", eligible)
-		}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"thcli/a:free","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != status {
+		t.Fatalf("status %d passthrough: got %d", status, recorder.Code)
+	}
+	if used.Load() != 1 || otherUsed.Load() != 0 {
+		t.Fatalf("client error rotated accounts: used=%d other=%d", used.Load(), otherUsed.Load())
+	}
+	if eligible := s.eligible("thcli", "a:free", true); len(eligible) != 2 {
+		t.Fatalf("client error cooled the account down: %+v", eligible)
+	}
+}
+
+// A key that cannot authenticate must never be handed back to the client as
+// if it were the caller's problem: NVIDIA answers 401 for any non-nvapi
+// credential, so the bridge rotates to the next account and benches this one.
+func TestForwardRotatesOnUnauthorized(t *testing.T) {
+	resetCooldowns()
+	stateDir := t.TempDir()
+	var used []string
+	first := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		used = append(used, "first")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"error":"Invalid JWT serialization: Missing dot delimiter(s)"}`)
+	})
+	second := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		used = append(used, "second")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	})
+	s := newBridge(t, stateDir,
+		Account{ID: "nvauth", Family: "nvauth", BaseURL: first.URL, Key: "k1"},
+		Account{ID: "nvauth2", Family: "nvauth", BaseURL: second.URL, Key: "k2"})
+	s.SetCatalog([]CatalogEntry{{ID: "nvauth/a", Family: "nvauth", Model: "a", Free: true}})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"nvauth/a","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "ok") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if len(used) != 2 || used[0] != "first" || used[1] != "second" {
+		t.Fatalf("rotation order = %v", used)
+	}
+	// The unauthorized account is benched: the retry uses the second account.
+	// A fresh request each time — a consumed body reads empty the second time.
+	used = nil
+	recorder = httptest.NewRecorder()
+	retry := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"nvauth/a","messages":[{"role":"user","content":"hi"}]}`))
+	retry.Header.Set("Authorization", "Bearer tok")
+	retry.Header.Set("Content-Type", "application/json")
+	s.Handler().ServeHTTP(recorder, retry)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("retry status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if len(used) != 1 || used[0] != "second" {
+		t.Fatalf("benched account was retried: %v", used)
+	}
+}
+
+// A model one account does not route (404/410) must not bench the account: the
+// next account may serve that very model, and this account stays eligible for
+// every other model. When no account can serve it, the provider's own 404 is
+// relayed instead of a synthetic 429.
+func TestForwardRotatesOnUnroutableModel(t *testing.T) {
+	resetCooldowns()
+	stateDir := t.TempDir()
+	var used []string
+	first := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		used = append(used, "first")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":"model not found"}`)
+	})
+	second := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		used = append(used, "second")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	})
+	s := newBridge(t, stateDir,
+		Account{ID: "unroute", Family: "unroute", BaseURL: first.URL, Key: "k1"},
+		Account{ID: "unroute2", Family: "unroute", BaseURL: second.URL, Key: "k2"})
+	s.SetCatalog([]CatalogEntry{{ID: "unroute/a:free", Family: "unroute", Model: "a:free", Free: true}})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"unroute/a:free","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "ok") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if len(used) != 2 || used[0] != "first" || used[1] != "second" {
+		t.Fatalf("rotation order = %v", used)
+	}
+	// The account is still routable for another model: only the unroutable
+	// model was benched on it.
+	if eligible := s.eligible("unroute", "b:free", true); len(eligible) != 2 {
+		t.Fatalf("a 404 benched the whole account: %+v", eligible)
+	}
+	if eligible := s.eligible("unroute", "a:free", true); len(eligible) != 1 {
+		t.Fatalf("the unroutable model was not benched on the failing account: %+v", eligible)
+	}
+}
+
+func TestForwardRelaysUnroutableWhenNoAccountServesIt(t *testing.T) {
+	resetCooldowns()
+	stateDir := t.TempDir()
+	first := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusGone)
+		_, _ = io.WriteString(w, `{"error":"end of life"}`)
+	})
+	s := newBridge(t, stateDir, Account{ID: "eol", Family: "eol", BaseURL: first.URL, Key: "k1"})
+	s.SetCatalog([]CatalogEntry{{ID: "eol/a", Family: "eol", Model: "a", Free: true}})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"eol/a","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusGone {
+		t.Fatalf("status = %d, want the provider's 410 relayed", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), "end of life") {
+		t.Fatalf("body = %s, want the provider's reason", recorder.Body.String())
 	}
 }
 
