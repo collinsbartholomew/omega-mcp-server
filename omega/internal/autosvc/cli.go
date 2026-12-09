@@ -52,6 +52,12 @@ func Main(args []string) int {
 	if args[1] == "register" {
 		return runRegisterCommand(args[2:], logger)
 	}
+	// recover reverts every managed client config to its backup and turns the
+	// MCP off, which is what a force-killed daemon leaves behind: client
+	// configs pointing at a bridge that is no longer running.
+	if args[1] == "recover" {
+		return runRecoverCommand(args[2:], logger)
+	}
 	// token prints one credential for the config writers (Codex auth.command).
 	// It writes to stdout only, so a client can capture it directly.
 	if args[1] == tokenCommandName {

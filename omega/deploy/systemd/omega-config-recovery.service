@@ -1,0 +1,18 @@
+# Runs only when the daemon fails (OnFailure in omega-auto-services.service):
+# it reverts every managed client config to the backup taken before the tool
+# wrote it and turns the MCP off, so the operator's agents start again without
+# the daemon. Nothing to enable at boot: the daemon's OnFailure triggers it.
+[Unit]
+Description=Omega config recovery (revert client configs after a force-kill)
+After=omega-auto-services.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/omega-auto-services recover
+UMask=0077
+Environment=HOME=/home/omega
+Environment=XDG_CONFIG_HOME=/home/omega/.config
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SyslogIdentifier=omega-config-recovery

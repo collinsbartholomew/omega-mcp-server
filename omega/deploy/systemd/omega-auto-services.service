@@ -2,15 +2,35 @@
 # model allowlists Crush reads. Model discovery runs from omega-model-sync.
 [Unit]
 Description=Omega auto-services (Crush session media fix, no provider probing)
+After=network-online.target
+Wants=network-online.target
+# A force-kill (OOM, SIGKILL, power loss) leaves the client configs pointing
+# at a bridge that is not running, which stops every agent on the machine. The
+# recovery unit reverts those configs to their backups and turns the MCP off,
+# so the operator's tools keep working until the daemon is back.
+OnFailure=omega-config-recovery.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
+Type=simple
+ExecStart=/usr/bin/omega-auto-services run
+Restart=always
+RestartSec=5
+UMask=0077
+Environment=OMEGA_PROBING_ENABLED=false
+SyslogIdentifier=omega-auto-services
+Environment=HOME=/home/omega
+Environment=XDG_CONFIG_HOME=/home/omega/.config
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+MemoryMax=512M
+MemoryHigh=256M
+TasksMax=64
+# Sandboxing: the daemon only writes its own state and the client configs it
+# manages. ProtectHome=read-only is deliberately absent — it would break every
+# client-config, project-config and session-database write.
 NoNewPrivileges=true
 ProtectSystem=strict
-# ProtectHome=read-only is deliberately absent: the daemon writes the client
-# configs (~/.codex, ~/.config/goose, ~/.pi, ~/.gemini), the per-project
-# .omega/project.json files, and the Crush session databases the media fix
-# maintains (~/.crush and every <project>/.crush). With it every one of those
-# writes fails with "read-only file system".
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
@@ -23,21 +43,7 @@ RestrictSUIDSGID=true
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
-ReadWritePaths=%h/.local/state/omega-auto-services %h/.config/omega %h/.config/crush
-Type=simple
-ExecStart=%h/.local/bin/omega-auto-services run
-Restart=always
-RestartSec=5
-UMask=0077
-Environment=PATH=/usr/local/bin:/usr/bin:/bin
-Environment=LANG=C.UTF-8
-Environment=OMEGA_PROBING_ENABLED=false
-SyslogIdentifier=omega-auto-services
-MemoryMax=512M
-MemoryHigh=256M
-MemorySwapMax=256M
-CPUQuota=25%
-TasksMax=64
+ReadWritePaths=/home/omega/.local/state/omega-auto-services /home/omega/.config/omega /home/omega/.config/crush
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
