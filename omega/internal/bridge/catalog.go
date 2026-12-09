@@ -241,7 +241,12 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 			if ms, ok := s.loadModelState(result.account.account.ID, entry.ID); ok && modelGated(ms, now) {
 				continue
 			}
-			id := result.account.account.Family + "/" + strings.TrimPrefix(entry.ID, result.account.account.Family+"/")
+			// The provider's own id may already carry the family prefix
+			// (NVIDIA reports nvidia/nemotron-...); strip it once so the
+			// served id carries exactly one prefix and the bare id — what a
+			// client types without the family — resolves against Model.
+			bare := strings.TrimPrefix(entry.ID, result.account.account.Family+"/")
+			id := result.account.account.Family + "/" + bare
 			if _, exists := byID[id]; exists {
 				continue
 			}
@@ -250,7 +255,7 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				ctxWindow = entry.ContextWindow
 			}
 			catalogEntry := CatalogEntry{
-				ID: id, Family: result.account.account.Family, Model: entry.ID,
+				ID: id, Family: result.account.account.Family, Model: bare,
 				Free: free, Label: entry.Label, Context: ctxWindow, MaxOutput: entry.MaxOutput,
 			}
 			if ms, ok := s.loadModelState(result.account.account.ID, entry.ID); ok {

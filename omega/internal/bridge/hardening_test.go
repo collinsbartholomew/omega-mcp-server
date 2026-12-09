@@ -1103,3 +1103,36 @@ func (s *Server) serveUntilRostered(t *testing.T, id string) {
 	}
 	t.Fatalf("%s never reached the roster", id)
 }
+
+// A provider whose catalog ids carry the family prefix (NVIDIA reports
+// nvidia/nemotron-...) must still resolve the id a client types without the
+// prefix. The served catalog carries exactly one prefix, and the bare id is
+// what the entry's Model is, so both forms reach the same model.
+func TestBareIdResolvesForPrefixedProviders(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"nvidia/nemotron-3.5-super-vl-120b-a12b"}]}`))
+	}))
+	t.Cleanup(upstream.Close)
+	s := newBridge(t, t.TempDir(), Account{ID: "nvp", Family: "nvidia", BaseURL: upstream.URL, Key: "k"})
+	if err := s.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	catalog := s.Catalog()
+	if len(catalog) != 1 || catalog[0].ID != "nvidia/nemotron-3.5-super-vl-120b-a12b" {
+		t.Fatalf("catalog = %+v", catalog)
+	}
+	if catalog[0].Model != "nemotron-3.5-super-vl-120b-a12b" {
+		t.Errorf("Model = %q, want the bare id", catalog[0].Model)
+	}
+	for _, asked := range []string{"nvidia/nemotron-3.5-super-vl-120b-a12b", "nemotron-3.5-super-vl-120b-a12b"} {
+		entry, bare, ok := s.resolve(asked)
+		if !ok {
+			t.Errorf("%q did not resolve", asked)
+			continue
+		}
+		if entry.ID != catalog[0].ID || bare != "nemotron-3.5-super-vl-120b-a12b" {
+			t.Errorf("%q resolved to %+v (bare %q)", asked, entry, bare)
+		}
+	}
+}
