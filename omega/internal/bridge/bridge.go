@@ -60,6 +60,9 @@ type Config struct {
 
 // CatalogEntry is one model served by the bridge.
 type CatalogEntry struct {
+	// SeenAt records when the entry last served, so the roster can age a
+	// model out after it stops being served.
+	SeenAt    time.Time
 	ID        string `json:"id"` // "<family>/<model>"
 	Family    string `json:"family"`
 	Model     string `json:"model"`
@@ -162,7 +165,10 @@ type Server struct {
 	accounts map[string][]*accountState // family -> accounts
 	catalog  []CatalogEntry
 	byID     map[string]CatalogEntry
-	rrIndex  map[string]int
+	// roster is the union of every catalog served, so a model that is
+	// temporarily gated is recognised instead of reported as unknown.
+	roster  map[string]CatalogEntry
+	rrIndex map[string]int
 }
 
 const (
@@ -546,10 +552,18 @@ func (s *Server) prepareChat(body []byte) (*chatCall, *chatFailure) {
 	}
 	entry, bare, ok := s.resolve(payload.Model)
 	if !ok {
-		// An unknown model is a config problem the caller can fix right now,
-		// so the failure carries the served ids (capped) and the closest
-		// matches instead of a bare 404: an operator reading it should not
-		// have to guess which prefix their client is missing.
+		// A model the bridge has served before is not unknown: it is gated
+		// right now (a benched account, a probe in flight), which is a
+		// retryable condition rather than the operator's typo. Only a model
+		// this bridge has never served is a configuration error, and that
+		// failure still carries what is served and what was meant.
+		if rosterEntry, since, ok := s.rosterEntry(payload.Model); ok {
+			return nil, &chatFailure{
+				Status:  http.StatusServiceUnavailable,
+				Message: fmt.Sprintf("model %s is known but not being served right now (last served %s ago); it will return when the account recovers", rosterEntry.ID, since.Round(time.Minute)),
+				Type:    "server_error", Code: "model_unavailable",
+			}
+		}
 		return nil, &chatFailure{
 			Status:  http.StatusNotFound,
 			Message: unknownModelMessage(s.servedIDs(), payload.Model),
@@ -1106,6 +1120,7 @@ func (s *Server) SetCatalog(entries []CatalogEntry) {
 	s.mu.Lock()
 	s.catalog = append([]CatalogEntry(nil), entries...)
 	s.byID = byID
+	s.roster = mergeRoster(s.roster, s.catalog)
 	s.mu.Unlock()
 }
 
@@ -1249,4 +1264,27 @@ func commonPrefixLen(a, b string) int {
 		}
 	}
 	return limit
+}
+
+// rosterEntry reports the roster entry a requested id refers to, and how long
+// ago it last served. An id in the roster is a model this bridge has served, so
+// a request for it mid-refresh is answered with "known but unavailable" rather
+// than an unknown-model dead end.
+func (s *Server) rosterEntry(asked string) (CatalogEntry, time.Duration, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.roster[asked]
+	if !ok {
+		for id, candidate := range s.roster {
+			if candidate.Model == asked {
+				entry, ok = candidate, true
+				break
+			}
+			_ = id
+		}
+	}
+	if !ok {
+		return CatalogEntry{}, 0, false
+	}
+	return entry, time.Since(entry.SeenAt), true
 }

@@ -283,10 +283,37 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 	s.mu.Lock()
 	s.catalog = catalog
 	s.byID = byID
+	s.roster = mergeRoster(s.roster, catalog)
 	s.mu.Unlock()
 	s.logger.Info("bridge catalog refreshed", "models", len(catalog))
 	return nil
 }
+
+// mergeRoster keeps the union of every catalog this bridge has served, so a
+// model that is temporarily gated (a benched account, a probe in flight) is
+// still recognised and reported as "known but unavailable until X" instead of
+// the dead-end "unknown model" a client would otherwise get mid-refresh.
+// Entries older than rosterTTL are dropped, so a model that disappears for
+// good is eventually forgotten.
+func mergeRoster(previous map[string]CatalogEntry, catalog []CatalogEntry) map[string]CatalogEntry {
+	if previous == nil {
+		previous = map[string]CatalogEntry{}
+	}
+	now := time.Now()
+	for id, entry := range previous {
+		if now.Sub(entry.SeenAt) > rosterTTL {
+			delete(previous, id)
+		}
+	}
+	for _, entry := range catalog {
+		entry.SeenAt = now
+		previous[entry.ID] = entry
+	}
+	return previous
+}
+
+// rosterTTL is how long a model stays recognisable after it last served.
+const rosterTTL = 24 * time.Hour
 
 // retainAccountModels carries an account's currently served models over to a
 // rebuilt catalog so a failed upstream /models fetch never empties the list.

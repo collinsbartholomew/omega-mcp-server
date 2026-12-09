@@ -1046,3 +1046,60 @@ func TestClosestModelsRanksBySimilarity(t *testing.T) {
 		t.Errorf("an empty ask matched %v", got)
 	}
 }
+
+// A model the bridge has served before is not unknown: it is gated. A client
+// that asks for one mid-refresh (a benched account, a probe in flight) must be
+// told it will return, not handed an unknown-model dead end that reads like a
+// typo.
+func TestGatedModelReportsKnownButUnavailable(t *testing.T) {
+	stateDir := t.TempDir()
+	s := newBridge(t, stateDir, Account{ID: "gate", Family: "gate", BaseURL: "http://127.0.0.1:1", Key: "k"})
+	// The roster learns the model before it is gated out of the live catalog.
+	s.SetCatalog([]CatalogEntry{{ID: "gate/m", Family: "gate", Model: "m", Free: true}})
+	s.serveUntilRostered(t, "gate/m")
+	s.SetCatalog(nil) // every account benched: the live catalog no longer serves it
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gate/m","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (retryable), body %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "known but not being served right now") {
+		t.Errorf("body = %s", recorder.Body.String())
+	}
+}
+
+// A model the bridge has never served is still an unknown-model error, and the
+// message stays actionable.
+func TestNeverServedModelIsStillUnknown(t *testing.T) {
+	s := newBridge(t, t.TempDir(), Account{ID: "nv2", Family: "nv2", BaseURL: "http://127.0.0.1:1", Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "nv2/live", Family: "nv2", Model: "live", Free: true}})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"nv2/never-existed","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), "nv2/live") {
+		t.Errorf("the message does not list what is served: %s", recorder.Body.String())
+	}
+}
+
+// serveUntilRostered waits until the bridge's roster contains the id, so a test
+// can rely on the model being recognised after it stops serving.
+func (s *Server) serveUntilRostered(t *testing.T, id string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, ok := s.rosterEntry(id); ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s never reached the roster", id)
+}
