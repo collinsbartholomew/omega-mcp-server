@@ -46,6 +46,12 @@ func Main(args []string) int {
 	if args[1] == "install" || args[1] == "uninstall" {
 		return runInstallerCommand(args[1], args[2:], logger)
 	}
+	// register takes credentials for any number of providers and lets the tool
+	// do the rest: keys are stored, accounts discovered, every client config
+	// rewritten.
+	if args[1] == "register" {
+		return runRegisterCommand(args[2:], logger)
+	}
 	// token prints one credential for the config writers (Codex auth.command).
 	// It writes to stdout only, so a client can capture it directly.
 	if args[1] == tokenCommandName {

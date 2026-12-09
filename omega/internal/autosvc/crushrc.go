@@ -239,12 +239,11 @@ func writeCrushrcBridge(cfg Config, target settings.CrushTarget, logger *slog.Lo
 		// entry and conflicts with --timeout, so the timeout is left at crush's
 		// own default (which is generous) and --env only names the settings file
 		// when it is not the default location.
-		block.WriteString("  --args bridge --args mcp \\\n")
-		if cfg.SettingsPath != "" {
-			fmt.Fprintf(&block, "  --env OMEGA_SETTINGS_FILE=%s\n\n", shellQuote(cfg.SettingsPath))
-		} else {
-			block.WriteString("\n")
-		}
+		// Only --command and repeated --args: crush's mcp add rejects every
+		// other flag this writer tried (--env does not parse in any form,
+		// --timeout conflicts with it), and the subcommand already resolves
+		// the default settings path itself.
+		block.WriteString("  --args bridge --args mcp\n\n")
 	}
 	base := bridgeBaseURL(cfg)
 	for _, family := range names {

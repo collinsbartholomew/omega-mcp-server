@@ -459,8 +459,7 @@ func gooseBridgeModel(cfg Config, entries []rcModelEntry) string {
 			// already carry the family ("nvidia1/nvidia/..."); strip both so the
 			// bridge sees exactly one family prefix.
 			ref := strings.TrimPrefix(large, provider.ID+"/")
-			ref = strings.TrimPrefix(ref, family+"/")
-			return family + "/" + ref
+			return qualifyModel(family, ref)
 		}
 	}
 	if len(entries) > 0 {

@@ -216,7 +216,10 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok && modelGated(ms, now) {
 					continue
 				}
-				id := account.account.Family + "/" + entry.ID
+				// Qualify once: NVIDIA's own ids already carry an org
+				// segment ("nvidia/..."), and prefixing again yields ids no
+				// client can route.
+				id := account.account.Family + "/" + strings.TrimPrefix(entry.ID, account.account.Family+"/")
 				if _, exists := byID[id]; exists {
 					continue
 				}

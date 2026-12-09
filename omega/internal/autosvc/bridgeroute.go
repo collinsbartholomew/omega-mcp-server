@@ -51,6 +51,17 @@ func bridgeBaseURL(cfg Config) string {
 // registers. One entry serves every family: the model ids carry the family.
 const bridgeProviderName = "omega"
 
+// qualifyModel prefixes a model id with its family exactly once. NVIDIA's own
+// ids carry an org segment ("nvidia/ising-calibration-1.5-31b"), so a naive
+// prefix produced ids like "nvidia/nvidia/..."; a client cannot route those.
+func qualifyModel(family, model string) string {
+	model = strings.TrimPrefix(model, family+"/")
+	if model == "" {
+		return family + "/"
+	}
+	return family + "/" + model
+}
+
 // bridgeFamilyModels lists the models the bridge serves for one family, built
 // from the daemon's own allowlists so writing a client config needs no network
 // call. The bridge qualifies every id with the family name (an account id with
@@ -71,7 +82,7 @@ func bridgeFamilyModels(cfg Config) (map[string][]string, error) {
 			seen[family] = map[string]bool{}
 		}
 		for _, entry := range entries {
-			id := family + "/" + entry.ID
+			id := qualifyModel(family, entry.ID)
 			if seen[family][id] {
 				continue
 			}
@@ -132,7 +143,7 @@ func bridgeModelEntries(cfg Config) ([]rcModelEntry, error) {
 			return nil, err
 		}
 		for _, entry := range entries {
-			id := family + "/" + entry.ID
+			id := qualifyModel(family, entry.ID)
 			if seen[id] {
 				continue
 			}

@@ -84,6 +84,19 @@ func setModelCooldown(accountID, model string, until time.Time) {
 	modelCooldowns.Store(modelCooldownKey(accountID, model), until.UnixNano())
 }
 
+// modelCooldownUntil reports when a per-model bench on one account lifts.
+func modelCooldownUntil(accountID, model string) (time.Time, bool) {
+	value, ok := modelCooldowns.Load(modelCooldownKey(accountID, model))
+	if !ok {
+		return time.Time{}, false
+	}
+	until, ok := value.(int64)
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.Unix(0, until), true
+}
+
 func modelCooling(accountID, model string, now time.Time) bool {
 	value, ok := modelCooldowns.Load(modelCooldownKey(accountID, model))
 	if !ok {
@@ -715,7 +728,14 @@ func copyHeaders(dst, src http.Header) {
 func (s *Server) forward(ctx context.Context, family, model string, free bool, path string, body []byte, headers http.Header) (*http.Response, string, error) {
 	accounts := s.eligible(family, model, free)
 	if len(accounts) == 0 {
-		return nil, "", fmt.Errorf("no eligible account for %s", model)
+		// Every account of the family is unavailable for this model right now.
+		// The reasons are the difference between a transient bench and a
+		// configuration error, so they travel with the message.
+		reasons := s.ineligibleReasons(family, model, free, time.Now())
+		if len(reasons) == 0 {
+			return nil, "", fmt.Errorf("no eligible account for %s", model)
+		}
+		return nil, "", fmt.Errorf("no eligible account for %s: %s", model, strings.Join(reasons, "; "))
 	}
 	order := s.order(accounts)
 	// Establish the connection before the turn needs it: a slow model's first
@@ -847,6 +867,45 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 		lastErr = &LimitExhausted{}
 	}
 	return nil, "", lastErr
+}
+
+// ineligibleReasons explains, per account, why eligible() skipped it. The
+// message a client sees when every account is skipped should say which
+// accounts were unavailable and until when, because "no eligible account"
+// alone sends the reader looking for a config problem that does not exist.
+func (s *Server) ineligibleReasons(family, model string, free bool, now time.Time) []string {
+	s.mu.RLock()
+	accounts := append([]*accountState(nil), s.accounts[family]...)
+	s.mu.RUnlock()
+	reasons := make([]string, 0, len(accounts))
+	for _, account := range accounts {
+		if until := account.cooldownUntil.Load(); until > now.UnixNano() {
+			reasons = append(reasons, fmt.Sprintf("%s until %s (provider limit)", account.account.ID, time.Unix(0, until).Format("15:04:05")))
+			continue
+		}
+		if modelCooling(account.account.ID, model, now) {
+			if until, ok := modelCooldownUntil(account.account.ID, model); ok {
+				reasons = append(reasons, fmt.Sprintf("%s for this model until %s", account.account.ID, until.Format("15:04:05")))
+				continue
+			}
+			reasons = append(reasons, fmt.Sprintf("%s for this model", account.account.ID))
+			continue
+		}
+		state := s.loadAccountState(account.account.ID)
+		if free {
+			if state.FreeExhausted {
+				reasons = append(reasons, fmt.Sprintf("%s free tier exhausted", account.account.ID))
+			}
+			continue
+		}
+		if !state.OnPlan {
+			reasons = append(reasons, fmt.Sprintf("%s not on a plan", account.account.ID))
+		}
+	}
+	if len(accounts) == 0 {
+		reasons = append(reasons, "no accounts for this family")
+	}
+	return reasons
 }
 
 // eligible filters accounts by tier/limit state for the model class.

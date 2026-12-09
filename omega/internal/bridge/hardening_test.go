@@ -965,3 +965,43 @@ func TestAllAccountsOverloadedRelaysTheProviderStatus(t *testing.T) {
 		t.Errorf("Retry-After = %q, want the provider's 7", got)
 	}
 }
+
+// A client that every account refuses must be told why: an account-level
+// limit with its recovery time, a per-model bench, or no accounts at all.
+// "No eligible account" alone reads as a configuration error and sends the
+// reader looking in the wrong place.
+func TestNoEligibleAccountExplainsWhy(t *testing.T) {
+	resetCooldowns()
+	resetWarms()
+	stateDir := t.TempDir()
+	limited := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":"rate"}`)
+	})
+	s := newBridge(t, stateDir, Account{ID: "why1", Family: "why", BaseURL: limited.URL, Key: "k1"})
+	s.SetCatalog([]CatalogEntry{{ID: "why/m", Family: "why", Model: "m", Free: true}})
+
+	// The first turn benches the account for the provider's Retry-After.
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"why/m","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+
+	// The next turn finds no eligible account and says which one, and until
+	// when, in the error it returns.
+	recorder = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"why/m","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	body := recorder.Body.String()
+	if !strings.Contains(body, "why1") {
+		t.Errorf("the message does not name the benched account: %s", body)
+	}
+	if !strings.Contains(body, "provider limit") {
+		t.Errorf("the message does not give the reason: %s", body)
+	}
+	if !strings.Contains(body, "until") {
+		t.Errorf("the message does not say when the account recovers: %s", body)
+	}
+}
