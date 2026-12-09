@@ -108,7 +108,9 @@ type Config struct {
 	GooseConfigDir    string
 	GooseProviderName string
 	ZedEnabled        bool
-	ZedSettingsPath   string
+	// ZedRotation selects bridge (the default) or direct routing for Zed.
+	ZedRotation     string
+	ZedSettingsPath string
 	// ReloadInterval is how often the running daemon re-reads the settings
 	// file. Zero disables live reload.
 	ReloadInterval time.Duration
@@ -332,6 +334,7 @@ func configFromSettings(s settings.Settings, lookup func(string) string, path st
 		GooseProviderName:        s.AutoServices.Goose.ProviderName,
 		ZedEnabled:               s.AutoServices.Zed.Enabled,
 		ZedSettingsPath:          filepath.Clean(s.AutoServices.Zed.Path),
+		ZedRotation:              s.AutoServices.Zed.Rotation,
 		ReloadInterval:           time.Duration(s.AutoServices.ReloadInterval),
 		SettingsPath:             path,
 		ModelsPolicy:             s.Providers.Models,

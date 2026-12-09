@@ -52,8 +52,9 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			// DeepAI is fully removed: the loader strips the deprecated key from
 			// settings files written before the removal.
 			Zed: Client{
-				Enabled: true,
-				Path:    DefaultZedSettingsPath(home, lookup),
+				Enabled:  true,
+				Path:     DefaultZedSettingsPath(home, lookup),
+				Rotation: "bridge",
 			},
 			ReloadInterval: Duration(30 * time.Second),
 		},
@@ -219,6 +220,9 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 				Path:            filepath.Join(home, ".config", "crush", "crushrc"),
 				RequestTimeout:  Duration(1500 * time.Second),
 				OnlyIfInstalled: true,
+				// The bridge is the default for every client: one endpoint, one
+				// credential, and the account keys never leave the daemon.
+				Rotation: "bridge",
 			},
 			Codex: CodexTarget{Enabled: true, Path: filepath.Join(home, ".codex", "config.toml"), OnlyIfInstalled: true},
 			Hermes: HermesTarget{
@@ -238,10 +242,12 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 				Enabled:         true,
 				Dir:             DefaultGooseProvidersDir(home),
 				OnlyIfInstalled: true,
+				Rotation:        "bridge",
 			},
 			DeepAICode: DeepAICodeTarget{
-				Enabled: true,
-				Path:    filepath.Join(home, ".pi", "agent"),
+				Enabled:  true,
+				Path:     filepath.Join(home, ".pi", "agent"),
+				Rotation: "bridge",
 			},
 		},
 		Memory: Memory{

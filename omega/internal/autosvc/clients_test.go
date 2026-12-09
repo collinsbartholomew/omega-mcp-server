@@ -86,23 +86,19 @@ func TestWriteCodexConfigMergesAndIsIdempotent(t *testing.T) {
 		// goes through the bridge, which translates Responses into the family's
 		// native shape and rotates the upstream accounts.
 		"[model_providers.nvidia1]\nname = \"NVIDIA 1\"\nbase_url = \"http://127.0.0.1:8091/v1\"\nwire_api = \"responses\"",
-		// No key ever lands in the file: Codex runs the token command instead.
-		"[model_providers.tokenharbor.auth]",
-		// The bridge-pointed table fetches the bridge token; an account key here
-		// would be rejected by the bridge, and the bridge token sent to NVIDIA
-		// directly is answered with 401 "Invalid JWT serialization".
-		"args = [\"token\"]",
+		// No key ever lands in the file: Codex reads the bridge credential from
+		// the environment variable the daemon exports in the shell rc files.
+		"env_key = \"OMEGA_BRIDGE_AUTH_TOKEN\"",
 		"model_catalog_url = \"http://127.0.0.1:8091/v1/models\"",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("codex config missing %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"https://integrate.api.nvidia.com", "env_key", "bridge-secret-token", "nvapi-a",
-		// The auth command must call the token subcommand with no account flag;
-		// a bare binary only prints usage and exits 2, and --provider would hand
-		// the client an account key the bridge does not accept.
-		"args = [\"--provider\""} {
+	for _, unwanted := range []string{"https://integrate.api.nvidia.com", "bridge-secret-token", "nvapi-a",
+		// No account key and no subprocess: the client just connects like any
+		// other provider, with the variable carrying the one credential.
+		"args = [", "command = \"/home"} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("codex config must not contain %q:\n%s", unwanted, got)
 		}
@@ -148,6 +144,9 @@ func TestWriteCodexRemovesDuplicateProviderTable(t *testing.T) {
 
 func TestWriteHermesRefreshesRotatedEnvAndPrunesDeadProvider(t *testing.T) {
 	cfg, _ := clientTestConfig(t)
+	// "direct" keeps the per-account entries this test asserts; the bridge
+	// default has its own test.
+	cfg.Clients.Hermes.Rotation = "direct"
 	path := cfg.Clients.Hermes.Path
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -180,6 +179,9 @@ func TestWriteHermesRefreshesRotatedEnvAndPrunesDeadProvider(t *testing.T) {
 func TestWriteAntigravityDedupesModelsAndCleansUp(t *testing.T) {
 	cfg, _ := clientTestConfig(t)
 	cfg.Clients.Antigravity.SettingsPath = filepath.Join(t.TempDir(), "antigravity-cli", "settings.json")
+	// "direct" keeps the per-account model ids this test asserts; the bridge
+	// default has its own test.
+	cfg.Clients.Antigravity.Rotation = "direct"
 	cfg.Clients.Antigravity.GeminiBaseURL = "http://127.0.0.1:8091"
 	cfg.Providers = append(cfg.Providers, Provider{
 		ID: "nvidia2", Name: "NVIDIA 2", Key: "nvapi-b", KeyVar: "NVIDIA_AGENT_2",
@@ -211,6 +213,7 @@ func TestWriteAntigravityDedupesModelsAndCleansUp(t *testing.T) {
 
 func TestWriteHermesConfigMergesProvidersAndEnv(t *testing.T) {
 	cfg, dir := clientTestConfig(t)
+	cfg.Clients.Hermes.Rotation = "direct"
 	path := cfg.Clients.Hermes.Path
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -262,6 +265,7 @@ func TestWriteAntigravityRegistersMCPAndPreservesServers(t *testing.T) {
 	if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Clients.Antigravity.Rotation = "direct"
 	cfg.Clients.Antigravity.GeminiBaseURL = "http://127.0.0.1:8091"
 	if err := WriteAntigravityConfig(cfg, discardLogger()); err != nil {
 		t.Fatalf("write: %v", err)
@@ -493,5 +497,104 @@ func TestCodexUsesConfiguredDefaultAgent(t *testing.T) {
 	}
 	if !strings.Contains(body, "model = \"deepseek-v4.1-flash:free\"") {
 		t.Errorf("model not switched to the configured model:\n%s", body)
+	}
+}
+
+// Bridge mode (the default) points the Antigravity CLI at the bridge's Gemini
+// surface without the user configuring gemini_base_url, and lists one
+// family-qualified entry per model instead of one per account.
+func TestWriteAntigravityBridgeByDefault(t *testing.T) {
+	cfg, _ := clientTestConfig(t)
+	cfg.Clients.Antigravity.SettingsPath = filepath.Join(t.TempDir(), "antigravity-cli", "settings.json")
+	if err := WriteAntigravityConfig(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, err := os.ReadFile(cfg.Clients.Antigravity.SettingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		ModelProvider      string `json:"modelProvider"`
+		CustomModelsConfig struct {
+			CustomModels []struct {
+				ModelName string `json:"modelName"`
+			} `json:"customModels"`
+		} `json:"customModelsConfig"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("%s: %v", data, err)
+	}
+	if doc.ModelProvider != "gemini" {
+		t.Errorf("modelProvider = %q", doc.ModelProvider)
+	}
+	names := make([]string, 0, len(doc.CustomModelsConfig.CustomModels))
+	for _, entry := range doc.CustomModelsConfig.CustomModels {
+		names = append(names, entry.ModelName)
+	}
+	// Family-qualified ids against the bridge's /v1beta Gemini surface, one
+	// entry per model (the accounts are the bridge's business now).
+	want := []string{
+		"gemini-api://http://127.0.0.1:8091/v1beta/models/nvidia/z-ai/glm-5.3-flash",
+		"gemini-api://http://127.0.0.1:8091/v1beta/models/tokenharbor/deepseek-v4.1-flash:free",
+	}
+	if len(names) != len(want) {
+		t.Fatalf("models = %v, want %v", names, want)
+	}
+	for _, id := range want {
+		if !containsString(names, id) {
+			t.Errorf("model %s missing from %v", id, names)
+		}
+	}
+}
+
+// The default routes hermes through the bridge: one provider, the bridge token
+// in the .env the config references, family-qualified ids, and the per-account
+// entries pruned.
+func TestWriteHermesConfigBridgeByDefault(t *testing.T) {
+	cfg, _ := clientTestConfig(t)
+	dir := t.TempDir()
+	cfg.Clients.Hermes = settings.HermesTarget{
+		Enabled: true, Path: filepath.Join(dir, "hermes", "config.yaml"),
+		EnvPath: filepath.Join(dir, "hermes", ".env"),
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.Clients.Hermes.Path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteHermesConfig(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, err := os.ReadFile(cfg.Clients.Hermes.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Providers map[string]struct {
+			API    string   `yaml:"api"`
+			APIKey string   `yaml:"api_key"`
+			Models []string `yaml:"models"`
+		} `yaml:"providers"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("%s: %v", data, err)
+	}
+	entry, ok := doc.Providers[bridgeProviderName]
+	if !ok {
+		t.Fatalf("no bridge provider: %s", data)
+	}
+	if entry.API != bridgeBaseURL(cfg) {
+		t.Errorf("api = %q, want the bridge", entry.API)
+	}
+	if entry.APIKey != "${OMEGA_BRIDGE_AUTH_TOKEN}" {
+		t.Errorf("api_key = %q, want the bridge variable reference", entry.APIKey)
+	}
+	if _, stale := doc.Providers["nvidia1"]; stale {
+		t.Error("the per-account provider survived")
+	}
+	env, err := os.ReadFile(cfg.Clients.Hermes.EnvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(env), "OMEGA_BRIDGE_AUTH_TOKEN=bridge-secret-token") {
+		t.Errorf("the .env does not carry the bridge token:\n%s", env)
 	}
 }

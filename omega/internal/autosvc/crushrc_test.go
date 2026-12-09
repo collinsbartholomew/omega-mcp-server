@@ -199,3 +199,71 @@ func TestCrushrcFallbackParsesNeverExecutes(t *testing.T) {
 		t.Errorf("the imported key must be the quoted value:\ncalls=%q", calls)
 	}
 }
+
+// The default routes Crush through the bridge: one provider, one credential
+// printed by the token command, family-qualified model ids. A GUI-launched
+// Crush has no shell exports, so this is the shape that works everywhere; the
+// direct blocks need <FAMILY>_AGENT_<N> in the environment.
+func TestWriteCrushrcBridgeByDefault(t *testing.T) {
+	cfg, _ := crushTestConfig(t)
+	cfg.Clients.Crush.Rotation = ""
+	cfg.BridgeToken = "bridge-secret-token"
+	writeModelRC(t, cfg.ConfigDir, "nvidia1", "model add 'nvidia1/z-ai/glm-5.3-flash' --name 'glm-5.3-flash' --context-window 1048576\n")
+	writeModelRC(t, cfg.ConfigDir, "tokenharbor", "model add 'tokenharbor/deepseek-v4.1-flash:free' --name 'DeepSeek V4.1 Flash (Free)' --context-window 1048576\n")
+
+	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, err := os.ReadFile(cfg.Clients.Crush.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(data)
+	// One provider per family, each a plain endpoint: a base URL and the
+	// bridge token, no command and no environment variable.
+	for _, family := range []string{"nvidia", "tokenharbor"} {
+		if !strings.Contains(content, "provider add '"+family+"'") {
+			t.Errorf("provider %s not declared:\n%s", family, content)
+		}
+	}
+	if !strings.Contains(content, bridgeBaseURL(cfg)) {
+		t.Errorf("bridge base url %s missing:\n%s", bridgeBaseURL(cfg), content)
+	}
+	if !strings.Contains(content, "--api-key 'bridge-secret-token'") {
+		t.Errorf("the literal bridge key is missing:\n%s", content)
+	}
+	if strings.Contains(content, "token --bridge") || strings.Contains(content, "OMEGA_BRIDGE_AUTH_TOKEN") {
+		t.Errorf("a command or variable reference survived:\n%s", content)
+	}
+	// Family-qualified ids under the family-named provider, which is what
+	// Crush's "provider must be declared first" rule requires.
+	if !strings.Contains(content, "model add 'nvidia/z-ai/glm-5.3-flash'") {
+		t.Errorf("family-qualified model missing:\n%s", content)
+	}
+	if !strings.Contains(content, "model add 'tokenharbor/deepseek-v4.1-flash:free'") {
+		t.Errorf("family-qualified model missing:\n%s", content)
+	}
+	if strings.Contains(content, "provider add 'omega'") {
+		t.Errorf("the single gateway provider entry survived:\n%s", content)
+	}
+	// The block must be valid bash.
+	if err := os.WriteFile(filepath.Join(t.TempDir(), "check.sh"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWriteCrushrcFallsBackToDirectWithoutBridgeToken(t *testing.T) {
+	cfg, _ := crushTestConfig(t)
+	cfg.Clients.Crush.Rotation = ""
+	cfg.BridgeToken = ""
+	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, err := os.ReadFile(cfg.Clients.Crush.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "provider add 'nvidia1'") {
+		t.Errorf("direct fallback did not happen:\n%s", data)
+	}
+}

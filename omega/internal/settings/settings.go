@@ -159,6 +159,10 @@ type DeepAICodeTarget struct {
 	Enabled bool `json:"enabled"`
 	// Path is the agent directory (~/.pi/agent).
 	Path string `json:"path"`
+	// Rotation selects how credentials are used: "bridge" (default) points
+	// this client at the local bridge; "direct" registers one provider per
+	// account against the family's own endpoint.
+	Rotation string `json:"rotation"`
 }
 
 // CrushTarget is the Crush rc file the daemon owns. RequestTimeout is the
@@ -168,6 +172,10 @@ type CrushTarget struct {
 	Path            string   `json:"path"`
 	RequestTimeout  Duration `json:"request_timeout"`
 	OnlyIfInstalled bool     `json:"only_if_installed"`
+	// Rotation selects how credentials are used: "bridge" (default) points
+	// this client at the local bridge, which holds the keys and rotates them;
+	// "direct" points it at the family's own endpoint without rotation.
+	Rotation string `json:"rotation"`
 }
 
 type ClientTarget struct {
@@ -210,6 +218,10 @@ type GooseTarget struct {
 	Enabled         bool   `json:"enabled"`
 	Dir             string `json:"dir"`
 	OnlyIfInstalled bool   `json:"only_if_installed"`
+	// Rotation selects how credentials are used: "bridge" (default) points
+	// this client at the local bridge; "direct" registers one provider per
+	// account against the family's own endpoint.
+	Rotation string `json:"rotation"`
 }
 
 type HermesTarget struct {
@@ -361,6 +373,10 @@ type Client struct {
 	// BaseURL is kept for compatibility with settings files written when the
 	// pi/deepai-code writer used this struct; it is ignored now.
 	BaseURL string `json:"base_url,omitempty"`
+	// Rotation selects how credentials are used: "bridge" (default) points
+	// this client at the local bridge; "direct" registers one provider per
+	// account against the family's own endpoint.
+	Rotation string `json:"rotation"`
 }
 
 type Goose struct {

@@ -186,3 +186,54 @@ func TestWriteDeepAICodeConfigSkipsWithoutAllowlist(t *testing.T) {
 		t.Error("the provider with an allowlist must appear")
 	}
 }
+
+// The default routes pi at the bridge: one provider, the bridge credential in
+// auth.json (0600) so the app's keychain resolves it without any shell export,
+// and family-qualified model ids. The per-account entries are pruned.
+func TestWriteDeepAICodeConfigBridgeByDefault(t *testing.T) {
+	cfg, agentDir := deepaiTestConfig(t)
+	cfg.BridgeToken = "bridge-secret-token"
+
+	if err := WriteDeepAICodeConfig(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	models := readJSONDoc(t, filepath.Join(agentDir, "models.json"))
+	providers, _ := models["providers"].(map[string]any)
+	entry, ok := providers[bridgeProviderName].(map[string]any)
+	if !ok {
+		t.Fatalf("no bridge provider in models.json: %v", providers)
+	}
+	if base, _ := entry["baseUrl"].(string); base != bridgeBaseURL(cfg) {
+		t.Errorf("baseUrl = %q, want the bridge", base)
+	}
+	if key, _ := entry["apiKey"].(string); key != "$OMEGA_BRIDGE_AUTH_TOKEN" {
+		t.Errorf("apiKey = %q, want the bridge variable reference", key)
+	}
+	if _, stale := providers["nvidia1"]; stale {
+		t.Error("the per-account provider survived in models.json")
+	}
+	// The literal token lives in auth.json only, and that file is 0600.
+	auth := readJSONDoc(t, filepath.Join(agentDir, "auth.json"))
+	if value, _ := auth[bridgeProviderName].(map[string]any); value == nil || value["key"] != "bridge-secret-token" {
+		t.Errorf("auth.json does not carry the bridge token: %v", auth)
+	}
+	info, err := os.Stat(filepath.Join(agentDir, "auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPerm(t, info, 0o600)
+}
+
+// readJSONDoc reads a pi JSON document as a generic map for assertions.
+func readJSONDoc(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return doc
+}

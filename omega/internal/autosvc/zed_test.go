@@ -273,3 +273,65 @@ func TestWriteZedSettingsSurvivesNullMaps(t *testing.T) {
 		t.Error("provider was not written")
 	}
 }
+
+// The default points Zed at the bridge: one entry, the bridge token as the
+// literal api_key of a 0600 machine-local file (Zed has no env interpolation
+// and no auth command), family-qualified model ids, and the per-account
+// entries pruned.
+func TestWriteZedSettingsBridgeByDefault(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.ZedEnabled = true
+	cfg.ZedSettingsPath = filepath.Join(t.TempDir(), "zed", "settings.json")
+	cfg.BridgeToken = "bridge-secret-token"
+	cfg.Providers = []Provider{
+		{ID: "nvidia1", Name: "NVIDIA 1", KeyVar: "NVIDIA_AGENT_1", KeyPrefix: "nvapi-",
+			BaseURL: "https://integrate.api.nvidia.com/v1", ClientBaseURL: "https://integrate.api.nvidia.com/v1"},
+	}
+	if err := os.MkdirAll(cfg.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeModelRC(t, cfg.ConfigDir, "nvidia1", "model add 'nvidia1/z-ai/glm-5.3-flash' --name 'glm-5.3-flash' --context-window 1048576\n")
+
+	if err := WriteZedSettings(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	data, err := os.ReadFile(cfg.ZedSettingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		LanguageModels struct {
+			OpenAICompatible map[string]struct {
+				APIURL string `json:"api_url"`
+				APIKey string `json:"api_key"`
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"available_models"`
+			} `json:"openai_compatible"`
+		} `json:"language_models"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("%s: %v", data, err)
+	}
+	entry, ok := doc.LanguageModels.OpenAICompatible[bridgeProviderName]
+	if !ok {
+		t.Fatalf("no bridge entry: %s", data)
+	}
+	if entry.APIURL != bridgeBaseURL(cfg) {
+		t.Errorf("api_url = %q, want the bridge", entry.APIURL)
+	}
+	if entry.APIKey != "bridge-secret-token" {
+		t.Errorf("api_key = %q, want the bridge token", entry.APIKey)
+	}
+	if len(entry.Models) != 1 || entry.Models[0].Name != "nvidia/z-ai/glm-5.3-flash" {
+		t.Errorf("models = %+v, want the family-qualified id", entry.Models)
+	}
+	if _, stale := doc.LanguageModels.OpenAICompatible["nvidia1"]; stale {
+		t.Error("the per-account entry survived")
+	}
+	info, err := os.Stat(cfg.ZedSettingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPerm(t, info, 0o600)
+}

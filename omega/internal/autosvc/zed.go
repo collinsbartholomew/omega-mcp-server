@@ -42,15 +42,25 @@ type zedProvider struct {
 	AvailableModels []zedModel        `json:"available_models"`
 }
 
+// WriteZedSettings is the direct-mode entry: one provider per account,
+// each pointed at its family endpoint with its own key. The bridge is the
+// default; writeZedBridge builds that shape.
 // WriteZedSettings regenerates the Zed providers owned by this tool from the
 // Crush allowlists. It never talks to the network and never removes keys it
 // does not own.
+// WriteZedSettingsFrom merges the given provider entries into Zed's settings
+// and prunes what it previously owned but no longer writes. Both routing modes
+// share it: the caller decides which entries exist.
 func WriteZedSettings(cfg Config, logger *slog.Logger) error {
 	if !cfg.ZedEnabled {
 		return nil
 	}
 	if cfg.ZedSettingsPath == "" {
 		return errors.New("zed settings path is not configured")
+	}
+	// Bridge mode (the default) is one entry pointing at the local bridge.
+	if clientUsesBridge(cfg.ZedRotation) {
+		return writeZedBridge(cfg, logger)
 	}
 
 	providers := make(map[string]zedProvider, len(cfg.Providers))
@@ -98,6 +108,11 @@ func WriteZedSettings(cfg Config, logger *slog.Logger) error {
 		}
 		logger.Info("zed provider built from allowlist", "provider", p.ID, "models", len(models))
 	}
+
+	return writeZedSettingsFrom(cfg, providers, logger)
+}
+
+func writeZedSettingsFrom(cfg Config, providers map[string]zedProvider, logger *slog.Logger) error {
 	current := map[string]bool{}
 	for id := range providers {
 		current[id] = true
@@ -182,7 +197,7 @@ func WriteZedSettings(cfg Config, logger *slog.Logger) error {
 	}
 	if existing, err := readLimited(cfg.ZedSettingsPath, 8<<20); err == nil && string(existing) == string(out) {
 		logger.Info("zed settings already up to date", "path", cfg.ZedSettingsPath)
-		return saveManagedClientIDs(cfg, "zed", providerIDs(cfg.Providers))
+		return saveManagedClientIDs(cfg, "zed", sortedProviderIDs(providers))
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.ZedSettingsPath), 0o700); err != nil {
 		return err
@@ -196,7 +211,7 @@ func WriteZedSettings(cfg Config, logger *slog.Logger) error {
 		return err
 	}
 	logger.Info("zed settings written", "path", cfg.ZedSettingsPath, "providers", len(providers))
-	return saveManagedClientIDs(cfg, "zed", providerIDs(cfg.Providers))
+	return saveManagedClientIDs(cfg, "zed", sortedProviderIDs(providers))
 }
 
 // stripJSONComments removes // and /* */ comments outside of strings. Zed
@@ -238,4 +253,55 @@ func stripJSONComments(data []byte) []byte {
 		}
 	}
 	return out
+}
+
+// sortedProviderIDs is the managed set of a Zed write: the entries actually
+// written, in a stable order, so the ledger matches the file.
+func sortedProviderIDs(providers map[string]zedProvider) []string {
+	ids := make([]string, 0, len(providers))
+	for id := range providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// writeZedBridge points Zed's one openai_compatible entry at the local bridge.
+func writeZedBridge(cfg Config, logger *slog.Logger) error {
+	if strings.TrimSpace(cfg.BridgeToken) == "" {
+		logger.Warn("bridge auth token is not configured; writing the per-account entries instead")
+		return WriteZedSettings(cfg.withDirectZedRotation(), logger)
+	}
+	entries, err := bridgeModelEntries(cfg)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	models := make([]zedModel, 0, len(entries))
+	for _, e := range entries {
+		models = append(models, zedModel{
+			Name:             e.ID,
+			DisplayName:      e.Name,
+			MaxTokens:        e.ContextWindow,
+			MaxInputTokens:   e.ContextWindow,
+			MaxOutputTokens:  e.MaxTokens,
+			ContextWindow:    e.ContextWindow,
+			SupportsImages:   e.SupportsImage,
+			SupportsThinking: e.Reasoning || e.Thinking,
+		})
+	}
+	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
+	providers := map[string]zedProvider{
+		bridgeProviderName: {
+			APIURL:          bridgeBaseURL(cfg),
+			APIKey:          cfg.BridgeToken,
+			AvailableModels: models,
+		},
+	}
+	// The shared writer prunes the per-account entries the previous run owned
+	// (they are absent from this run's set), so a Zed that migrated to the
+	// bridge keeps only endpoints it can reach.
+	return writeZedSettingsFrom(cfg, providers, logger)
 }

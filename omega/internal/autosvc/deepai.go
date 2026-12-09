@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"omega/internal/settings"
 )
 
 const (
@@ -59,6 +61,14 @@ func WriteDeepAICodeConfig(cfg Config, logger *slog.Logger) error {
 		return errors.New("deepai-code agent directory is not configured")
 	}
 	agentDir := filepath.Clean(target.Path)
+
+	// Bridge mode (the default) registers one provider pointing at the local
+	// bridge: the app needs no provider key of its own, so a launch outside
+	// the shell still works. A direct-mode client keeps the per-account
+	// entries below.
+	if clientUsesBridge(target.Rotation) {
+		return writeDeepAICodeBridge(cfg, target, agentDir, logger)
+	}
 
 	providers := make(map[string]deepAICodeProvider)
 	creds := make(map[string]json.RawMessage)
@@ -111,11 +121,13 @@ func WriteDeepAICodeConfig(cfg Config, logger *slog.Logger) error {
 	}
 
 	modelsPath := filepath.Join(agentDir, "models.json")
-	if err := writeDeepAICodeModels(modelsPath, providers, logger); err != nil {
+	// The direct path refreshes every account it manages; nothing is pruned
+	// because a merge-only writer must not remove what it did not write.
+	if err := writeDeepAICodeModels(modelsPath, providers, nil, logger); err != nil {
 		return err
 	}
 	authPath := filepath.Join(agentDir, "auth.json")
-	if err := writeDeepAICodeAuth(authPath, creds, logger); err != nil {
+	if err := writeDeepAICodeAuth(authPath, creds, nil, logger); err != nil {
 		return err
 	}
 	return nil
@@ -173,7 +185,10 @@ func deepAICodeModelsFor(cfg Config, provider Provider, logger *slog.Logger) ([]
 	return models, nil
 }
 
-func writeDeepAICodeModels(path string, providers map[string]deepAICodeProvider, logger *slog.Logger) error {
+// writeDeepAICodeModels merges the given providers into models.json. Ids in
+// prune are entries this writer used to own and no longer does (a client that
+// moved to bridge routing), so they are removed instead of lingering.
+func writeDeepAICodeModels(path string, providers map[string]deepAICodeProvider, prune []string, logger *slog.Logger) error {
 	doc, err := loadDeepAICodeDoc(path, "models.json", deepAICodeModelsMax)
 	if err != nil {
 		return err
@@ -190,6 +205,9 @@ func writeDeepAICodeModels(path string, providers map[string]deepAICodeProvider,
 	}
 	if providersDoc == nil {
 		providersDoc = map[string]json.RawMessage{}
+	}
+	for _, id := range prune {
+		delete(providersDoc, id)
 	}
 	for id, provider := range providers {
 		encoded, err := json.Marshal(provider)
@@ -219,10 +237,13 @@ func writeDeepAICodeModels(path string, providers map[string]deepAICodeProvider,
 	return backupAndWrite(path, out, logger)
 }
 
-func writeDeepAICodeAuth(path string, creds map[string]json.RawMessage, logger *slog.Logger) error {
+func writeDeepAICodeAuth(path string, creds map[string]json.RawMessage, prune []string, logger *slog.Logger) error {
 	doc, err := loadDeepAICodeDoc(path, "auth.json", deepAICodeAuthMax)
 	if err != nil {
 		return err
+	}
+	for _, id := range prune {
+		delete(doc, id)
 	}
 	for id, credential := range creds {
 		doc[id] = credential
@@ -260,4 +281,69 @@ func loadDeepAICodeDoc(path, name string, limit int64) (map[string]json.RawMessa
 		doc = map[string]json.RawMessage{}
 	}
 	return doc, nil
+}
+
+// writeDeepAICodeBridge writes one pi provider that points at the local
+// bridge. models.json names the bridge credential variable and auth.json
+// carries its literal value (0600), the same split the per-account entries
+// use, so the app's own keychain resolves the token without any shell export.
+func writeDeepAICodeBridge(cfg Config, target settings.DeepAICodeTarget, agentDir string, logger *slog.Logger) error {
+	if strings.TrimSpace(cfg.BridgeToken) == "" {
+		logger.Warn("bridge auth token is not configured; writing the per-account providers instead")
+		return WriteDeepAICodeConfig(cfg.withDirectRotation(), logger)
+	}
+	entries, err := bridgeModelEntries(cfg)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		logger.Warn("deepai-code: no models in the allowlist; existing files kept")
+		return nil
+	}
+	models := make([]deepAICodeModel, 0, len(entries))
+	for _, entry := range entries {
+		models = append(models, deepAICodeModel{
+			ID:            entry.ID,
+			Name:          entry.Name,
+			Reasoning:     entry.Reasoning || entry.Thinking,
+			Input:         deepAICodeInputs(entry.SupportsImage),
+			ContextWindow: entry.ContextWindow,
+		})
+	}
+	providers := map[string]deepAICodeProvider{
+		bridgeProviderName: {
+			Name:    "Omega (bridge)",
+			BaseURL: strings.TrimRight(bridgeBaseURL(cfg), "/"),
+			API:     deepAICodeAPI,
+			APIKey:  "$OMEGA_BRIDGE_AUTH_TOKEN",
+			Models:  models,
+		},
+	}
+	encoded, err := json.Marshal(map[string]string{"type": "api_key", "key": cfg.BridgeToken})
+	if err != nil {
+		return fmt.Errorf("deepai-code: encode bridge credential: %w", err)
+	}
+	// The per-account entries this writer used to emit are pruned: they point
+	// at family endpoints with keys the app would have to resolve itself.
+	prune := make([]string, 0, len(cfg.Providers))
+	for _, provider := range cfg.Providers {
+		prune = append(prune, provider.ID)
+	}
+	modelsPath := filepath.Join(agentDir, "models.json")
+	if err := writeDeepAICodeModels(modelsPath, providers, prune, logger); err != nil {
+		return err
+	}
+	authPath := filepath.Join(agentDir, "auth.json")
+	if err := writeDeepAICodeAuth(authPath, map[string]json.RawMessage{bridgeProviderName: encoded}, prune, logger); err != nil {
+		return err
+	}
+	return nil
+}
+
+// deepAICodeInputs is the modality list pi advertises for a model.
+func deepAICodeInputs(vision bool) []string {
+	if vision {
+		return []string{"text", "image"}
+	}
+	return []string{"text"}
 }

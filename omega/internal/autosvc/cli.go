@@ -634,6 +634,13 @@ func providerSignature(cfg Config) string {
 // writeClientConfigs refreshes the downstream client configs (Crush rc, Zed,
 // Codex, Hermes, Antigravity, goose) from the Crush allowlists.
 func writeClientConfigs(cfg Config, logger *slog.Logger) {
+	// Every bridge-pointed client names the bridge credential through its own
+	// mechanism (a literal in a 0600 file, or an environment variable for the
+	// clients that only take one), so the variable is exported once, here,
+	// into the shell rc files those clients launch from.
+	if err := ensureBridgeCredentialExport(cfg, logger); err != nil {
+		logger.Warn("bridge credential export failed", "error", err)
+	}
 	if err := WriteCrushrc(cfg, logger); err != nil {
 		logger.Warn("crush rc write failed", "error", err)
 	}

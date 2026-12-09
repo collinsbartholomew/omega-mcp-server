@@ -16,7 +16,9 @@ func gooseTestConfig(t *testing.T) (Config, string) {
 	t.Helper()
 	cfg, _ := clientTestConfig(t)
 	dir := filepath.Join(t.TempDir(), "goose", "custom_providers")
-	cfg.Clients.Goose = settings.GooseTarget{Enabled: true, Dir: dir}
+	// "direct" keeps the per-account files these tests assert; the bridge
+	// default has its own test below.
+	cfg.Clients.Goose = settings.GooseTarget{Enabled: true, Dir: dir, Rotation: "direct"}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -59,10 +61,13 @@ func TestWriteGooseConfigWritesOneFilePerAccount(t *testing.T) {
 	if err := json.Unmarshal(nvidia, &nim); err != nil {
 		t.Fatal(err)
 	}
-	// goose resolves api_key_env in its own process, so a GUI launch never
-	// sees it: the file carries the literal key (0600, machine-local).
-	if nim.APIKey != "nvapi-a" {
-		t.Errorf("api_key = %q, want the literal key", nim.APIKey)
+	// goose has no literal-key field: the credential is the environment
+	// variable the shell rc files export, resolved in goose's own process.
+	if nim.APIKeyEnv != "NVIDIA_AGENT_1" {
+		t.Errorf("api_key_env = %q, want NVIDIA_AGENT_1", nim.APIKeyEnv)
+	}
+	if strings.Contains(string(nvidia), "nvapi-a") {
+		t.Error("the provider file carries the literal account key")
 	}
 	if nim.BaseURL != "https://integrate.api.nvidia.com/v1" {
 		t.Errorf("base_url = %q", nim.BaseURL)
@@ -73,10 +78,9 @@ func TestWriteGooseConfigWritesOneFilePerAccount(t *testing.T) {
 	if !strings.Contains(string(nvidia), "\"display_name\": \"NVIDIA 1 (Omega)\"") {
 		t.Errorf("display_name missing:\n%s", nvidia)
 	}
-	// The provider file must never carry the literal account key.
-	// The goose file is a machine-local 0600 file (like the Hermes .env and
-	// Zed settings), so the literal key is expected inside it.
-	assertNoSecretInTree(t, dir, "nvapi-a", filepath.Join(dir, "nvidia1.json"))
+	// The provider file must never carry the literal account key, in any file
+	// of the goose directory.
+	assertNoSecretInTree(t, dir, "nvapi-a", "")
 }
 
 func TestWriteGooseConfigIsIdempotentAndUnchangedSkipsWrite(t *testing.T) {
@@ -190,4 +194,60 @@ func TestWriteGooseActiveProviderSkippedWithoutDefault(t *testing.T) {
 	if string(data) != original {
 		t.Errorf("config.yaml changed without a configured default:\n%s", data)
 	}
+}
+
+// The default is the bridge: one provider entry pointing at the local bridge,
+// whose credential this tool's token command prints. goose launched from a GUI
+// (no shell exports) resolves that command, while the per-account files needed
+// a key in goose's own environment and failed with 401 "No API key was sent".
+func TestWriteGooseConfigBridgeByDefault(t *testing.T) {
+	cfg, dir := gooseTestConfig(t)
+	cfg.Clients.Goose.Rotation = ""
+	// An empty rotation means bridge: the setting is opt-out, not opt-in.
+	if !clientUsesBridge(cfg.Clients.Goose.Rotation) {
+		t.Fatal("an unset rotation must select the bridge")
+	}
+	if err := WriteGooseConfig(cfg, discardLogger()); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	for _, family := range []string{"nvidia", "tokenharbor"} {
+		data, err := os.ReadFile(filepath.Join(dir, family+".json"))
+		if err != nil {
+			t.Fatalf("%s: %v", family, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatalf("%s is not valid JSON: %v", family, err)
+		}
+		if doc["name"] != family {
+			t.Errorf("%s: name = %v", family, doc["name"])
+		}
+		if base, _ := doc["base_url"].(string); base != bridgeBaseURL(cfg) {
+			t.Errorf("%s: base_url = %q, want the bridge", family, base)
+		}
+		if env, _ := doc["api_key_env"].(string); env != bridgeCredentialVar {
+			t.Errorf("%s: api_key_env = %q, want %s", family, env, bridgeCredentialVar)
+		}
+		if _, stale := doc["auth"]; stale {
+			t.Errorf("%s: an auth.command block survived; a client must just connect", family)
+		}
+		models, _ := doc["models"].([]any)
+		if len(models) == 0 {
+			t.Errorf("%s: no models", family)
+		}
+		info, err := os.Stat(filepath.Join(dir, family+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertPerm(t, info, 0o600)
+	}
+	// No account key may appear anywhere. The unnumbered account id
+	// "tokenharbor" doubles as its family name, so the file that must be gone
+	// is the account-numbered one: the family entry above may stay.
+	for _, id := range []string{"nvidia1", "tokenharbor2"} {
+		if _, err := os.Stat(filepath.Join(dir, id+".json")); !os.IsNotExist(err) {
+			t.Errorf("%s.json still present after the bridge mode", id)
+		}
+	}
+	assertNoSecretInTree(t, dir, "nvapi-a", "")
 }

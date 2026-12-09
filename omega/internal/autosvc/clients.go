@@ -220,14 +220,13 @@ func codexProviderTable(block *strings.Builder, cfg Config, id, name, baseURL, w
 	if !chatGPT {
 		fmt.Fprintf(block, "model_catalog_url = %q\n", codexCatalogURL(baseURL))
 	}
-	if !chatGPT && authCommand != "" {
-		block.WriteString("[model_providers." + id + ".auth]\n")
-		fmt.Fprintf(block, "command = %q\n", authCommand)
+	if !chatGPT {
 		// The table points at the bridge, so the credential Codex needs is the
-		// bridge token; the bare command prints exactly that. Sending an
-		// account key here instead would fail: NVIDIA parses any non-nvapi
-		// credential as a JWT and answers 401 "Invalid JWT serialization".
-		fmt.Fprintf(block, "args = [%q]\n", tokenCommandName)
+		// bridge token: the variable the daemon exports in the shell rc files.
+		// A command would make Codex run a subprocess per session, and sending
+		// an account key would fail — NVIDIA parses any non-nvapi credential as
+		// a JWT and answers 401 "Invalid JWT serialization".
+		fmt.Fprintf(block, "env_key = %q\n", bridgeCredentialVar)
 	}
 	block.WriteString("\n")
 }
@@ -534,6 +533,12 @@ func WriteHermesConfig(cfg Config, logger *slog.Logger) error {
 	if !target.Enabled || !clientInstalled(target.Path, target.OnlyIfInstalled) {
 		return nil
 	}
+	// Bridge mode (the default) is one provider entry pointing at the local
+	// bridge: the account keys stay on the daemon side of it, so hermes needs
+	// no per-account variable in its own environment.
+	if clientUsesBridge(target.Rotation) {
+		return writeHermesBridge(cfg, target, logger)
+	}
 	if err := validateProviderEnvNames(cfg); err != nil {
 		return err
 	}
@@ -681,7 +686,15 @@ func WriteAntigravityConfig(cfg Config, logger *slog.Logger) error {
 			return fmt.Errorf("existing Antigravity settings.json is invalid: %w", err)
 		}
 	}
-	if strings.TrimSpace(target.GeminiBaseURL) == "" {
+	// Bridge mode (the default) points the CLI at the bridge's Gemini surface
+	// without the user having to configure gemini_base_url: the models are
+	// family-qualified and the bridge rotates the accounts behind them.
+	geminiBase := strings.TrimSpace(target.GeminiBaseURL)
+	bridgeMode := clientUsesBridge(target.Rotation)
+	if bridgeMode && geminiBase == "" {
+		geminiBase = strings.TrimSuffix(bridgeBaseURL(cfg), "/v1") + "/v1beta"
+	}
+	if geminiBase == "" {
 		// This tool previously configured the CLI; remove only its own keys. A
 		// hand-written customModelsConfig belongs to the user and is never
 		// touched: only a config this writer produced carries omegaManaged.
@@ -699,23 +712,38 @@ func WriteAntigravityConfig(cfg Config, logger *slog.Logger) error {
 		return nil
 	}
 	custom := make([]map[string]any, 0, len(cfg.Providers)*4)
-	seenModels := map[string]bool{}
-	for _, provider := range cfg.Providers {
-		entries, err := parseRCEntries(filepath.Join(cfg.ConfigDir, provider.ID+"-models.rc"), provider.ID)
+	if bridgeMode {
+		// One family-qualified entry per model: the bridge rotates the accounts
+		// behind it, so listing nvidia1..5 copies duplicates every model.
+		entries, err := bridgeModelEntries(cfg)
 		if err != nil {
-			continue
+			return err
 		}
 		for _, entry := range entries {
-			// The bridge rotates accounts itself, so one entry per model id is
-			// enough; listing nvidia1..5 copies duplicates every model.
-			if seenModels[entry.ID] {
-				continue
-			}
-			seenModels[entry.ID] = true
 			custom = append(custom, map[string]any{
-				"modelName": "gemini-api://" + strings.TrimRight(target.GeminiBaseURL, "/") + "/models/" + provider.ID + "/" + entry.ID,
+				"modelName": "gemini-api://" + strings.TrimRight(geminiBase, "/") + "/models/" + entry.ID,
 				"label":     entry.Name,
 			})
+		}
+	} else {
+		seenModels := map[string]bool{}
+		for _, provider := range cfg.Providers {
+			entries, err := parseRCEntries(filepath.Join(cfg.ConfigDir, provider.ID+"-models.rc"), provider.ID)
+			if err != nil {
+				continue
+			}
+			for _, entry := range entries {
+				// The bridge rotates accounts itself, so one entry per model id
+				// is enough; listing nvidia1..5 copies duplicates every model.
+				if seenModels[entry.ID] {
+					continue
+				}
+				seenModels[entry.ID] = true
+				custom = append(custom, map[string]any{
+					"modelName": "gemini-api://" + strings.TrimRight(geminiBase, "/") + "/models/" + provider.ID + "/" + entry.ID,
+					"label":     entry.Name,
+				})
+			}
 		}
 	}
 	settingsDoc["modelProvider"] = "gemini"
@@ -890,4 +918,74 @@ func codexReservedProviderID(id string) bool {
 	default:
 		return false
 	}
+}
+
+// writeHermesBridge writes one hermes provider that points at the local
+// bridge, with the bridge token in the .env the config references. The
+// per-account entries and their now-dead key lines are pruned.
+func writeHermesBridge(cfg Config, target settings.HermesTarget, logger *slog.Logger) error {
+	if strings.TrimSpace(cfg.BridgeToken) == "" {
+		logger.Warn("bridge auth token is not configured; writing the per-account providers instead")
+		return WriteHermesConfig(cfg.withDirectRotation(), logger)
+	}
+	entries, err := bridgeModelEntries(cfg)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	doc := map[string]any{}
+	if data, err := os.ReadFile(target.Path); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("existing hermes config is invalid YAML: %w", err)
+		}
+	}
+	providers, isMap := doc["providers"].(map[string]any)
+	if doc["providers"] != nil && !isMap {
+		return fmt.Errorf("hermes config has a non-mapping providers section; remove or fix it and run again")
+	}
+	if providers == nil {
+		providers = map[string]any{}
+	}
+	// Drop the per-account entries this writer used to own (and any stale key
+	// lines in the .env), then write the single bridge entry.
+	for _, id := range loadManagedClientIDs(cfg, "hermes") {
+		if id == bridgeProviderName {
+			continue
+		}
+		delete(providers, id)
+	}
+	for _, provider := range cfg.Providers {
+		delete(providers, provider.ID)
+	}
+	models := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		models = append(models, entry.ID)
+	}
+	envLines := map[string]string{"OMEGA_BRIDGE_AUTH_TOKEN": cfg.BridgeToken}
+	providers[bridgeProviderName] = map[string]any{
+		"api":             bridgeBaseURL(cfg),
+		"api_key":         "${OMEGA_BRIDGE_AUTH_TOKEN}",
+		"discover_models": false,
+		"models":          models,
+	}
+	doc["providers"] = providers
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	// The .env is written first: the config references the variable, so a
+	// rotated token must never be paired with a stale dotenv value.
+	if target.EnvPath != "" {
+		existingEnv, _ := os.ReadFile(target.EnvPath)
+		env := mergeEnvFile(string(existingEnv), envLines)
+		if err := backupAndWrite(target.EnvPath, []byte(env), logger); err != nil {
+			return err
+		}
+	}
+	if err := backupAndWrite(target.Path, out, logger); err != nil {
+		return err
+	}
+	return saveManagedClientIDs(cfg, "hermes", []string{bridgeProviderName})
 }

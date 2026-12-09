@@ -18,20 +18,25 @@ import (
 
 // goose.go owns goose's declarative custom providers. goose reads one JSON file
 // per provider from ~/.config/goose/custom_providers/<id>.json (%APPDATA%\Block
-// \goose\config\custom_providers on Windows) and resolves the API key from the
-// credentials. The variable named by api_key_env is resolved in goose's own
-// process, which a GUI launch never inherits, so the file carries the literal
-// key (0600, machine-local, exactly like the Hermes .env and Zed settings) and
-// api_key_env as a comment for operators.
+// \goose\config\custom_providers on Windows) and resolves the credential through
+// its auth contract. goose's DeclarativeProviderConfig has NO literal-key field:
+// api_key_env names an environment variable that goose resolves in its own
+// process, and auth.command runs a command that prints the key to stdout.
+// A GUI-launched goose inherits none of the shell's exports, so the file uses
+// auth.command pointing at this tool's `token --provider <id>` command, which
+// reads the key from wherever the operator keeps it. goose rejects a file that
+// sets both "api_key_env" and "auth.command" ("mutually exclusive"), so exactly
+// one is emitted — and a literal key in the file is not a shape goose reads at
+// all, which is why it used to send requests with no Authorization header.
 //
-// The schema is goose's DeclarativeProviderConfig / ModelInfo
-// (crates/oi-kit-providers/src/declarative.rs and
-// crates/oi-kit-provider-types/src/base.rs): name, engine, display_name,
-// api_key_env, base_url, models[{name, context_limit, ...}], plus optional
-// supports_streaming / requires_auth. DeclarativeProviderConfig does not deny
-// unknown fields, but ModelInfo declares context_limit as Option<usize>, so a
-// wrongly typed context_limit would fail the whole file: it is emitted only
-// when the allowlist actually knows it. Nothing else is invented.
+// The schema is goose's DeclarativeProviderConfig / ModelInfo / AuthConfig
+// (verified against goose 1.57.0): name, engine, display_name, description,
+// auth{command, timeout_seconds}, base_url, models[{name, context_limit, ...}],
+// plus optional supports_streaming / requires_auth. DeclarativeProviderConfig
+// does not deny unknown fields, but ModelInfo declares context_limit as
+// Option<usize>, so a wrongly typed context_limit would fail the whole file: it
+// is emitted only when the allowlist actually knows it. Nothing else is
+// invented.
 const (
 	// gooseManagedKind is the managed-id ledger key for the provider files this
 	// tool created.
@@ -47,9 +52,10 @@ type gooseProvider struct {
 	Engine      string `json:"engine"`
 	DisplayName string `json:"display_name"`
 	Description string `json:"description,omitempty"`
-	// APIKey is the literal credential: goose resolves api_key_env in its own
-	// process, and a GUI launch never exports the shell's variables.
-	APIKey         string            `json:"api_key"`
+	// APIKeyEnv names the environment variable holding the credential. goose
+	// resolves it in its own process, which is why the daemon exports it in
+	// the shell rc files goose launches from (ensureBridgeCredentialExport).
+	APIKeyEnv      string            `json:"api_key_env"`
 	BaseURL        string            `json:"base_url"`
 	Models         []gooseModel      `json:"models"`
 	Headers        map[string]string `json:"headers,omitempty"`
@@ -85,6 +91,14 @@ func WriteGooseConfig(cfg Config, logger *slog.Logger) error {
 	providers := append([]Provider(nil), cfg.Providers...)
 	sort.Slice(providers, func(i, j int) bool { return providers[i].ID < providers[j].ID })
 
+	// Bridge mode (the default) registers one provider that points at the
+	// local bridge: goose needs a single credential, every family is served by
+	// one endpoint, and the per-account files this writer used to emit are
+	// pruned below. A direct-mode client keeps the per-account files.
+	if clientUsesBridge(target.Rotation) {
+		return writeGooseBridge(cfg, target, logger)
+	}
+
 	managed := loadManagedClientIDs(cfg, gooseManagedKind)
 	written := make([]string, 0, len(providers))
 	for _, provider := range providers {
@@ -103,17 +117,12 @@ func WriteGooseConfig(cfg Config, logger *slog.Logger) error {
 			logger.Warn("goose provider skipped: no models in the allowlist", "provider", provider.ID)
 			continue
 		}
-		key, keyErr := loadProviderKey(provider, logger)
-		if keyErr != nil {
-			logger.Warn("goose provider skipped: no usable key", "provider", provider.ID, "error", keyErr)
-			continue
-		}
 		doc := gooseProvider{
 			Name:           provider.ID,
 			Engine:         "openai",
 			DisplayName:    gooseDisplayName(provider),
 			Description:    "Managed by omega-auto-services; edits are overwritten on the next sync.",
-			APIKey:         key,
+			APIKeyEnv:      provider.KeyVar,
 			BaseURL:        baseURL,
 			Models:         models,
 			SupportsStream: true,
@@ -306,4 +315,139 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// writeGooseBridge registers one goose provider per family, each pointed at
+// the local bridge with the bridge's own credential named by api_key_env.
+// goose has no literal-key field, and a command to run is exactly what made a
+// GUI-launched goose fail, so the credential arrives the ordinary way: an
+// environment variable, exported by the same shell rc files the direct mode
+// already read (ensureBridgeCredentialExport below). The bridge rotates the
+// accounts behind one endpoint, so each family is one provider with the full
+// model list.
+func writeGooseBridge(cfg Config, target settings.GooseTarget, logger *slog.Logger) error {
+	if strings.TrimSpace(cfg.BridgeToken) == "" {
+		logger.Warn("bridge auth token is not configured; writing the per-account providers instead")
+		return WriteGooseConfig(cfg.withDirectRotation(), logger)
+	}
+	entries, err := bridgeModelEntries(cfg)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	byFamily := map[string][]rcModelEntry{}
+	familyOrder := []string{}
+	for _, entry := range entries {
+		family := entry.ID[:strings.Index(entry.ID, "/")]
+		if _, seen := byFamily[family]; !seen {
+			familyOrder = append(familyOrder, family)
+		}
+		byFamily[family] = append(byFamily[family], entry)
+	}
+	sort.Strings(familyOrder)
+	base := bridgeBaseURL(cfg)
+	written := make([]string, 0, len(familyOrder))
+	for _, family := range familyOrder {
+		models := make([]gooseModel, 0, len(byFamily[family]))
+		for _, entry := range byFamily[family] {
+			models = append(models, gooseModel{
+				Name:           entry.ID,
+				ContextLimit:   entry.ContextWindow,
+				SupportsVision: entry.SupportsImage,
+				Reasoning:      entry.Reasoning || entry.Thinking,
+			})
+		}
+		doc := gooseProvider{
+			Name:           family,
+			Engine:         "openai",
+			DisplayName:    strings.ToUpper(family[:1]) + family[1:] + " (Omega bridge)",
+			Description:    "Managed by omega-auto-services; edits are overwritten on the next sync.",
+			APIKeyEnv:      bridgeCredentialVar,
+			BaseURL:        base,
+			Models:         models,
+			SupportsStream: true,
+			RequiresAuth:   true,
+		}
+		encoded, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, '\n')
+		path := gooseProviderPath(target.Dir, family)
+		if err := backupAndWrite(path, encoded, logger); err != nil {
+			return err
+		}
+		written = append(written, family)
+	}
+	// The single gateway entry (and any per-account file) is pruned: goose
+	// would otherwise keep offering providers whose keys it cannot resolve.
+	for _, id := range loadManagedClientIDs(cfg, gooseManagedKind) {
+		if containsString(written, id) {
+			continue
+		}
+		accountPath := gooseProviderPath(target.Dir, id)
+		if err := os.Remove(accountPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		logger.Info("goose provider removed", "path", accountPath)
+	}
+	// The credential variable must exist in the shell goose is launched from.
+	if err := ensureBridgeCredentialExport(cfg, logger); err != nil {
+		logger.Warn("could not export the bridge credential to the shell rc", "error", err)
+	}
+	model := gooseBridgeModel(cfg, entries)
+	// The active provider must be the family that serves the active model, so
+	// goose's status line and the bridge's routing agree.
+	active := strings.TrimSpace(cfg.Agents.DefaultAccount)
+	if !containsString(written, active) {
+		active = ""
+		if family := familyOfModel(model); containsString(written, family) {
+			active = family
+		}
+	}
+	if active == "" && len(familyOrder) > 0 {
+		active = familyOrder[0]
+	}
+	if err := writeGooseActive(cfg, target, active, model, logger); err != nil {
+		return err
+	}
+	return saveManagedClientIDs(cfg, gooseManagedKind, written)
+}
+
+// gooseBridgeModel picks the model the bridge entry advertises as active: the
+// configured default when it names a bridge model, otherwise the allowlist's
+// own primary selection, otherwise the first served model. An active provider
+// without a model is the one state goose refuses to run in.
+func gooseBridgeModel(cfg Config, entries []rcModelEntry) string {
+	if model := strings.TrimSpace(cfg.Agents.DefaultModel); model != "" {
+		return model
+	}
+	providers := append([]Provider(nil), cfg.Providers...)
+	sort.Slice(providers, func(i, j int) bool { return providers[i].ID < providers[j].ID })
+	for _, provider := range providers {
+		if large, _ := parseRCSelections(filepath.Join(cfg.ConfigDir, provider.ID+"-models.rc")); large != "" {
+			family := strings.ToLower(strings.TrimSuffix(provider.ID, digitsOf(provider.ID)))
+			// The selection carries the account prefix ("nvidia1/...") and may
+			// already carry the family ("nvidia1/nvidia/..."); strip both so the
+			// bridge sees exactly one family prefix.
+			ref := strings.TrimPrefix(large, provider.ID+"/")
+			ref = strings.TrimPrefix(ref, family+"/")
+			return family + "/" + ref
+		}
+	}
+	if len(entries) > 0 {
+		return entries[0].ID
+	}
+	return ""
+}
+
+// familyOfModel is the family prefix of a family-qualified model id, or "" for
+// a bare id.
+func familyOfModel(model string) string {
+	if idx := strings.Index(model, "/"); idx > 0 {
+		return model[:idx]
+	}
+	return ""
 }

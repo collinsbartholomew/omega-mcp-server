@@ -5,7 +5,9 @@ package installer
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strings"
 )
 
 const serviceUnit = `[Unit]
@@ -17,6 +19,11 @@ Type=simple
 ExecStart=%s run
 Restart=always
 RestartSec=5
+# A system-tied service still belongs to the operator who installed it: the
+# home, the configs and the client files it manages are that user's, so the
+# daemon runs as them and never as root.
+User=%s
+Group=%s
 # KillSignal/reload keep systemd from treating a normal exit as stopped
 WatchdogSec=0
 UMask=0077
@@ -24,6 +31,7 @@ Environment=OMEGA_PROBING_ENABLED=%s
 SyslogIdentifier=%s
 Environment=HOME=%s
 Environment=XDG_CONFIG_HOME=%s
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 MemoryMax=512M
 MemoryHigh=256M
 TasksMax=64
@@ -31,7 +39,6 @@ TasksMax=64
 # manages, so everything else stays read-only and it gains no capabilities.
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=read-only
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
@@ -96,15 +103,17 @@ func installPlan(o Options) (Plan, error) {
 		scope = nil
 	}
 	servicePath := filepath.Join(dir, o.UnitName+".service")
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return Plan{}, fmt.Errorf("resolve home directory: %w", err)
+	// Under sudo the process home is /root, but the service must configure and
+	// manage the installing operator's files: resolve their home and identity.
+	userName, userHome, userGroup := invokingUser()
+	if userHome == "" {
+		return Plan{}, fmt.Errorf("resolve the installing user's home directory")
 	}
 	plan := Plan{NeedsRoot: !o.User}
 	plan.Steps = append(plan.Steps,
 		Step{
 			Description: "systemd service definition", WriteFile: servicePath, Mode: 0o644,
-			Content: fmt.Sprintf(serviceUnit, o.UnitName, o.BinaryPath, probing, o.UnitName, home, filepath.Join(home, ".config"), home, home, home, target),
+			Content: fmt.Sprintf(serviceUnit, o.UnitName, o.BinaryPath, userName, userGroup, probing, o.UnitName, userHome, filepath.Join(userHome, ".config"), userHome, userHome, userHome, target),
 		},
 		Step{Description: "reload systemd", Command: append([]string{"systemctl"}, append(scope, "daemon-reload")...)},
 		Step{Description: "enable and start the daemon", Command: append([]string{"systemctl"}, append(scope, "enable", "--now", o.UnitName+".service")...)},
@@ -147,4 +156,56 @@ func uninstallPlan(o Options) (Plan, error) {
 		Step{Description: "reload systemd", Command: append([]string{"systemctl"}, append(scope, "daemon-reload")...)},
 	)
 	return plan, nil
+}
+
+// invokingUser resolves the operator the service must run as: under sudo that
+// is SUDO_USER, otherwise the current user. A system install manages that
+// user's home (settings, client configs, session databases), so pointing the
+// unit at root's home would leave it configuring the wrong machine.
+func invokingUser() (name, home, group string) {
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" {
+		if h := userHomeByName(sudoUser); h != "" {
+			name, home = sudoUser, h
+		}
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+		name = currentUserName()
+	}
+	if name == "" {
+		name = "omega"
+	}
+	group = userGroupByName(name)
+	return name, home, group
+}
+
+// userHomeByName resolves a user's home directory from the passwd database,
+// so a system unit never falls back to the invoking process's own home.
+func userHomeByName(name string) string {
+	record, err := user.Lookup(name)
+	if err != nil {
+		return ""
+	}
+	return record.HomeDir
+}
+
+// userGroupByName resolves a user's primary group name.
+func userGroupByName(name string) string {
+	record, err := user.Lookup(name)
+	if err != nil {
+		return name
+	}
+	group, err := user.LookupGroup(record.Gid)
+	if err != nil || group == nil {
+		return name
+	}
+	return group.Name
+}
+
+// currentUserName is the login name of the invoking user.
+func currentUserName() string {
+	if record, err := user.Current(); err == nil && record.Username != "" {
+		return record.Username
+	}
+	return ""
 }

@@ -128,11 +128,19 @@ func TestSystemdUnitSandboxed(t *testing.T) {
 		t.Fatal("no systemd unit in the plan")
 	}
 	for _, want := range []string{
-		"NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=read-only",
+		"NoNewPrivileges=true", "ProtectSystem=strict",
 		"CapabilityBoundingSet=", "ReadWritePaths=", "MemoryMax=512M",
+		// The service belongs to the installing operator, not to root.
+		"User=", "Environment=HOME=", "Environment=PATH=",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("unit is missing %q:\n%s", want, unit)
 		}
+	}
+	// ProtectHome=read-only must NOT come back: the daemon writes the client
+	// configs, the per-project .omega files and the Crush session databases
+	// the media fix maintains, all of which live under the operator's home.
+	if strings.Contains(unit, "ProtectHome=read-only") {
+		t.Errorf("unit marks the home read-only, which breaks every client write:\n%s", unit)
 	}
 }
