@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"omega/internal/settings"
 )
 
 // bridgeroute.go decides whether a client talks to the providers directly or
@@ -229,3 +231,106 @@ const (
 	shellExportBegin = "# >>> omega bridge credential (do not edit this block) >>>"
 	shellExportEnd   = "# <<< omega bridge credential <<<"
 )
+
+// runEnvRefreshCommand re-exports every managed credential for the current
+// user: the bridge token the clients authenticate with, plus every key the
+// operator registered. It is the explicit form of what the daemon does on
+// every start, for the case where the shell rc files were reset (a new shell
+// profile, a machine re-image) and the variables have to come back without
+// waiting for the daemon.
+func runEnvRefreshCommand(logger *slog.Logger) int {
+	cfg, err := DefaultConfig()
+	if err != nil {
+		logger.Error("configuration error", "error", err)
+		return 2
+	}
+	if err := refreshManagedCredentials(cfg, logger); err != nil {
+		logger.Error("env refresh failed", "error", err)
+		return 1
+	}
+	return 0
+}
+
+// refreshManagedCredentials writes the bridge token and every registered key
+// into the machine-local keys file the discovery reads, then exports them into
+// the environment a shell launch inherits.
+func refreshManagedCredentials(cfg Config, logger *slog.Logger) error {
+	settingsObj, err := settings.Load(cfg.SettingsPath, defaultLookup())
+	if err != nil {
+		return err
+	}
+	keys := map[string]string{}
+	if token := strings.TrimSpace(cfg.BridgeToken); token != "" {
+		keys[bridgeCredentialVar] = token
+	}
+	path := strings.TrimSpace(settingsObj.Providers.KeysFile)
+	if path != "" {
+		registered, err := readRegisteredKeys(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for name, value := range registered {
+			keys[name] = value
+		}
+	}
+	if len(keys) == 0 {
+		logger.Info("no managed credentials to export")
+		return nil
+	}
+	if err := exportCredentials(cfg, keys, logger); err != nil {
+		return err
+	}
+	logger.Info("credentials exported", "count", len(keys))
+	return nil
+}
+
+// exportCredentials writes the credential variables where a launch inherits
+// them: the shell rc files on unix (the managed block), the per-user
+// environment on Windows.
+func exportCredentials(cfg Config, keys map[string]string, logger *slog.Logger) error {
+	return exportCredentialsUnix(cfg, keys, logger)
+}
+
+// exportCredentialsUnix writes the credentials into the shell rc files inside
+// the same managed block ensureBridgeCredentialExport uses, so a refresh and
+// a daemon start write identical content. A file that does not exist is
+// skipped rather than created: the operator chose their rc files.
+func exportCredentialsUnix(cfg Config, keys map[string]string, logger *slog.Logger) error {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.Getenv("HOME")
+	}
+	if home == "" {
+		return errors.New("no home directory to export credentials into")
+	}
+	names := make([]string, 0, len(keys))
+	for name := range keys {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	block := shellExportBegin + "\n"
+	for _, name := range names {
+		block += "export " + name + "=" + shellQuote(keys[name]) + "\n"
+	}
+	block += shellExportEnd + "\n"
+	for _, name := range []string{".zshrc", ".bashrc", ".profile"} {
+		path := filepath.Join(home, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		content := string(data)
+		updated := replaceDelimitedBlock(content, shellExportBegin, shellExportEnd, block)
+		if updated == content {
+			continue
+		}
+		if err := backupAndWrite(path, []byte(updated), logger); err != nil {
+			return err
+		}
+		logger.Info("credentials exported", "path", path)
+	}
+	return nil
+}

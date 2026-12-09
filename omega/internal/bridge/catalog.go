@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -180,8 +181,16 @@ func tierEligible(state persistedAccount, free bool, modelsPolicy string) bool {
 // that account's models instead of dropping or caching an empty list.
 func (s *Server) RefreshCatalog(ctx context.Context) error {
 	now := time.Now()
-	byID := map[string]CatalogEntry{}
-	var order []string
+	// Every account's model list is fetched in parallel: a serial pass over two
+	// dozen accounts made the daemon's startup (and every restart) spend its
+	// whole window waiting for the slowest provider one at a time, which is
+	// what made a redeploy an outage for the agents using the bridge.
+	type accountModels struct {
+		account *accountState
+		entries []upstreamEntry
+		err     error
+	}
+	var pending []*accountState
 	seenAccount := map[string]bool{}
 	for _, accounts := range s.accounts {
 		for _, account := range accounts {
@@ -189,69 +198,81 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				continue
 			}
 			seenAccount[account.account.ID] = true
+			pending = append(pending, account)
+		}
+	}
+	results := make([]accountModels, len(pending))
+	var wait sync.WaitGroup
+	for i, account := range pending {
+		wait.Add(1)
+		go func(slot int, account *accountState) {
+			defer wait.Done()
 			entries, err := s.fetchModels(ctx, account)
-			if err != nil {
-				s.logger.Warn("bridge catalog fetch failed; keeping previous model list", "provider", account.account.ID, "error", err)
-				s.retainAccountModels(account, byID, &order)
+			results[slot] = accountModels{account: account, entries: entries, err: err}
+		}(i, account)
+	}
+	wait.Wait()
+
+	byID := map[string]CatalogEntry{}
+	var order []string
+	for _, result := range results {
+		if result.err != nil {
+			s.logger.Warn("bridge catalog fetch failed; keeping previous model list", "provider", result.account.account.ID, "error", result.err)
+			s.retainAccountModels(result.account, byID, &order)
+			continue
+		}
+		state := s.loadAccountState(result.account.account.ID)
+		for _, entry := range result.entries {
+			// A model the provider serves from a non-chat route (HMS's
+			// /v1/systemone judge surface) is not a chat model: advertising it
+			// would only hand a client an id every chat request would 404 on.
+			if route := strings.TrimSpace(entry.Endpoint); route != "" && !isChatRoute(route) {
 				continue
 			}
-			state := s.loadAccountState(account.account.ID)
-			for _, entry := range entries {
-				// A model the provider serves from a non-chat route (HMS's
-				// /v1/systemone judge surface) is not a chat model: advertising it
-				// would only hand a client an id every chat request would 404 on,
-				// exactly as the daemon's own allowlist writer excludes it.
-				if route := strings.TrimSpace(entry.Endpoint); route != "" && !isChatRoute(route) {
-					continue
-				}
-				// Families without a free/paid split (NVIDIA) are free by
-				// definition even when their catalog carries no pricing.
-				free := entry.free() || !account.account.FreeSuffix
-				if !tierEligible(state, free, s.cfg.ModelsPolicy) {
-					continue
-				}
-				if accountGated(state, now) {
-					continue
-				}
-				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok && modelGated(ms, now) {
-					continue
-				}
-				// Qualify once: NVIDIA's own ids already carry an org
-				// segment ("nvidia/..."), and prefixing again yields ids no
-				// client can route.
-				id := account.account.Family + "/" + strings.TrimPrefix(entry.ID, account.account.Family+"/")
-				if _, exists := byID[id]; exists {
-					continue
-				}
-				ctxWindow := entry.ContextLength
-				if ctxWindow == 0 {
-					ctxWindow = entry.ContextWindow
-				}
-				catalogEntry := CatalogEntry{
-					ID: id, Family: account.account.Family, Model: entry.ID,
-					Free: free, Label: entry.Label, Context: ctxWindow, MaxOutput: entry.MaxOutput,
-				}
-				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok {
-					catalogEntry.Modalities = modalitiesOf(ms)
-					// A catalog with no caps of its own borrows the daemon's
-					// recorded ones, so a client that sizes its context window
-					// (Codex's picker) sees the real number instead of zero.
-					if catalogEntry.Context == 0 {
-						catalogEntry.Context = ms.ContextWindow
-					}
-					if catalogEntry.MaxOutput == 0 {
-						catalogEntry.MaxOutput = ms.MaxOutputTokens
-					}
-				}
-				// A mixed catalog marks its free entries with :free so a
-				// client can always tell free from billed, the same way the
-				// allowlist writer does.
-				if entry.free() && account.account.FreeSuffix && !strings.HasSuffix(id, ":free") && s.accountMixed(account.account.ID, entry.ID) {
-					id = id + ":free"
-				}
-				byID[id] = catalogEntry
-				order = append(order, id)
+			// Families without a free/paid split (NVIDIA) are free by
+			// definition even when their catalog carries no pricing.
+			free := entry.free() || !result.account.account.FreeSuffix
+			if !tierEligible(state, free, s.cfg.ModelsPolicy) {
+				continue
 			}
+			if accountGated(state, now) {
+				continue
+			}
+			if ms, ok := s.loadModelState(result.account.account.ID, entry.ID); ok && modelGated(ms, now) {
+				continue
+			}
+			id := result.account.account.Family + "/" + strings.TrimPrefix(entry.ID, result.account.account.Family+"/")
+			if _, exists := byID[id]; exists {
+				continue
+			}
+			ctxWindow := entry.ContextLength
+			if ctxWindow == 0 {
+				ctxWindow = entry.ContextWindow
+			}
+			catalogEntry := CatalogEntry{
+				ID: id, Family: result.account.account.Family, Model: entry.ID,
+				Free: free, Label: entry.Label, Context: ctxWindow, MaxOutput: entry.MaxOutput,
+			}
+			if ms, ok := s.loadModelState(result.account.account.ID, entry.ID); ok {
+				catalogEntry.Modalities = modalitiesOf(ms)
+				// A catalog with no caps of its own borrows the daemon's
+				// recorded ones, so a client that sizes its context window (Codex's
+				// picker) sees the real number instead of zero.
+				if catalogEntry.Context == 0 {
+					catalogEntry.Context = ms.ContextWindow
+				}
+				if catalogEntry.MaxOutput == 0 {
+					catalogEntry.MaxOutput = ms.MaxOutputTokens
+				}
+			}
+			// A mixed catalog marks its free entries with :free so a
+			// client can always tell free from billed, the same way the
+			// allowlist writer does.
+			if entry.free() && result.account.account.FreeSuffix && !strings.HasSuffix(id, ":free") && s.accountMixed(result.account.account.ID, entry.ID) {
+				id = id + ":free"
+			}
+			byID[id] = catalogEntry
+			order = append(order, id)
 		}
 	}
 	sort.Strings(order)

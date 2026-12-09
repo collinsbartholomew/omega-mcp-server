@@ -118,6 +118,30 @@ type Agents struct {
 	// allowlist. Empty falls back to the account's family primary model, then
 	// to the first allowlist entry.
 	DefaultModel string `json:"default_model,omitempty"`
+	// Persistent is the permanent roster of named agents the tool dispatches
+	// to. Each entry pins an account and a model, so a given piece of work
+	// always runs on the same key (and its quota) instead of whichever account
+	// the rotation happens to pick. Tier: "primary" agents carry the long
+	// work, "quick" agents the short ones, which is what keeps a burst of
+	// small tasks from spending the accounts the heavy work depends on.
+	Persistent []PersistentAgent `json:"persistent,omitempty"`
+}
+
+// PersistentAgent is one permanently registered agent identity.
+type PersistentAgent struct {
+	// Name is the handle used to dispatch to this agent.
+	Name string `json:"name"`
+	// Purpose describes what the agent is for, for the roster listing.
+	Purpose string `json:"purpose,omitempty"`
+	// Account is a discovered provider id ("nvidia1", "hms3"). Empty means the
+	// rotation picks the account.
+	Account string `json:"account,omitempty"`
+	// Model is the model id the agent runs on, family-qualified for the
+	// family the account belongs to ("nvidia/thinkingmachines/inkling-2-small").
+	Model string `json:"model"`
+	// Tier is "primary" (default) for the heavy models and "quick" for the
+	// fast cheap ones; it documents intent and gates the roster listing.
+	Tier string `json:"tier,omitempty"`
 }
 
 // Clients toggles the native config writers for external coding agents.

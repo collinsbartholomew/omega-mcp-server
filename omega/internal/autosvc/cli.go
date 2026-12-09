@@ -58,6 +58,15 @@ func Main(args []string) int {
 	if args[1] == "recover" {
 		return runRecoverCommand(args[2:], logger)
 	}
+	// agents lists the permanent roster of named agents and runs one turn
+	// through a chosen agent.
+	if args[1] == "agents" {
+		return runAgentsCommand(args[2:], logger)
+	}
+	// env refresh re-exports every managed credential for the current user.
+	if args[1] == "env" && len(args) > 2 && args[2] == "refresh" {
+		return runEnvRefreshCommand(logger)
+	}
 	// token prints one credential for the config writers (Codex auth.command).
 	// It writes to stdout only, so a client can capture it directly.
 	if args[1] == tokenCommandName {
