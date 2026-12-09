@@ -119,3 +119,23 @@ func acquireLockWait(path string, timeout time.Duration) (*fileLock, error) {
 		time.Sleep(250 * time.Millisecond)
 	}
 }
+
+// releaseAndReacquire releases the daemon lock for the duration of fn and
+// installs the reacquired lock back into *lock. Storing the result is the
+// point: Unlock closes the old lock object, so a replacement that is thrown
+// away is dropped by the garbage collector and the daemon wakes from a long
+// sweep holding nothing — the next sweep then finds its own lock busy and
+// fails to take it back.
+func releaseAndReacquire(lock **fileLock, path string, timeout time.Duration, fn func()) error {
+	if *lock != nil {
+		_ = (*lock).Unlock()
+		*lock = nil
+	}
+	fn()
+	reacquired, err := acquireLockWait(path, timeout)
+	if err != nil {
+		return err
+	}
+	*lock = reacquired
+	return nil
+}

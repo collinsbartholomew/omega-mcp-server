@@ -365,7 +365,9 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("acquire lock: %w", err)
 	}
-	defer lock.Unlock()
+	// The media sweep replaces lock with the lock it reacquired afterwards, so
+	// the exit path must read the variable, not the object it started with.
+	defer func() { lock.Unlock() }()
 
 	writeClientConfigs(cfg, logger)
 	syncProjectConfigs(cfg, logger)
@@ -480,16 +482,14 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 			return
 		}
 		defer svc.ReleaseMediaFix()
-		lock.Unlock()
-		defer func() {
-			if _, err := acquireLockWait(cfg.LockFile, 30*time.Second); err != nil {
-				logger.Error("could not reacquire the daemon lock after the session sweep", "error", err)
+		if err := releaseAndReacquire(&lock, cfg.LockFile, 30*time.Second, func() {
+			if fixed, err := svc.runMediaFix(ctx, cfg.MediaFix); err != nil {
+				logger.Warn("media-fix failed", "error", err)
+			} else if fixed > 0 {
+				logger.Info("media-fix: stripped images from sessions", "sessions", fixed)
 			}
-		}()
-		if fixed, err := svc.runMediaFix(ctx, cfg.MediaFix); err != nil {
-			logger.Warn("media-fix failed", "error", err)
-		} else if fixed > 0 {
-			logger.Info("media-fix: stripped images from sessions", "sessions", fixed)
+		}); err != nil {
+			logger.Error("could not reacquire the daemon lock after the session sweep", "error", err)
 		}
 	}
 

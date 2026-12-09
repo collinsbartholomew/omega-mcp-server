@@ -546,7 +546,12 @@ Instructions served: "let the system stat using the new binary. continuee, you n
   an overlapping sweep that merely waited for the previous one used to unlock
   a lock it never held, leaving the daemon without its lock for the rest of
   its life. The sweep slot (AcquireMediaFix/ReleaseMediaFix) now gates the
-  dance, and the reacquisition waits instead of giving up instantly.
+  dance. The second half of that bug was subtler: the reacquired lock was
+  thrown away, and since Unlock closes the old lock object the garbage
+  collector dropped the replacement too, so the daemon held nothing and the
+  next sweep failed to take its own lock back. releaseAndReacquire now
+  installs the lock back into the daemon's variable, and the tests pin both
+  halves (the lock is free during the sweep and held after it).
 - **A deferred provider is not a failed cycle**: "no models due for probing"
   and "no successful probes; previous allowlist kept" were recorded as errors,
   so a pass where eleven providers merely sat in overload cooldown exited 1

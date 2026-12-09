@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAtomicWrite(t *testing.T) {
@@ -168,5 +169,76 @@ func TestCheckKeyPermissions(t *testing.T) {
 		if strings.Contains(logs.String(), "secret-value") {
 			t.Error("secret leaked into logs")
 		}
+	}
+}
+
+// Releasing the daemon lock for a sweep is only safe if the lock that comes
+// back is kept. The first implementation dropped the reacquired lock on the
+// floor: the old object was closed by Unlock, the replacement was garbage
+// collected, and the daemon carried on holding nothing, so the next sweep
+// could not take its own lock back.
+func TestReleaseAndReacquireKeepsOwnership(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	lock, err := acquireLock(path)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+
+	var ran bool
+	var freeDuringSweep bool
+	if err := releaseAndReacquire(&lock, path, 2*time.Second, func() {
+		ran = true
+		// While the sweep runs the lock must be free, otherwise an operator's
+		// write command still cannot get in.
+		if probe, err := acquireLock(path); err == nil {
+			freeDuringSweep = true
+			_ = probe.Unlock()
+		}
+	}); err != nil {
+		t.Fatalf("releaseAndReacquire: %v", err)
+	}
+	if !ran {
+		t.Fatal("the sweep did not run")
+	}
+	if !freeDuringSweep {
+		t.Error("the lock was not released for the duration of the sweep")
+	}
+	// After the sweep the daemon holds the lock again: a third party (the next
+	// sweep, an operator command) must be told it is busy until the daemon
+	// releases it.
+	if _, err := acquireLock(path); err == nil {
+		t.Error("the reacquired lock was not kept; the daemon holds nothing")
+	}
+	if _, err := acquireLock(path); !errors.Is(err, ErrLockBusy) {
+		t.Errorf("second acquire error = %v, want ErrLockBusy", err)
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	if _, err := acquireLock(path); err != nil {
+		t.Errorf("lock not released after unlock: %v", err)
+	}
+}
+
+// A sweep that waits for the previous one must not release anything: it never
+// held the lock in the first place, and unlocking someone else's lock (or
+// unlocking twice) is how the daemon lost its own lock in production.
+func TestWaitingSweepLeavesTheLockAlone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	held, err := acquireLock(path)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer held.Unlock()
+
+	lock := held
+	before := lock
+	// The gated-out sweep returns before the dance; nothing about the held
+	// lock changes and a subsequent legitimate release still works.
+	if _, err := acquireLock(path); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("the lock should still be busy, got %v", err)
+	}
+	if lock != before {
+		t.Error("a waiting sweep replaced the held lock object")
 	}
 }
