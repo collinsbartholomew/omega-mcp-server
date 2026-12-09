@@ -680,3 +680,55 @@ func TestLargeBodyWithinLimitStillWorks(t *testing.T) {
 		t.Fatalf("4MiB body rejected: status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
+
+// /v1/limits must explain an account to an operator: the tier and plan it is
+// on, how much of the allowance is spent, and when it resets — all facts the
+// daemon already persists next to the limit state.
+func TestLimitsExposesTierPlanAndUsage(t *testing.T) {
+	reset := time.Now().Add(47 * time.Minute).UTC().Truncate(time.Second)
+	stateDir := t.TempDir()
+	writeState(t, stateDir, "lim1",
+		map[string]any{
+			"tier": "free", "plan_name": "Free", "on_plan": false,
+			"free_exhausted": true, "used_pct": 92,
+			"reset_at":   reset.Format(time.RFC3339),
+			"limit_kind": "rate", "limit_until": reset.Format(time.RFC3339),
+		}, nil)
+	s := newBridge(t, stateDir, Account{ID: "lim1", Family: "lim", BaseURL: "http://127.0.0.1:1", Key: "k"})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/v1/limits", nil)
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var parsed struct {
+		Accounts []struct {
+			Provider  string `json:"provider"`
+			Tier      string `json:"tier"`
+			Plan      string `json:"plan"`
+			Kind      string `json:"limit_kind"`
+			UsedPct   int    `json:"used_pct"`
+			ResetAt   string `json:"reset_at"`
+			Until     string `json:"limit_until"`
+			Exhausted bool   `json:"exhausted"`
+		} `json:"accounts"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Accounts) != 1 {
+		t.Fatalf("accounts = %+v", parsed.Accounts)
+	}
+	account := parsed.Accounts[0]
+	if account.Provider != "lim1" || account.Tier != "free" || account.Plan != "Free" {
+		t.Errorf("identity = %+v", account)
+	}
+	if account.UsedPct != 92 || account.ResetAt != reset.Format(time.RFC3339) {
+		t.Errorf("usage = %+v, want 92%% resetting at %s", account, reset.Format(time.RFC3339))
+	}
+	if account.Kind != "rate" || account.Until != reset.Format(time.RFC3339) || !account.Exhausted {
+		t.Errorf("limit state = %+v", account)
+	}
+}

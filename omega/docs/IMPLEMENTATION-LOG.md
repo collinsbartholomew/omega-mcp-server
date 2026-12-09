@@ -563,6 +563,16 @@ Instructions served: "let the system stat using the new binary. continuee, you n
   chance, and when no account can serve the model the provider's own 404/410
   is relayed instead of a synthetic 429. Client errors (400/413/422) still
   pass through untouched.
+- **Catalog and limits answer what a client or operator asks**: the served
+  model list now carries the provider's max_output_tokens and serves the
+  context window under the OpenAI spelling (context_window) as well as the
+  bridge's (context_length), because Codex's model picker reads exactly those
+  fields; a provider whose catalog declares no caps (NVIDIA) borrows the caps
+  the daemon recorded from its probes instead of advertising zero. /v1/limits
+  and the MCP limits_status tool now report the plan an account is on, how much
+  of the allowance is spent, and when it resets — facts the daemon already
+  persisted but the surfaces dropped, which left an operator unable to tell why
+  a family was quietly unavailable.
 - **A deferred provider is not a failed cycle**: "no models due for probing"
   and "no successful probes; previous allowlist kept" were recorded as errors,
   so a pass where eleven providers merely sat in overload cooldown exited 1

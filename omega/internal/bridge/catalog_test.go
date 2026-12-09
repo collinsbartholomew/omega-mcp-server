@@ -153,3 +153,93 @@ func TestRefreshCatalogKeepsDeclaredChatRoutes(t *testing.T) {
 		t.Fatalf("catalog = %+v", catalog)
 	}
 }
+
+// Codex's model picker reads context_window and max_output_tokens off the
+// served list, so the provider's own numbers must reach the client under the
+// OpenAI spelling as well as the bridge's, and a model the provider describes
+// with no output cap must not gain an invented one.
+func TestModelsEndpointServesContextAndOutputCaps(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[
+			{"id":"bounded","context_length":200000,"max_output_tokens":65536},
+			{"id":"openended","context_length":1000}
+		]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	stateDir := t.TempDir()
+	srv := newBridge(t, stateDir, Account{ID: "caps", Family: "caps", BaseURL: upstream.URL, Key: "k"})
+	if err := srv.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	bridgeServer := httptest.NewServer(srv.Handler())
+	t.Cleanup(bridgeServer.Close)
+	req, _ := http.NewRequest(http.MethodGet, bridgeServer.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Data []struct {
+			ID           string `json:"id"`
+			ContextLen   int    `json:"context_length"`
+			ContextWin   int    `json:"context_window"`
+			MaxOutputPtr *int   `json:"max_output_tokens"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]int{}
+	for i, entry := range parsed.Data {
+		byID[entry.ID] = i
+	}
+	bounded := parsed.Data[byID["caps/bounded"]]
+	if bounded.ContextWin != 200000 || bounded.ContextLen != 200000 {
+		t.Errorf("context = %d/%d, want 200000 under both spellings", bounded.ContextWin, bounded.ContextLen)
+	}
+	if bounded.MaxOutputPtr == nil || *bounded.MaxOutputPtr != 65536 {
+		t.Errorf("max_output_tokens = %v, want the provider's 65536", bounded.MaxOutputPtr)
+	}
+	if open := parsed.Data[byID["caps/openended"]]; open.MaxOutputPtr != nil {
+		t.Errorf("a model with no output cap was given one: %d", *open.MaxOutputPtr)
+	}
+}
+
+// A provider whose catalog carries no caps (NVIDIA's /v1/models) must not
+// advertise a model with a zero context window: the bridge fills the caps from
+// the daemon's recorded verdicts, which is what a client that sizes its context
+// (Codex's picker) reads.
+func TestCatalogBorrowsCapsFromDaemonState(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"capful"}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	stateDir := t.TempDir()
+	writeState(t, stateDir, "nim", nil, map[string]any{
+		"models": map[string]any{
+			"capful": map[string]any{
+				"free": true, "context_window": 131072, "max_output_tokens": 4096,
+				"image_support": "yes",
+			},
+		},
+	})
+	srv := newBridge(t, stateDir, Account{ID: "nim", Family: "nim", BaseURL: upstream.URL, Key: "k"})
+	if err := srv.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	catalog := srv.Catalog()
+	if len(catalog) != 1 {
+		t.Fatalf("catalog = %+v", catalog)
+	}
+	entry := catalog[0]
+	if entry.Context != 131072 || entry.MaxOutput != 4096 {
+		t.Errorf("caps = %d/%d, want the daemon's 131072/4096", entry.Context, entry.MaxOutput)
+	}
+	if len(entry.Modalities) != 2 || entry.Modalities[1] != "image" {
+		t.Errorf("modalities = %v, want text,image from the daemon verdict", entry.Modalities)
+	}
+}

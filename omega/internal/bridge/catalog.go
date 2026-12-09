@@ -57,6 +57,7 @@ type upstreamEntry struct {
 	Endpoint      string           `json:"endpoint"`
 	ContextLength int              `json:"context_length"`
 	ContextWindow int              `json:"context_window"`
+	MaxOutput     int              `json:"max_output_tokens"`
 	Pricing       *upstreamPricing `json:"pricing"`
 }
 
@@ -225,10 +226,19 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				}
 				catalogEntry := CatalogEntry{
 					ID: id, Family: account.account.Family, Model: entry.ID,
-					Free: free, Label: entry.Label, Context: ctxWindow,
+					Free: free, Label: entry.Label, Context: ctxWindow, MaxOutput: entry.MaxOutput,
 				}
 				if ms, ok := s.loadModelState(account.account.ID, entry.ID); ok {
 					catalogEntry.Modalities = modalitiesOf(ms)
+					// A catalog with no caps of its own borrows the daemon's
+					// recorded ones, so a client that sizes its context window
+					// (Codex's picker) sees the real number instead of zero.
+					if catalogEntry.Context == 0 {
+						catalogEntry.Context = ms.ContextWindow
+					}
+					if catalogEntry.MaxOutput == 0 {
+						catalogEntry.MaxOutput = ms.MaxOutputTokens
+					}
 				}
 				// A mixed catalog marks its free entries with :free so a
 				// client can always tell free from billed, the same way the

@@ -60,12 +60,13 @@ type Config struct {
 
 // CatalogEntry is one model served by the bridge.
 type CatalogEntry struct {
-	ID      string `json:"id"` // "<family>/<model>"
-	Family  string `json:"family"`
-	Model   string `json:"model"`
-	Free    bool   `json:"free"`
-	Label   string `json:"label,omitempty"`
-	Context int    `json:"context_window,omitempty"`
+	ID        string `json:"id"` // "<family>/<model>"
+	Family    string `json:"family"`
+	Model     string `json:"model"`
+	Free      bool   `json:"free"`
+	Label     string `json:"label,omitempty"`
+	Context   int    `json:"context_window,omitempty"`
+	MaxOutput int    `json:"max_output_tokens,omitempty"`
 	// Modalities lists the input types the model accepts. A client that cannot
 	// ask the provider (Crush reads it from the allowlist; Codex and Claude Code
 	// only see what this catalog serves) learns from here whether images,
@@ -101,12 +102,16 @@ type accountState struct {
 // the daemon (which imports the bridge), so the JSON shapes are declared here.
 type persistedAccount struct {
 	Tier               string    `json:"tier"`
+	PlanName           string    `json:"plan_name,omitempty"`
 	OnPlan             bool      `json:"on_plan"`
 	PlanExhausted      bool      `json:"plan_exhausted"`
 	FreeExhausted      bool      `json:"free_exhausted"`
 	ModelsEnabled      bool      `json:"models_enabled"`
 	ModelsEnabledKnown bool      `json:"models_enabled_known,omitempty"`
+	UsedPct            int       `json:"used_pct"`
+	PlanUsedPct        int       `json:"plan_used_pct"`
 	FreeModels         []string  `json:"free_models,omitempty"`
+	ResetAt            time.Time `json:"reset_at,omitempty"`
 	LimitKind          string    `json:"limit_kind,omitempty"`
 	LimitUntil         time.Time `json:"limit_until,omitempty"`
 }
@@ -114,9 +119,8 @@ type persistedAccount struct {
 type persistedModel struct {
 	LimitKind  string    `json:"limit_kind,omitempty"`
 	LimitUntil time.Time `json:"limit_until,omitempty"`
-	// ImageSupport/AudioSupport/VideoSupport carry the daemon's media-probe
-	// verdicts ("yes"/"no") so every surface that lists models can advertise
-	// which modalities a model accepts.
+	// Free is the daemon's verdict on the billing class, used to mark a
+	// family's mixed catalog.
 	Free bool `json:"free,omitempty"`
 	// ImageSupport/AudioSupport/VideoSupport carry the daemon's media-probe
 	// verdicts ("yes"/"no") so every surface that lists models can advertise
@@ -124,6 +128,11 @@ type persistedModel struct {
 	ImageSupport string `json:"image_support,omitempty"`
 	AudioSupport string `json:"audio_support,omitempty"`
 	VideoSupport string `json:"video_support,omitempty"`
+	// ContextWindow and MaxOutputTokens are the caps the daemon recorded for
+	// the model, used when the provider's own catalog omits them (NVIDIA's
+	// /v1/models carries neither).
+	ContextWindow   int `json:"context_window,omitempty"`
+	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
 }
 
 type persistedProvider struct {
@@ -392,6 +401,15 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		payload := map[string]any{
 			"id": entry.ID, "object": "model", "created": 0, "owned_by": entry.Family,
 			"free": entry.Free, "context_length": entry.Context,
+		}
+		// Codex's model picker reads context_window and max_output_tokens from
+		// this list, so the provider's own numbers are served under both the
+		// OpenAI (context_window) and the bridge (context_length) spelling.
+		if entry.Context > 0 {
+			payload["context_window"] = entry.Context
+		}
+		if entry.MaxOutput > 0 {
+			payload["max_output_tokens"] = entry.MaxOutput
 		}
 		if len(entry.Modalities) > 0 {
 			// OpenAI has no modality field; every client that cares reads this
@@ -851,12 +869,20 @@ func (s *Server) noteModelFailure(accountID, model string, status int, retryAfte
 }
 
 // handleLimits exposes the account/model limit state the daemon persists.
+// handleLimits exposes the account/model limit state the daemon persists:
+// the tier and plan an account is on, how much of the allowance is spent and
+// when it resets, plus any live limit. An operator reading this knows why a
+// family is unavailable without tailing the daemon's journal.
 func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 	type accountLimit struct {
 		Provider  string `json:"provider"`
 		Tier      string `json:"tier"`
+		Plan      string `json:"plan,omitempty"`
+		OnPlan    bool   `json:"on_plan,omitempty"`
 		Kind      string `json:"limit_kind,omitempty"`
 		Until     string `json:"limit_until,omitempty"`
+		Reset     string `json:"reset_at,omitempty"`
+		UsedPct   int    `json:"used_pct,omitempty"`
 		Exhausted bool   `json:"exhausted,omitempty"`
 	}
 	var out []accountLimit
@@ -869,8 +895,11 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 			seen[account.account.ID] = true
 			state := s.loadAccountState(account.account.ID)
 			out = append(out, accountLimit{
-				Provider: account.account.ID, Tier: state.Tier,
-				Kind: state.LimitKind, Until: stringifyTime(state.LimitUntil),
+				Provider: account.account.ID, Tier: state.Tier, Plan: state.PlanName,
+				OnPlan: state.OnPlan,
+				Kind:   state.LimitKind, Until: stringifyTime(state.LimitUntil),
+				Reset:     stringifyTime(state.ResetAt),
+				UsedPct:   state.UsedPct,
 				Exhausted: state.FreeExhausted || state.PlanExhausted,
 			})
 		}

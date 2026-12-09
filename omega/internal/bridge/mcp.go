@@ -146,8 +146,11 @@ func (s *Server) mcpLimits(ctx context.Context, req *mcpsdk.CallToolRequest, inp
 			state := s.loadAccountState(account.account.ID)
 			accounts = append(accounts, map[string]any{
 				"provider": account.account.ID, "tier": state.Tier,
-				"on_plan": state.OnPlan, "free_exhausted": state.FreeExhausted,
+				"plan": state.PlanName, "on_plan": state.OnPlan,
+				"free_exhausted": state.FreeExhausted,
 				"plan_exhausted": state.PlanExhausted,
+				"used_pct":       state.UsedPct,
+				"reset_at":       stringifyTime(state.ResetAt),
 				"limit_kind":     state.LimitKind, "limit_until": stringifyTime(state.LimitUntil),
 			})
 		}
