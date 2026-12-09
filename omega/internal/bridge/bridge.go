@@ -546,9 +546,14 @@ func (s *Server) prepareChat(body []byte) (*chatCall, *chatFailure) {
 	}
 	entry, bare, ok := s.resolve(payload.Model)
 	if !ok {
+		// An unknown model is a config problem the caller can fix right now,
+		// so the failure carries the served ids (capped) and the closest
+		// matches instead of a bare 404: an operator reading it should not
+		// have to guess which prefix their client is missing.
 		return nil, &chatFailure{
 			Status:  http.StatusNotFound,
-			Message: "unknown model", Type: "invalid_request_error", Code: "model_not_found",
+			Message: unknownModelMessage(s.servedIDs(), payload.Model),
+			Type:    "invalid_request_error", Code: "model_not_found",
 		}
 	}
 	return &chatCall{
@@ -1133,4 +1138,115 @@ func (s *Server) CatalogFor(scope []string) []CatalogEntry {
 		}
 	}
 	return out
+}
+
+// unknownModelMessage builds the "unknown model" failure text: the model as
+// asked for, the served ids (or a sample when the catalog is large), and any
+// close matches, so the caller can correct the id without a second round trip.
+func unknownModelMessage(served []string, asked string) string {
+	if len(served) == 0 {
+		return "unknown model " + asked + " (no models are being served yet)"
+	}
+	var b strings.Builder
+	b.WriteString("unknown model ")
+	b.WriteString(asked)
+	shown := served
+	if len(shown) > 12 {
+		shown = shown[:12]
+	}
+	b.WriteString("; served models: ")
+	b.WriteString(strings.Join(shown, ", "))
+	if len(served) > len(shown) {
+		b.WriteString(fmt.Sprintf(" (+%d more)", len(served)-len(shown)))
+	}
+	if matches := closestModels(served, asked, 4); len(matches) > 0 {
+		b.WriteString("; did you mean ")
+		b.WriteString(strings.Join(matches, ", "))
+	}
+	b.WriteString("?")
+	return b.String()
+}
+
+// servedIDs is the catalog's model ids, sorted, for error text.
+func (s *Server) servedIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.catalog))
+	for _, entry := range s.catalog {
+		ids = append(ids, entry.ID)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// closestModels returns the served ids that share the longest suffix or
+// substring with the asked-for id, so "gemini-4-argon" suggests the models
+// that are actually served.
+func closestModels(served []string, asked string, limit int) []string {
+	type scored struct {
+		id    string
+		score int
+	}
+	var list []scored
+	lower := strings.ToLower(asked)
+	askedTokens := modelTokens(lower)
+	for _, id := range served {
+		idLower := strings.ToLower(id)
+		bare := idLower
+		if slash := strings.Index(bare, "/"); slash >= 0 {
+			bare = bare[slash+1:]
+		}
+		score := commonPrefixLen(lower, bare) + commonPrefixLen(lower, idLower)
+		for _, token := range askedTokens {
+			if len(token) > 1 && strings.Contains(bare, token) {
+				score += len(token)
+			}
+		}
+		if score > 0 {
+			list = append(list, scored{id: id, score: score})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].score != list[j].score {
+			return list[i].score > list[j].score
+		}
+		return list[i].id < list[j].id
+	})
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	out := make([]string, 0, len(list))
+	for _, entry := range list {
+		out = append(out, entry.id)
+	}
+	return out
+}
+
+// modelTokens splits a model id on the separators clients write, keeping the
+// pieces that carry meaning (a bare digit segment does not).
+func modelTokens(id string) []string {
+	fields := strings.FieldsFunc(id, func(r rune) bool {
+		return r == '-' || r == '/' || r == '_' || r == '.' || r == ':'
+	})
+	out := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if len(field) > 1 {
+			out = append(out, field)
+		}
+	}
+	return out
+}
+
+// commonPrefixLen is the length of the shared leading run of two strings.
+func commonPrefixLen(a, b string) int {
+	limit := len(a)
+	if len(b) < limit {
+		limit = len(b)
+	}
+	for i := 0; i < limit; i++ {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return limit
 }

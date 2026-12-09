@@ -1005,3 +1005,44 @@ func TestNoEligibleAccountExplainsWhy(t *testing.T) {
 		t.Errorf("the message does not say when the account recovers: %s", body)
 	}
 }
+
+// An unknown model must tell the caller what is available and what it may have
+// meant: a bare 404 leaves an operator guessing which prefix their client is
+// missing, and the fix is one typo away.
+func TestUnknownModelErrorIsActionable(t *testing.T) {
+	stateDir := t.TempDir()
+	s := newBridge(t, stateDir)
+	s.SetCatalog([]CatalogEntry{
+		{ID: "nvidia/stepfun-ai/step-5-preview", Family: "nvidia", Model: "stepfun-ai/step-5-preview"},
+		{ID: "coarena/gemini-3-8-flash", Family: "coarena", Model: "gemini-3-8-flash"},
+	})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"coarena/gemini-4-argon","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, "unknown model coarena/gemini-4-argon") {
+		t.Errorf("the message does not name the asked-for model: %s", body)
+	}
+	if !strings.Contains(body, "nvidia/stepfun-ai/step-5-preview") {
+		t.Errorf("the message does not list what is served: %s", body)
+	}
+	if !strings.Contains(body, "did you mean coarena/gemini-3-8-flash") {
+		t.Errorf("the message does not suggest the near match: %s", body)
+	}
+}
+
+func TestClosestModelsRanksBySimilarity(t *testing.T) {
+	served := []string{"coarena/gemini-3-8-flash", "coarena/gpt-6-luna", "nvidia/stepfun-ai/step-5-preview"}
+	got := closestModels(served, "gemini-4-argon", 3)
+	if len(got) == 0 || got[0] != "coarena/gemini-3-8-flash" {
+		t.Errorf("closest = %v, want coarena/gemini-3-8-flash first", got)
+	}
+	if got := closestModels(served, "", 3); len(got) != 0 {
+		t.Errorf("an empty ask matched %v", got)
+	}
+}
