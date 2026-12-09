@@ -242,11 +242,11 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				continue
 			}
 			// The provider's own id may already carry the family prefix
-			// (NVIDIA reports nvidia/nemotron-...); strip it once so the
-			// served id carries exactly one prefix and the bare id — what a
-			// client types without the family — resolves against Model.
-			bare := strings.TrimPrefix(entry.ID, result.account.account.Family+"/")
-			id := result.account.account.Family + "/" + bare
+			// (NVIDIA reports nvidia/nemotron-...). The served id carries
+			// exactly one prefix; Model keeps the id in full because that is
+			// what the upstream endpoint accepts — a client's bare id resolves
+			// to the same entry without being forwarded bare.
+			id := result.account.account.Family + "/" + strings.TrimPrefix(entry.ID, result.account.account.Family+"/")
 			if _, exists := byID[id]; exists {
 				continue
 			}
@@ -255,7 +255,7 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				ctxWindow = entry.ContextWindow
 			}
 			catalogEntry := CatalogEntry{
-				ID: id, Family: result.account.account.Family, Model: bare,
+				ID: id, Family: result.account.account.Family, Model: entry.ID,
 				Free: free, Label: entry.Label, Context: ctxWindow, MaxOutput: entry.MaxOutput,
 			}
 			if ms, ok := s.loadModelState(result.account.account.ID, entry.ID); ok {

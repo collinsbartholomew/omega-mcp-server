@@ -1122,17 +1122,24 @@ func TestBareIdResolvesForPrefixedProviders(t *testing.T) {
 	if len(catalog) != 1 || catalog[0].ID != "nvidia/nemotron-3.5-super-vl-120b-a12b" {
 		t.Fatalf("catalog = %+v", catalog)
 	}
-	if catalog[0].Model != "nemotron-3.5-super-vl-120b-a12b" {
-		t.Errorf("Model = %q, want the bare id", catalog[0].Model)
+	// Model keeps the id the upstream endpoint accepts: a bare id 404s on this
+	// provider, so forwarding it would break every turn.
+	if catalog[0].Model != "nvidia/nemotron-3.5-super-vl-120b-a12b" {
+		t.Errorf("Model = %q, want the full id the provider accepts", catalog[0].Model)
 	}
 	for _, asked := range []string{"nvidia/nemotron-3.5-super-vl-120b-a12b", "nemotron-3.5-super-vl-120b-a12b"} {
-		entry, bare, ok := s.resolve(asked)
+		entry, upstream, ok := s.resolve(asked)
 		if !ok {
 			t.Errorf("%q did not resolve", asked)
 			continue
 		}
-		if entry.ID != catalog[0].ID || bare != "nemotron-3.5-super-vl-120b-a12b" {
-			t.Errorf("%q resolved to %+v (bare %q)", asked, entry, bare)
+		if entry.ID != catalog[0].ID {
+			t.Errorf("%q resolved to %+v", asked, entry)
+		}
+		// Whichever form the client sends, the id forwarded upstream is the one
+		// the provider answers.
+		if upstream != "nvidia/nemotron-3.5-super-vl-120b-a12b" {
+			t.Errorf("%q would forward %q upstream", asked, upstream)
 		}
 	}
 }

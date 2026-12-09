@@ -685,9 +685,14 @@ func (s *Server) resolve(id string) (CatalogEntry, string, bool) {
 	if entry, ok := s.byID[id]; ok {
 		return entry, entry.Model, true
 	}
-	// Bare ids are accepted when unambiguous.
+	// Bare ids are accepted when unambiguous: a client that types the model
+	// without its family prefix still resolves, and the entry it reaches
+	// forwards the id the provider actually accepts (Model keeps it in full).
 	for _, entry := range s.catalog {
 		if entry.Model == id {
+			return entry, entry.Model, true
+		}
+		if slash := strings.Index(entry.ID, "/"); slash >= 0 && entry.ID[slash+1:] == id {
 			return entry, entry.Model, true
 		}
 	}
