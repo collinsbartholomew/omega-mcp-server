@@ -202,6 +202,41 @@ the clients that only read one (goose's api_key_env, Codex's env_key),
 which the daemon exports into the shell rc files those clients launch from.
 No client config runs a subprocess to obtain a credential.
 
+### The connection is warmed before the turn
+
+The first request to a slow model can outlast a cold connection's patience,
+which used to surface as a 503 "timeout awaiting response headers" on a model
+that answered every later turn. The bridge now establishes the connection
+first: one minimal request per account, sent in parallel across every account
+that can serve the model, on its own budget so a client that cancels does not
+kill the next turn's warmup. The work is paid once per model (a turn that
+reaches the provider marks the connection warm), and a family with no warmup
+route is left alone instead of being waited for repeatedly.
+
+The timeouts that go with it: 300s for the upstream's first byte and five
+minutes for a non-streaming turn, because a reasoning model thinking for
+minutes is not an error.
+
+### An overload spreads across the accounts
+
+An account answering 503/502/504 is a queue depth, not a broken key, so it is
+stood down for seconds rather than the whole cooldown and returns to the
+rotation almost immediately. Only a real limit (429/402/403) benches for its
+Retry-After. When every account answers the same way, the client is told what
+the provider said with the widest Retry-After across the rotation, so an
+overload reads as a recoverable 503 instead of a synthetic 429 over it.
+
+### Checking a client config the way the client does
+
+`go test ./internal/autosvc/ -run TestConformance` loads every generated
+config with the software that reads it: the real Crush and goose binaries when
+they are installed, and each project's own published config contract for the
+rest (the config files are vendored under `tests/clientconf/` with their
+sources in `SOURCES.md`). Set `OMEGA_CONFORMANCE_BRIDGE_LIVE` and
+`OMEGA_CONFORMANCE_BRIDGE_TOKEN` to also authenticate a turn through the
+bridge, and `OMEGA_CONFORMANCE_CLAUDE_MODEL` to run the full Claude Code
+binary against a model id its registry accepts.
+
 Provider-specific behaviour is handled per family, not guessed: chat families
 (NVIDIA, HMS, DeepInfra-style gateways) are probed on /chat/completions, a
 family that implements /v1/responses natively keeps it (Coarena, Token
