@@ -19,6 +19,7 @@ INSTALL_DIR := $(DESTDIR)$(BINDIR)
 # them can be pointed at an alternative.
 MKDIR       ?= mkdir -p
 CP          ?= cp
+MV          ?= mv -f
 CHMOD       ?= chmod
 RM          ?= rm -f
 RMRF        ?= rm -rf
@@ -78,17 +79,27 @@ $(BUILDDIR)/auto-services: $(BUILDDIR)
 
 # The install target only uses portable tools (mkdir, cp, chmod), so it works
 # the same on Linux, macOS and Windows (Git Bash / MSYS).
+# Install by rename, not by copy: a running process cannot have its executable
+# opened for writing (ETXTBSY), and the daemon an operator is installing over
+# is exactly such a process — as is any agent session that launched the bridge
+# MCP from it. Writing a sibling temp file and renaming it over the target
+# replaces the binary on disk while everything running keeps its own inode, so
+# an install never has to stop the service it is upgrading.
 install: build
 	$(MKDIR) "$(INSTALL_DIR)"
-	$(CP) $(BUILDDIR)/media-mcp "$(INSTALL_DIR)/omega-media-mcp"
-	$(CP) $(BUILDDIR)/api "$(INSTALL_DIR)/omega-api"
-	$(CP) $(BUILDDIR)/worker "$(INSTALL_DIR)/omega-worker"
-	$(CP) $(BUILDDIR)/auto-services "$(INSTALL_DIR)/omega-auto-services"
+	$(CP) $(BUILDDIR)/media-mcp "$(INSTALL_DIR)/.omega-media-mcp.new"
+	$(CP) $(BUILDDIR)/api "$(INSTALL_DIR)/.omega-api.new"
+	$(CP) $(BUILDDIR)/worker "$(INSTALL_DIR)/.omega-worker.new"
+	$(CP) $(BUILDDIR)/auto-services "$(INSTALL_DIR)/.omega-auto-services.new"
 	$(CHMOD) 0755 \
-	  "$(INSTALL_DIR)/omega-media-mcp" \
-	  "$(INSTALL_DIR)/omega-api" \
-	  "$(INSTALL_DIR)/omega-worker" \
-	  "$(INSTALL_DIR)/omega-auto-services"
+	  "$(INSTALL_DIR)/.omega-media-mcp.new" \
+	  "$(INSTALL_DIR)/.omega-api.new" \
+	  "$(INSTALL_DIR)/.omega-worker.new" \
+	  "$(INSTALL_DIR)/.omega-auto-services.new"
+	$(MV) -f "$(INSTALL_DIR)/.omega-media-mcp.new" "$(INSTALL_DIR)/omega-media-mcp"
+	$(MV) -f "$(INSTALL_DIR)/.omega-api.new" "$(INSTALL_DIR)/omega-api"
+	$(MV) -f "$(INSTALL_DIR)/.omega-worker.new" "$(INSTALL_DIR)/omega-worker"
+	$(MV) -f "$(INSTALL_DIR)/.omega-auto-services.new" "$(INSTALL_DIR)/omega-auto-services"
 	@echo "installed into $(INSTALL_DIR)"
 
 uninstall:
