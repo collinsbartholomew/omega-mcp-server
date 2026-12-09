@@ -2,6 +2,8 @@ package autosvc
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -15,7 +17,9 @@ import (
 )
 
 func updateUsage() {
-	fmt.Fprintln(os.Stderr, "usage: omega-auto-services update <check|apply|status> [--restart]")
+	fmt.Fprintln(os.Stderr, "usage: omega-auto-services update <check|apply|status|keygen|sign> [--restart]")
+	fmt.Fprintln(os.Stderr, "  keygen   print a release signing keypair (public half is pinned in the settings)")
+	fmt.Fprintln(os.Stderr, "  sign     sign a release file with a private key")
 	fmt.Fprintln(os.Stderr, "  check    ask the release manifest whether a newer version exists")
 	fmt.Fprintln(os.Stderr, "  apply    download, verify and install the newest release (--restart re-execs now)")
 	fmt.Fprintln(os.Stderr, "  status   show the configured update policy")
@@ -33,6 +37,10 @@ func runUpdateCommand(args []string, cfg Config, logger *slog.Logger) int {
 	}
 	client := updater.HTTPClient()
 	switch args[0] {
+	case "keygen":
+		return runUpdateKeygen(logger)
+	case "sign":
+		return runUpdateSign(args[1:], logger)
 	case "status":
 		out, _ := json.MarshalIndent(map[string]any{
 			"current_version":  version.Version,
@@ -82,7 +90,7 @@ func runUpdateCommand(args []string, cfg Config, logger *slog.Logger) int {
 			logger.Error("cannot locate the running binary", "error", err)
 			return 1
 		}
-		if err := updater.Apply(ctx, client, cfg.UpdateManifestURL, update.Artifact, executable, cfg.UpdateRequireChecksum); err != nil {
+		if err := updater.Apply(ctx, client, cfg.UpdateManifestURL, update.Artifact, executable, cfg.UpdateRequireChecksum, cfg.UpdatePublicKey); err != nil {
 			logger.Error("update failed", "error", err)
 			return 1
 		}
@@ -127,7 +135,7 @@ func autoUpdate(ctx context.Context, cfg Config, logger *slog.Logger) {
 		logger.Error("cannot locate the running binary", "error", err)
 		return
 	}
-	if err := updater.Apply(ctx, client, cfg.UpdateManifestURL, update.Artifact, executable, cfg.UpdateRequireChecksum); err != nil {
+	if err := updater.Apply(ctx, client, cfg.UpdateManifestURL, update.Artifact, executable, cfg.UpdateRequireChecksum, cfg.UpdatePublicKey); err != nil {
 		logger.Error("update failed; keeping the running version", "error", err)
 		return
 	}
@@ -205,5 +213,57 @@ func runInstallerCommand(command string, args []string, logger *slog.Logger) int
 	if !options.DryRun {
 		logger.Info(command+" complete", "binary", options.BinaryPath, "user", options.User, "timer", options.WithTimer)
 	}
+	return 0
+}
+
+// decodeSigningKey decodes the pinned release signing key. A malformed key is
+// reported as empty rather than aborting the configuration load: an update
+// then runs on the checksum alone, which is what the setting asked for.
+func decodeSigningKey(encoded string) []byte {
+	trimmed := strings.TrimSpace(encoded)
+	if trimmed == "" {
+		return nil
+	}
+	key, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return nil
+	}
+	return key
+}
+
+// runUpdateKeygen prints a fresh signing keypair: the public half is pinned in
+// the settings (update.public_key), the private half stays on the build host
+// and signs the release.
+func runUpdateKeygen(logger *slog.Logger) int {
+	public, private, err := updater.GenerateSigningKey()
+	if err != nil {
+		logger.Error("key generation failed", "error", err)
+		return 1
+	}
+	fmt.Println("# release signing keypair (Ed25519)")
+	fmt.Println("# 1. set update.public_key to the public half below")
+	fmt.Println("# 2. keep the private half on the build host and sign with")
+	fmt.Println("      omega-auto-services update sign <file> <private-key-file>")
+	fmt.Println("public_key: " + base64.StdEncoding.EncodeToString(public))
+	fmt.Print("private_key: " + base64.StdEncoding.EncodeToString(private) + "\n")
+	return 0
+}
+
+// runUpdateSign signs one file and writes the detached signature beside it.
+func runUpdateSign(args []string, logger *slog.Logger) int {
+	if len(args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: omega-auto-services update sign <file> <private-key-file>")
+		return 2
+	}
+	private, err := updater.LoadSigningKey(args[1])
+	if err != nil {
+		logger.Error("cannot read the private key", "error", err)
+		return 1
+	}
+	if err := updater.SignFile(args[0], private); err != nil {
+		logger.Error("signing failed", "error", err)
+		return 1
+	}
+	logger.Info("signed", "file", args[0], "signature", args[0]+".sig")
 	return 0
 }

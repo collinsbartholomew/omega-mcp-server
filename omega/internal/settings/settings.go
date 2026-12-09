@@ -361,6 +361,12 @@ type Update struct {
 	AutoApply       bool     `json:"auto_apply"`
 	AllowPrerelease bool     `json:"allow_prerelease"`
 	RequireChecksum bool     `json:"require_checksum"`
+	// PublicKey pins the release signing key. When it is set, an update whose
+	// signature does not verify against it is refused before it is applied;
+	// when it is empty the checksum is the only verification and the update
+	// says so. `omega-auto-services update keygen` prints a keypair, and the
+	// public half belongs here.
+	PublicKey string `json:"public_key,omitempty"`
 }
 
 // AutoServices configures the probing daemon and the config writers.

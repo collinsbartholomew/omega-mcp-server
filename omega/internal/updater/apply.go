@@ -25,7 +25,11 @@ import (
 //
 // The running process keeps executing the old image (Unix unlinks it), so the
 // replacement itself never interrupts work; the caller re-execs afterwards.
-func Apply(ctx context.Context, client *http.Client, manifestURL string, artifact Artifact, targetPath string, requireChecksum bool) error {
+// Apply downloads the artifact, verifies it (checksum always, signature when
+// a key is pinned), and installs it. A release that publishes a signature
+// which does not verify is refused: the checksum and the signature live at the
+// same URL, so only the signature ties the bytes to the key.
+func Apply(ctx context.Context, client *http.Client, manifestURL string, artifact Artifact, targetPath string, requireChecksum bool, publicKey []byte) error {
 	if client == nil {
 		client = HTTPClient()
 	}
@@ -71,6 +75,11 @@ func Apply(ctx context.Context, client *http.Client, manifestURL string, artifac
 		sum := sha256.Sum256(payload)
 		if !strings.EqualFold(hex.EncodeToString(sum[:]), artifact.SHA256) {
 			return fmt.Errorf("checksum mismatch for %s: expected %s, got %s", artifact.Name, artifact.SHA256, hex.EncodeToString(sum[:]))
+		}
+	}
+	if len(publicKey) > 0 {
+		if err := verifyArtifactSignature(ctx, client, manifestURL, artifact, payload, publicKey); err != nil {
+			return err
 		}
 	}
 

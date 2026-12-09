@@ -81,7 +81,7 @@ func TestApplyRejectsInsecureArtifactURL(t *testing.T) {
 	err := Apply(context.Background(), http.DefaultClient, "", Artifact{
 		Name: "omega-auto-services_1.2.3_linux_amd64.tar.gz",
 		URL:  "http://example.com/omega-auto-services_1.2.3_linux_amd64.tar.gz",
-	}, target, false)
+	}, target, false, nil)
 	if err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected an insecure URL failure, got %v", err)
 	}

@@ -151,7 +151,10 @@ type Config struct {
 	UpdateAutoApply       bool
 	UpdateAllowPrerelease bool
 	UpdateRequireChecksum bool
-	Providers             []Provider
+	// UpdatePublicKey is the pinned release signing key (base64). Empty means
+	// the checksum is the only verification available.
+	UpdatePublicKey []byte
+	Providers       []Provider
 	// Warnings collects provider-discovery problems (a broken or duplicate
 	// key, a malformed legacy key file). They are logged and surfaced in the
 	// status file instead of failing the whole run.
@@ -362,6 +365,7 @@ func configFromSettings(s settings.Settings, lookup func(string) string, path st
 		UpdateAutoApply:          s.Update.AutoApply,
 		UpdateAllowPrerelease:    s.Update.AllowPrerelease,
 		UpdateRequireChecksum:    s.Update.RequireChecksum,
+		UpdatePublicKey:          decodeSigningKey(s.Update.PublicKey),
 		Providers:                append(providers, legacy...),
 		Warnings:                 append(warnings, legacyWarnings...),
 		ModelFeed: ModelFeedConfig{

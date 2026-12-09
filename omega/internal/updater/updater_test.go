@@ -114,7 +114,7 @@ func TestCheckAndApply(t *testing.T) {
 	if err := os.WriteFile(target, []byte("#!/bin/sh\necho old\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := Apply(ctx, server.Client(), server.URL+"/latest.json", update.Artifact, target, true); err != nil {
+	if err := Apply(ctx, server.Client(), server.URL+"/latest.json", update.Artifact, target, true, nil); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	got, err := os.ReadFile(target)
@@ -141,7 +141,7 @@ func TestApplyRejectsBadChecksum(t *testing.T) {
 
 	target := filepath.Join(t.TempDir(), "omega-auto-services")
 	artifact := Artifact{Name: name, SHA256: strings.Repeat("0", 64), URL: server.URL + "/" + name}
-	err := Apply(context.Background(), server.Client(), "", artifact, target, true)
+	err := Apply(context.Background(), server.Client(), "", artifact, target, true, nil)
 	if err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("expected checksum failure, got %v", err)
 	}

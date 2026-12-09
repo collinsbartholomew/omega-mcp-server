@@ -62,6 +62,12 @@ type Artifact struct {
 	SHA256 string `json:"sha256"`
 	Size   int64  `json:"size,omitempty"`
 	URL    string `json:"url,omitempty"`
+	// SignatureURL is where the artifact's detached signature lives, relative
+	// to the manifest when it is not absolute. A release that publishes a
+	// signature is verified with the pinned key before the artifact is
+	// applied; one that does not is refused when the operator requires
+	// signatures.
+	SignatureURL string `json:"signature_url,omitempty"`
 }
 
 // Update is the outcome of a check.
