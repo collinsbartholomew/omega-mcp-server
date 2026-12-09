@@ -175,6 +175,12 @@ const (
 	// maxRequestBodyBytes caps request bodies (OpenAI and Gemini) so a huge
 	// payload fails fast with 413 instead of being truncated into a decoder.
 	maxRequestBodyBytes = int64(32 << 20)
+
+	// maxBodyDrainSize bounds the amount drained from a response body when
+	// closing it. A typical HTTP error response is a few hundred bytes;
+	// draining up to 1MiB is more than enough to consume any response
+	// body and trigger the connection to be reused or closed properly.
+	maxBodyDrainSize = 1 << 20
 )
 
 // nonStreamUpstreamTimeout bounds non-streaming upstream requests. Streaming
@@ -326,11 +332,49 @@ func relayWidestRetryAfter(resp *http.Response, widest time.Duration) {
 	resp.Header.Set("Retry-After", strconv.Itoa(retryAfterSeconds(widest)))
 }
 
+// relayUpstreamBody returns a provider's own answer to the client, after making
+// sure it says something. A provider that answers an error status with no body
+// relays a response the client cannot attribute: a bare 500 with an empty
+// payload reads as a dead endpoint rather than as the bridge passing an upstream
+// failure through, and every surface that renders the relayed body (the
+// Responses, Messages and Gemini envelopes each read it) would have nothing to
+// show. The bridge's own envelope is substituted in that case, so the failure
+// stays attributable and parseable by the same code path.
+func relayUpstreamBody(resp *http.Response) *http.Response {
+	if resp == nil || resp.Body == nil {
+		return resp
+	}
+	raw := readAll(resp.Body)
+	_ = resp.Body.Close()
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return resp
+	}
+	envelope := []byte(fmt.Sprintf(
+		`{"error":{"message":"omega bridge: upstream returned HTTP %d with an empty body","type":"server_error","code":"upstream_empty_response"}}`,
+		resp.StatusCode))
+	resp.Body = io.NopCloser(bytes.NewReader(envelope))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Set("Content-Length", strconv.Itoa(len(envelope)))
+	resp.ContentLength = int64(len(envelope))
+	return resp
+}
+
 // overloadBench is how long an account that answered "service is busy" is
 // stood down. A queue depth clears in seconds, so the account returns to the
 // rotation almost immediately instead of being benched for the whole cooldown
 // while its siblings absorb the traffic.
 const overloadBench = 15 * time.Second
+
+// shortStandDown caps a stand-down at overloadBench, honouring a shorter
+// Retry-After when the provider sent one.
+func shortStandDown(after time.Duration) time.Duration {
+	bench := overloadBench
+	if after > 0 && after < bench {
+		bench = after
+	}
+	return bench
+}
 
 // isOverloadStatus reports whether a status means "the endpoint is busy"
 // rather than "this key may not be used right now".
@@ -340,6 +384,25 @@ func isOverloadStatus(status int) bool {
 		return true
 	}
 	return false
+}
+
+// isProviderTrouble reports whether a status is the provider's own trouble
+// rather than a limit on the key: the endpoint is busy (503/502/504), or the
+// provider broke outright (500). Neither spends the key, so neither may bench
+// an account for the whole cooldown — a healthy account benched for two minutes
+// over one internal error leaves the rotation short-handed for no reason.
+func isProviderTrouble(status int) bool {
+	return isOverloadStatus(status) || status == http.StatusInternalServerError
+}
+
+// drainAndClose reads any remaining body data and closes the response body.
+// This allows connection reuse with HTTP/1.1 keepalive. It accepts nil resp.
+func drainAndClose(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyDrainSize))
+	_ = resp.Body.Close()
 }
 
 // sha256Digest returns a comparable digest so token length is not leaked by an
@@ -394,23 +457,67 @@ func containsModel(ids []string, model string) bool {
 	return false
 }
 
+// bridgeRoutes lists every path the bridge serves, so an unknown path can
+// answer with the routes that do exist instead of Go's stock text/plain 404.
+var bridgeRoutes = []string{
+	"/v1/models", "/v1/chat/completions", "/v1/responses", "/responses",
+	"/v1/messages", "/v1beta/models", "/v1beta/models/{model}:generateContent",
+	"/v1/limits", "/healthz", "/health",
+}
+
 // Handler mounts every route behind token auth.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", s.auth(s.handleModels))
-	mux.HandleFunc("/v1/chat/completions", s.auth(s.handleChat))
+	mux.HandleFunc("/v1/chat/completions", s.auth(s.postOnly(s.handleChat)))
 	mux.HandleFunc("/v1/responses", s.authResponses(s.handleResponses))
 	// Some Responses clients are configured with the bridge root as base_url,
 	// so the unprefixed path is served too.
 	mux.HandleFunc("/responses", s.authResponses(s.handleResponses))
 	// Claude Code speaks the Anthropic Messages API and has no custom-provider
 	// support beyond ANTHROPIC_BASE_URL, so the bridge serves that surface too.
-	mux.HandleFunc("/v1/messages", s.auth(s.handleAnthropicMessages))
+	mux.HandleFunc("/v1/messages", s.auth(s.postOnly(s.handleAnthropicMessages)))
 	mux.HandleFunc("/v1beta/models", s.auth(s.handleGeminiModels))
 	mux.HandleFunc("/v1beta/models/", s.auth(s.handleGeminiModel))
 	mux.HandleFunc("/v1/limits", s.auth(s.handleLimits))
+	// Health probes are spelled both ways by the clients that reach this port
+	// (and by operators); serving only one of them turns a liveness check into
+	// a 404 that reads like an outage.
 	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/health", s.handleHealth)
+	// A path that is not served must answer in the same JSON shape as every
+	// other failure, listing what is served: a client that misconfigured a
+	// base_url needs the route list, not Go's text/plain 404.
+	mux.HandleFunc("/", s.handleNotFound)
 	return mux
+}
+
+// handleNotFound answers an unserved path with the bridge's error envelope and
+// the route list, so a misconfigured base_url is diagnosable from the response
+// alone. It is unauthenticated: the path does not exist, so there is nothing
+// behind the token to protect.
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"error":  "unknown path " + r.URL.Path,
+		"routes": bridgeRoutes,
+	})
+}
+
+// postOnly rejects a non-POST method on a POST-only surface with 405 and the
+// Allow header, instead of letting the request fall through to a body decode
+// that answers 400 for what is a method mistake.
+func (s *Server) postOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeChatFailure(w, &chatFailure{
+				Status: http.StatusMethodNotAllowed, Message: "POST required",
+				Type: "invalid_request_error", Code: "method_not_allowed",
+			})
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -544,7 +651,16 @@ func readChatBody(r *http.Request) ([]byte, *chatFailure) {
 // resolution, body rewriting and stream detection stay on one path.
 func (s *Server) prepareChat(body []byte) (*chatCall, *chatFailure) {
 	var payload chatPayload
-	if err := json.Unmarshal(body, &payload); err != nil || payload.Model == "" {
+	// A body that is not JSON at all must not read as a missing model: the
+	// caller has to fix the body, not the model field, and the two fixes are
+	// different. responses.go and anthropic.go already split these branches.
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, &chatFailure{
+			Status:  http.StatusBadRequest,
+			Message: "invalid request body: " + err.Error(), Type: "invalid_request_error", Code: "invalid_request",
+		}
+	}
+	if payload.Model == "" {
 		return nil, &chatFailure{
 			Status:  http.StatusBadRequest,
 			Message: "model is required", Type: "invalid_request_error", Code: "invalid_request",
@@ -811,6 +927,7 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				// so the account is warm for this model without a separate
 				// probe being worth its round trip.
 				markWarm(account.account.ID, model)
+				drainAndClose(lastUnroutable)
 				return resp, account.account.ID, nil
 			case limitModel:
 				// The model is not routable on this key. Bench the model on this
@@ -823,7 +940,7 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				if lastUnroutable == nil {
 					lastUnroutable = resp
 				} else {
-					_ = resp.Body.Close()
+					drainAndClose(resp)
 				}
 				lastErr = fmt.Errorf("provider %s does not serve %s (HTTP %d)", account.account.ID, model, resp.StatusCode)
 				continue
@@ -837,18 +954,15 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				}
 				anyLimited = true
 				accountLimited = true
-				// A provider-side overload (503/502/504) is a queue depth, not a
-				// broken key: the account is stood down for seconds, not for the
-				// whole cooldown, so the next request already spreads back to it.
-				// A real limit (429/402/403) benches for its Retry-After or the
-				// configured cooldown.
+				// The provider's own trouble (busy, or broken) is not a limit on the
+				// key: the account is stood down for seconds, not for the whole
+				// cooldown, so the next request already spreads back to it. A real
+				// limit (429/402/403) benches for its Retry-After or the configured
+				// cooldown.
 				bench := s.cfg.Cooldown
-				if isOverloadStatus(resp.StatusCode) {
-					bench = overloadBench
-					if after > 0 && after < bench {
-						bench = after
-					}
-					s.logger.Warn("bridge rotating after provider overload", "provider", account.account.ID, "status", resp.StatusCode, "stand_down", bench.String())
+				if isProviderTrouble(resp.StatusCode) {
+					bench = shortStandDown(after)
+					s.logger.Warn("bridge rotating after provider trouble", "provider", account.account.ID, "status", resp.StatusCode, "stand_down", bench.String())
 				} else {
 					s.logger.Warn("bridge rotating after provider limit", "provider", account.account.ID, "status", resp.StatusCode, "retry_after", after.String())
 				}
@@ -859,7 +973,7 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				if lastUnroutable == nil {
 					lastUnroutable = resp
 				} else {
-					_ = resp.Body.Close()
+					drainAndClose(resp)
 				}
 				lastErr = fmt.Errorf("provider %s returned HTTP %d", account.account.ID, resp.StatusCode)
 				continue
@@ -878,13 +992,13 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 		// synthetic 429 over a real 503 makes a recoverable overload look like
 		// an exhausted quota.
 		if lastUnroutable != nil {
-			relayWidestRetryAfter(lastUnroutable, maxRetryAfter)
+			relayWidestRetryAfter(relayUpstreamBody(lastUnroutable), maxRetryAfter)
 			return lastUnroutable, "", nil
 		}
 		return nil, "", &LimitExhausted{RetryAfter: maxRetryAfter}
 	}
 	if lastUnroutable != nil {
-		relayWidestRetryAfter(lastUnroutable, maxRetryAfter)
+		relayWidestRetryAfter(relayUpstreamBody(lastUnroutable), maxRetryAfter)
 		return lastUnroutable, "", nil
 	}
 	if lastErr == nil {
@@ -1100,6 +1214,7 @@ func (s *Server) Run(ctx context.Context) error {
 	server := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", s.cfg.Bind, s.cfg.Port),
 		Handler:           s.Handler(),
+		ReadTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -1160,26 +1275,50 @@ func (s *Server) CatalogFor(scope []string) []CatalogEntry {
 	return out
 }
 
+// unknownModelSuggestions caps how many near-matches the message names. A
+// suggestion the caller cannot act on is noise, and four ids is already more
+// than a corrected typo needs.
+const unknownModelSuggestions = 3
+
+// unknownModelListed caps how many served ids the message dumps. A bridge that
+// serves a hundred models must not answer a typo with a hundred ids: the sample
+// is ranked so the ones closest to the ask come first, and the rest are counted.
+const unknownModelListed = 5
+
 // unknownModelMessage builds the "unknown model" failure text: the model as
-// asked for, the served ids (or a sample when the catalog is large), and any
-// close matches, so the caller can correct the id without a second round trip.
+// asked for, a ranked sample of what is served, and any close matches, so the
+// caller can correct the id without a second round trip.
 func unknownModelMessage(served []string, asked string) string {
 	if len(served) == 0 {
 		return "unknown model " + asked + " (no models are being served yet)"
 	}
+	sorted := append([]string(nil), served...)
+	sort.Strings(sorted)
+	matches := closestModels(sorted, asked, unknownModelSuggestions)
+	shown := make([]string, 0, unknownModelListed)
+	seen := make(map[string]bool, unknownModelListed)
+	// The close matches lead: they are the part of the catalog a caller with a
+	// typo actually needs to see, and they would otherwise be crowded out of
+	// the sample by an alphabetical head start.
+	for _, id := range append(append([]string(nil), matches...), sorted...) {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		shown = append(shown, id)
+		if len(shown) >= unknownModelListed {
+			break
+		}
+	}
 	var b strings.Builder
 	b.WriteString("unknown model ")
 	b.WriteString(asked)
-	shown := served
-	if len(shown) > 12 {
-		shown = shown[:12]
-	}
 	b.WriteString("; served models: ")
 	b.WriteString(strings.Join(shown, ", "))
 	if len(served) > len(shown) {
 		b.WriteString(fmt.Sprintf(" (+%d more)", len(served)-len(shown)))
 	}
-	if matches := closestModels(served, asked, 4); len(matches) > 0 {
+	if len(matches) > 0 {
 		b.WriteString("; did you mean ")
 		b.WriteString(strings.Join(matches, ", "))
 	}
@@ -1199,22 +1338,36 @@ func (s *Server) servedIDs() []string {
 	return ids
 }
 
-// closestModels returns the served ids that share the longest suffix or
-// substring with the asked-for id, so "gemini-4-argon" suggests the models
-// that are actually served.
+// closestModels returns the served ids worth suggesting for a mistyped id, best
+// first. A suggestion only helps when it is the model the caller probably meant,
+// so a candidate qualifies either by sitting in the same family as the ask (the
+// prefix before the first "/" — the typo is in the model name, not the account)
+// or by sharing enough of the asked id's own tokens that the model name is
+// recognisably the same. Anything else is a different model that happens to
+// share a word ("gemini"), and suggesting it sends the caller to the wrong
+// account.
 func closestModels(served []string, asked string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	lower := strings.ToLower(strings.TrimSpace(asked))
+	askedTokens := modelTokens(lower)
+	askedFamily := modelFamily(lower)
 	type scored struct {
-		id    string
-		score int
+		id         string
+		score      int
+		sameFamily bool
 	}
 	var list []scored
-	lower := strings.ToLower(asked)
-	askedTokens := modelTokens(lower)
 	for _, id := range served {
 		idLower := strings.ToLower(id)
 		bare := idLower
 		if slash := strings.Index(bare, "/"); slash >= 0 {
 			bare = bare[slash+1:]
+		}
+		sameFamily := askedFamily != "" && modelFamily(idLower) == askedFamily
+		if !sameFamily && !sharesModelName(askedTokens, bare) {
+			continue
 		}
 		score := commonPrefixLen(lower, bare) + commonPrefixLen(lower, idLower)
 		for _, token := range askedTokens {
@@ -1222,11 +1375,15 @@ func closestModels(served []string, asked string, limit int) []string {
 				score += len(token)
 			}
 		}
-		if score > 0 {
-			list = append(list, scored{id: id, score: score})
+		if score <= 0 {
+			continue
 		}
+		list = append(list, scored{id: id, score: score, sameFamily: sameFamily})
 	}
 	sort.Slice(list, func(i, j int) bool {
+		if list[i].sameFamily != list[j].sameFamily {
+			return list[i].sameFamily
+		}
 		if list[i].score != list[j].score {
 			return list[i].score > list[j].score
 		}
@@ -1240,6 +1397,37 @@ func closestModels(served []string, asked string, limit int) []string {
 		out = append(out, entry.id)
 	}
 	return out
+}
+
+// sharesModelName reports whether an asked-for id and a candidate name the same
+// model in different families: at least two meaningful tokens in common, or the
+// one shared token carrying most of what was asked for. A single incidental
+// token is not enough — that is how the wrong family gets suggested.
+func sharesModelName(askedTokens []string, candidate string) bool {
+	if len(askedTokens) == 0 {
+		return false
+	}
+	shared, sharedLen, total := 0, 0, 0
+	for _, token := range askedTokens {
+		total += len(token)
+		if len(token) > 1 && strings.Contains(candidate, token) {
+			shared++
+			sharedLen += len(token)
+		}
+	}
+	if shared >= 2 {
+		return true
+	}
+	return shared == 1 && sharedLen*2 >= total
+}
+
+// modelFamily is the family prefix of a model id: everything before the first
+// "/". A bare id has no family.
+func modelFamily(id string) string {
+	if slash := strings.Index(id, "/"); slash >= 0 {
+		return id[:slash]
+	}
+	return ""
 }
 
 // modelTokens splits a model id on the separators clients write, keeping the

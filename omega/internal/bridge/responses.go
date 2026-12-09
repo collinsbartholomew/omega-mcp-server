@@ -80,7 +80,10 @@ type responsesContentPart struct {
 // cooldowns, auth, body cap) and translates the answer back.
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeResponsesError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error", "method_not_allowed", 0)
+		// 405 with Allow, not a body decode that answers 400 for what is a
+		// method mistake.
+		w.Header().Set("Allow", http.MethodPost)
+		writeResponsesError(w, http.StatusMethodNotAllowed, "POST required", "invalid_request_error", "method_not_allowed", 0)
 		return
 	}
 	body, failure := readChatBody(r)

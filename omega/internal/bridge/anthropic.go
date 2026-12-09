@@ -13,6 +13,7 @@ package bridge
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -405,12 +406,24 @@ func (s *Server) streamAnthropic(w http.ResponseWriter, body io.Reader, model st
 // handleAnthropicMessages serves POST /v1/messages.
 func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST required")
 		return
 	}
+	// The same body cap as the OpenAI surface, mapped the same way: an
+	// oversized body is 413 (the caller can send a smaller one), not a 400
+	// that reads as a malformed request.
 	body, err := readLimitedBody(r.Body, maxRequestBodyBytes)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "request body is empty or too large")
+		if errors.Is(err, errBodyTooLarge) {
+			writeAnthropicError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large")
+			return
+		}
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "request body could not be read")
+		return
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "request body is empty")
 		return
 	}
 	var request anthropicRequest
