@@ -17,6 +17,12 @@ Type=simple
 ExecStart=/usr/bin/omega-auto-services run
 Restart=always
 RestartSec=5
+# The daemon runs unprivileged: everything it touches lives in the operator's
+# home (its own state, the settings tree, the managed client configs). Running
+# it as root buys nothing and breaks the empty CapabilityBoundingSet below,
+# because root without CAP_DAC_OVERRIDE cannot traverse the 0700 config dir.
+User=omega
+Group=omega
 UMask=0077
 Environment=OMEGA_PROBING_ENABLED=false
 SyslogIdentifier=omega-auto-services

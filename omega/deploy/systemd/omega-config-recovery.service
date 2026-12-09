@@ -2,6 +2,11 @@
 # it reverts every managed client config to the backup taken before the tool
 # wrote it and turns the MCP off, so the operator's agents start again without
 # the daemon. Nothing to enable at boot: the daemon's OnFailure triggers it.
+#
+# It runs as the operator, not root: recovery writes the same client configs
+# and settings file the daemon owns, and files written as root are unreadable
+# to the daemon and to the agents — which is exactly the failure it exists to
+# undo.
 [Unit]
 Description=Omega config recovery (revert client configs after a force-kill)
 After=omega-auto-services.service
@@ -10,6 +15,8 @@ StartLimitBurst=3
 
 [Service]
 Type=oneshot
+User=omega
+Group=omega
 ExecStart=/usr/bin/omega-auto-services recover
 UMask=0077
 Environment=HOME=/home/omega
