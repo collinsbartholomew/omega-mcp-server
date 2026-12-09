@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,27 +45,98 @@ func (s *Server) loadModelState(accountID, model string) (persistedModel, bool) 
 	return entry, ok
 }
 
+// upstreamEntry mirrors the fields the bridge reads from GET /v1/models.
+// The pricing block carries both spellings providers use (Token Harbor's
+// *_usd_per_1m and Coarena's prompt/completion/input_cache_write) and both
+// encodings (number or quoted string); Endpoint names a provider-specific
+// route when the catalog declares one (100milionseek's /v1/systemone).
 type upstreamEntry struct {
-	ID            string `json:"id"`
-	Label         string `json:"label"`
-	ContextLength int    `json:"context_length"`
-	ContextWindow int    `json:"context_window"`
-	Pricing       *struct {
-		Input      float64 `json:"input_usd_per_1m"`
-		Output     float64 `json:"output_usd_per_1m"`
-		CacheRead  float64 `json:"cache_read_usd_per_1m"`
-		CacheWrite float64 `json:"cache_write_usd_per_1m"`
-	} `json:"pricing"`
+	ID            string           `json:"id"`
+	Label         string           `json:"label"`
+	Name          string           `json:"name"`
+	Endpoint      string           `json:"endpoint"`
+	ContextLength int              `json:"context_length"`
+	ContextWindow int              `json:"context_window"`
+	Pricing       *upstreamPricing `json:"pricing"`
 }
 
-func (e upstreamEntry) free() bool {
-	if strings.HasSuffix(e.ID, ":free") {
-		return true
-	}
-	if e.Pricing == nil {
+// upstreamPricing is the per-model pricing block. A price that arrives as a
+// JSON number or a JSON string keeps the safe assumption: absent or zero means
+// free, an unreadable value means "not free" rather than free.
+type upstreamPricing struct {
+	Input      priceValue `json:"input_usd_per_1m"`
+	Output     priceValue `json:"output_usd_per_1m"`
+	CacheRead  priceValue `json:"cache_read_usd_per_1m"`
+	CacheWrite priceValue `json:"cache_write_usd_per_1m"`
+	Prompt     priceValue `json:"prompt"`
+	Completion priceValue `json:"completion"`
+	CacheInput priceValue `json:"input_cache_write"`
+}
+
+// allZero reports whether every price in the block is absent or zero, which is
+// what a free-tier entry looks like. An unrecognised price field carries no
+// value here, so a block of only-unknown fields reads as free, the safe
+// direction for a family whose free models exist.
+func (p *upstreamPricing) allZero() bool {
+	if p == nil {
 		return false
 	}
-	return e.Pricing.Input == 0 && e.Pricing.Output == 0 && e.Pricing.CacheRead == 0 && e.Pricing.CacheWrite == 0
+	for _, price := range []priceValue{p.Input, p.Output, p.CacheRead, p.CacheWrite, p.Prompt, p.Completion, p.CacheInput} {
+		if !price.Zero() {
+			return false
+		}
+	}
+	return true
+}
+
+// priceValue is a price that arrives as a JSON number or a JSON string
+// (Coarena sends "0.00000018"). It keeps the safe assumption: absent or
+// unparsable means "not free" unless the value is numerically zero.
+type priceValue struct {
+	set   bool
+	value float64
+}
+
+func (p *priceValue) UnmarshalJSON(data []byte) error {
+	text := strings.Trim(string(data), `"`)
+	if text == "" || text == "null" {
+		return nil
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return nil // an unreadable price is treated as unknown, not zero
+	}
+	p.set = true
+	p.value = value
+	return nil
+}
+
+// Zero reports whether the price is absent or numerically zero.
+func (p priceValue) Zero() bool {
+	return !p.set || p.value == 0
+}
+
+// free reports whether the entry is served from the free tier: a ":free" or
+// "-free" id (100milionseek spells its free models deepseek-v4.1-flash-free),
+// or a catalog entry whose every price is zero. A missing pricing block is
+// not treated as free, so a paid-only endpoint is unaffected.
+func (e upstreamEntry) free() bool {
+	if strings.HasSuffix(e.ID, ":free") || strings.HasSuffix(e.ID, "-free") {
+		return true
+	}
+	return e.Pricing.allZero()
+}
+
+// isChatRoute reports whether an endpoint route is a chat-completions route.
+// A model the provider serves from any other route (100milionseek's
+// /v1/systemone judge surface, NVIDIA's /v1/decisions) cannot be spoken by a
+// chat client, so the catalog must not advertise it.
+func isChatRoute(route string) bool {
+	switch strings.TrimRight(route, "/") {
+	case "/v1/chat/completions", "/chat/completions", "/v1/completions":
+		return true
+	}
+	return false
 }
 
 // modelGated reports whether the persisted per-model limit excludes this model
@@ -124,6 +196,13 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 			}
 			state := s.loadAccountState(account.account.ID)
 			for _, entry := range entries {
+				// A model the provider serves from a non-chat route (HMS's
+				// /v1/systemone judge surface) is not a chat model: advertising it
+				// would only hand a client an id every chat request would 404 on,
+				// exactly as the daemon's own allowlist writer excludes it.
+				if route := strings.TrimSpace(entry.Endpoint); route != "" && !isChatRoute(route) {
+					continue
+				}
 				// Families without a free/paid split (NVIDIA) are free by
 				// definition even when their catalog carries no pricing.
 				free := entry.free() || !account.account.FreeSuffix

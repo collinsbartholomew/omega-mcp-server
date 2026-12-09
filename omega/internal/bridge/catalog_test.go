@@ -1,7 +1,9 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,5 +57,99 @@ func TestCatalogAdvertisesModalities(t *testing.T) {
 	text := parsed.Data[byID["anth/text:free"]]
 	if len(text.Modalities) != 1 || text.Modalities[0] != "text" {
 		t.Errorf("text modalities = %v, want text only", text.Modalities)
+	}
+}
+
+// Free detection must agree with the daemon's own rules: a ":free" or "-free"
+// id is free even without a pricing block (100milionseek spells its free model
+// deepseek-v4.1-flash-free and returns no prices), a block whose every price is
+// zero or absent is free, and a block with any real price is paid. A paid model
+// on a family the account has no plan for is excluded from the catalog, which
+// is how HMS ended up absent from the served list entirely.
+func TestCatalogFreeDetectionMatchesDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry upstreamEntry
+		want  bool
+	}{
+		{"free suffix", upstreamEntry{ID: "m:free"}, true},
+		{"dash-free suffix without pricing", upstreamEntry{ID: "deepseek-v4.1-flash-free"}, true},
+		{"no pricing block", upstreamEntry{ID: "paid-model"}, false},
+		{"zero usd prices", upstreamEntry{ID: "paid-model", Pricing: &upstreamPricing{}}, true},
+		{"string prompt price", upstreamEntry{ID: "paid-model", Pricing: &upstreamPricing{Prompt: price("0.00000018"), Completion: price("0.00000072")}}, false},
+		{"string input price", upstreamEntry{ID: "paid-model", Pricing: &upstreamPricing{Input: price("0.5")}}, false},
+		{"zero string price", upstreamEntry{ID: "paid-model", Pricing: &upstreamPricing{Input: price("0"), Output: price("0.000")}}, true},
+		{"unreadable price reads as zero like the daemon", upstreamEntry{ID: "paid-model", Pricing: &upstreamPricing{Prompt: price("not-a-number")}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.entry.free(); got != tc.want {
+				t.Errorf("free(%q) = %v, want %v", tc.entry.ID, got, tc.want)
+			}
+		})
+	}
+}
+
+func price(text string) priceValue {
+	var value priceValue
+	if err := value.UnmarshalJSON([]byte(`"` + text + `"`)); err != nil {
+		panic(err)
+	}
+	return value
+}
+
+// A model the provider serves from a non-chat route (HMS's /v1/systemone judge
+// surface) must never reach the served catalog: a chat client cannot speak it,
+// so advertising it only hands a client an id every request would 404 on.
+func TestRefreshCatalogSkipsNonChatRoutes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[
+			{"id":"deepseek-v4.1-flash-free","context_length":198000,"max_output_tokens":65536},
+			{"id":"jev-1.13-free","name":"JEV","endpoint":"/v1/systemone"}
+		]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	stateDir := t.TempDir()
+	writeState(t, stateDir, "hms1", map[string]any{}, map[string]any{
+		"models": map[string]any{
+			"deepseek-v4.1-flash-free": map[string]any{"free": true},
+		},
+	})
+	srv := newBridge(t, stateDir, Account{ID: "hms1", Family: "hms1", BaseURL: upstream.URL, Key: "k", FreeSuffix: true})
+	if err := srv.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	catalog := srv.Catalog()
+	if len(catalog) != 1 {
+		t.Fatalf("catalog = %+v, want the chat model only", catalog)
+	}
+	entry := catalog[0]
+	if entry.ID != "hms1/deepseek-v4.1-flash-free" || !entry.Free {
+		t.Errorf("entry = %+v, want hms1/deepseek-v4.1-flash-free marked free", entry)
+	}
+	if entry.Context != 198000 {
+		t.Errorf("context = %d, want the provider's 198000", entry.Context)
+	}
+}
+
+// A chat route declared by the provider (some gateways name it explicitly) is
+// still served, and the context window survives the entry round-trip.
+func TestRefreshCatalogKeepsDeclaredChatRoutes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"gw-model","endpoint":"/v1/chat/completions","context_window":123456}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	srv := newBridge(t, t.TempDir(), Account{ID: "gw", Family: "gw", BaseURL: upstream.URL, Key: "k"})
+	if err := srv.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	catalog := srv.Catalog()
+	if len(catalog) != 1 || catalog[0].Model != "gw-model" || catalog[0].Context != 123456 {
+		t.Fatalf("catalog = %+v", catalog)
 	}
 }
