@@ -506,3 +506,55 @@ Instructions served: "make the tool a full blown system service that will restar
   failing an operator's `write-*` command instantly; a full cycle with media
   probes can hold the lock for many minutes, which made every manual writer
   invocation fail. `acquireLockWait` (files.go) is the bounded retry.
+
+---
+
+## Phase 20 — Bridge catalog parity and daemon stability (2026-12-09)
+
+Instructions served: "let the system stat using the new binary. continuee, you now have the access to call systemctl", continuing the deep-audit fix list (HMS models absent from the bridge catalog).
+
+- **HMS models are served again**: the bridge's free-tier detection only
+  accepted a ":free" id suffix, while 100milionseek spells its free models
+  "deepseek-v4.1-flash-free" and returns no pricing block for them. Every HMS
+  model was therefore treated as paid, and with no HMS account plan on record
+  the eligibility filter dropped the whole family from the served catalog.
+  The detection now mirrors the daemon's own rules (":free" or "-free" id, or
+  a pricing block whose every price is absent or zero) and reads both pricing
+  spellings providers use (Token Harbor's *_usd_per_1m and Coarena's
+  prompt/completion/input_cache_write, number or quoted string). Verified
+  live: the catalog carries hms/deepseek-v4.1-flash-free again (57 models) and
+  a chat completion through the bridge succeeds.
+- **Non-chat routes stay out of the catalog**: a model the provider serves
+  from a named non-chat endpoint (HMS's /v1/systemone judge surface) is not
+  advertised by the bridge, exactly as the daemon's allowlist writer already
+  excludes it, so no chat client is handed an id every request would 404 on.
+- **The control-byte sweep streams**: it previously materialised every
+  matching message of a database in one slice — 50k poisoned messages of a
+  592 MB crush.db meant 2.9 GB RSS and a systemd OOM kill (21 restarts in
+  three days). The scan now reads one message at a time under a per-sweep row
+  cap (media_fix.max_control_rows_per_sweep, default 2000), writes the batch
+  in one transaction, and resumes next sweep because a cleaned message stops
+  matching the scan predicate. Coverage is proven by a backlog-drain test.
+- **Discovery walk is budgeted and rotating**: walking the whole home
+  directory every 60 s cost 21-26% CPU on an idle daemon. Well-known database
+  locations (the daemon's data dir, XDG dirs, every configured root) are
+  checked directly; the home walk runs under a 10 s budget starting from a
+  rotating top-level entry, and results merge across sweeps so a database
+  found once stays found until it disappears.
+- **Only the sweep that owns the slot touches the lock**: the media fix
+  releases the daemon lock for its duration so operator commands can run, but
+  an overlapping sweep that merely waited for the previous one used to unlock
+  a lock it never held, leaving the daemon without its lock for the rest of
+  its life. The sweep slot (AcquireMediaFix/ReleaseMediaFix) now gates the
+  dance, and the reacquisition waits instead of giving up instantly.
+- **A deferred provider is not a failed cycle**: "no models due for probing"
+  and "no successful probes; previous allowlist kept" were recorded as errors,
+  so a pass where eleven providers merely sat in overload cooldown exited 1
+  and systemd marked the model-sync unit failed every 30 minutes. The plan now
+  marks those deferrals (ProviderReport.Deferred, surfaced in status.json as
+  "deferred"), the exit accounting ignores them, and only a cycle that could
+  not read a provider's model list still fails.
+- **The service unit no longer makes home read-only**: ProtectHome=read-only
+  silently broke every daemon write — the client configs, the per-project
+  .omega/project.json files, and the Crush session databases the media fix
+  maintains. Removed from both the installed unit and deploy/.
