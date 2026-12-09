@@ -53,7 +53,7 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			// settings files written before the removal.
 			Zed: Client{
 				Enabled:  true,
-				Path:     DefaultZedSettingsPath(home, lookup),
+				Path:     ZedSettingsPath(home, lookup),
 				Rotation: "bridge",
 			},
 			ReloadInterval: Duration(30 * time.Second),
@@ -211,28 +211,25 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 		Clients: Clients{
 			Claude: ClaudeTarget{
 				Enabled:         true,
-				Path:            filepath.Join(home, ".claude", "settings.json"),
+				Path:            ClaudePath(home),
 				MCP:             true,
 				OnlyIfInstalled: true,
 			},
 			Crush: CrushTarget{
 				Enabled:         true,
-				Path:            filepath.Join(home, ".config", "crush", "crushrc"),
+				Path:            CrushRcPath(home),
 				RequestTimeout:  Duration(1500 * time.Second),
 				OnlyIfInstalled: true,
 				// The bridge is the default for every client: one endpoint, one
 				// credential, and the account keys never leave the daemon.
 				Rotation: "bridge",
 			},
-			Codex: CodexTarget{Enabled: true, Path: filepath.Join(home, ".codex", "config.toml"), OnlyIfInstalled: true},
-			Hermes: HermesTarget{
-				Enabled: true, Path: filepath.Join(home, ".hermes", "config.yaml"),
-				EnvPath: filepath.Join(home, ".hermes", ".env"), OnlyIfInstalled: true,
-			},
+			Codex:  CodexTarget{Enabled: true, Path: CodexPath(home), OnlyIfInstalled: true},
+			Hermes: hermesTarget(home),
 			Antigravity: AntigravityTarget{
 				Enabled:         true,
-				Path:            filepath.Join(home, ".gemini", "config", "mcp_config.json"),
-				SettingsPath:    filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"),
+				Path:            AntigravityMCPPath(home),
+				SettingsPath:    AntigravitySettingsPath(home),
 				OnlyIfInstalled: true,
 			},
 			// goose keeps its config under ~/.config/goose and its declarative
@@ -240,13 +237,13 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			// %APPDATA%\Block\goose\config\custom_providers.
 			Goose: GooseTarget{
 				Enabled:         true,
-				Dir:             DefaultGooseProvidersDir(home),
+				Dir:             GooseProvidersDir(home),
 				OnlyIfInstalled: true,
 				Rotation:        "bridge",
 			},
 			DeepAICode: DeepAICodeTarget{
 				Enabled:  true,
-				Path:     filepath.Join(home, ".pi", "agent"),
+				Path:     DeepAICodePath(home),
 				Rotation: "bridge",
 			},
 		},
@@ -307,4 +304,10 @@ func equalFold(a, b string) bool {
 		}
 	}
 	return true
+}
+
+// hermesTarget builds the hermes target from the platform-aware paths.
+func hermesTarget(home string) HermesTarget {
+	configPath, envPath := HermesPaths(home)
+	return HermesTarget{Enabled: true, Path: configPath, EnvPath: envPath, OnlyIfInstalled: true}
 }
