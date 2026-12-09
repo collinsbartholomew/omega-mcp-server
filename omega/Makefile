@@ -116,32 +116,44 @@ crossbuild:
 # dist builds signed-by-checksum release archives for every supported
 # platform (linux/darwin/windows x amd64/arm64), plus latest.json for the
 # self-updater. Output: dist/<version>/
+# dist builds every binary for every supported platform, wraps each platform's
+# set (binaries + LICENSE + README + the deploy units) in one archive, and
+# publishes a checksums.txt so an installation can verify what it downloaded.
+# The updater's manifest still names the daemon archive per platform.
+DIST_BINS := media-mcp api worker auto-services
+DIST_EXTRAS := README.md ../LICENSE
+
 dist:
 	$(RMRF) dist
 	@version="$(VERSION)"; commit="$(COMMIT)"; date="$(BUILD_DATE)"; \
 	for os in linux darwin windows; do \
 	  for arch in amd64 arm64; do \
-	    out="dist/$$version"; name="omega-auto-services_$${version}_$${os}_$${arch}"; \
-	    mkdir -p "$$out"; \
-	    GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 $(GO) build -trimpath \
-	      -ldflags="-s -w -X omega/internal/version.Version=$$version -X omega/internal/version.Commit=$$commit -X omega/internal/version.BuildDate=$$date" \
-	      -o "$$out/$$name" ./cmd/auto-services || exit 1; \
+	    out="dist/$$version"; mkdir -p "$$out"; \
+	    stage="dist/$$version/stage-$$os-$$arch"; mkdir -p "$$stage"; \
+	    for bin in $(DIST_BINS); do \
+	      name="omega-$$bin"; \
+	      GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 $(GO) build -trimpath \
+	        -ldflags="-s -w -X omega/internal/version.Version=$$version -X omega/internal/version.Commit=$$commit -X omega/internal/version.BuildDate=$$date" \
+	        -o "$$stage/$$name" ./cmd/$$bin || exit 1; \
+	      if [ "$$os" = "windows" ]; then mv "$$stage/$$name" "$$stage/$$name.exe"; fi; \
+	    done; \
+	    for extra in $(DIST_EXTRAS); do \
+	      if [ -f "$$extra" ]; then cp "$$extra" "$$stage/"; fi; \
+	    done; \
+	    if [ -d deploy ]; then cp -r deploy "$$stage/deploy"; fi; \
+	    archive="omega_$${version}_$${os}_$${arch}"; \
 	    if [ "$$os" = "windows" ]; then \
-	      mv "$$out/$$name" "$$out/$$name.exe"; \
-	      ( cd "$$out" && $(MAKE) -f "$(CURDIR)/Makefile" --no-print-directory zip-file FILE="$$name.exe" ARCHIVE="$$name.zip" ) || exit 1; \
-	      $(RM) "$$out/$$name.exe"; \
+	      ( cd "$$stage" && python3 -m zipfile -c "../$$archive.zip" ./* ) || exit 1; \
 	    else \
-	      ( cd "$$out" && $(TAR) -czf "$$name.tar.gz" "$$name" ) || exit 1; \
-	      $(RM) "$$out/$$name"; \
+	      ( cd "$$stage" && $(TAR) -czf "../$$archive.tar.gz" ./* ) || exit 1; \
 	    fi; \
+	    $(RM) -r "$$stage"; \
 	  done; \
-	done
+	done; \
+	( cd "dist/$$version" && sha256sum ./*.tar.gz ./*.zip > checksums.txt 2>/dev/null || true ); \
 	$(GO) run ./cmd/release-manifest -dir dist/$(VERSION) -version $(VERSION)
 	@echo "release artifacts:"; ls -1 dist/$(VERSION)
 
-# zip-file creates the archive ARCHIVE from FILE (both relative to the current
-# directory). It prefers the zip binary and falls back to python, which is
-# available on every developer machine and every CI runner.
 zip-file:
 	@set -e; \
 	if command -v zip >/dev/null 2>&1; then \
