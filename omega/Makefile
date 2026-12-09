@@ -157,6 +157,8 @@ setup: $(SETUP_ENTRY)
 # set (binaries + LICENSE + README + the deploy units) in one archive, and
 # publishes a checksums.txt so an installation can verify what it downloaded.
 # The updater's manifest still names the daemon archive per platform.
+DIST      ?= dist
+PKGDIR    ?= dist/packages
 DIST_BINS := media-mcp api worker auto-services
 DIST_EXTRAS := README.md ../LICENSE
 
@@ -211,3 +213,21 @@ audit:
 	$(GO) vet ./...
 	@command -v govulncheck >/dev/null 2>&1 && govulncheck ./... || echo "govulncheck not installed; run: go install golang.org/x/vuln/cmd/govulncheck@latest"
 	$(GO) mod verify
+
+# packages builds the OS packages from the binaries the dist target already
+# produced: a .deb per architecture, an .rpm where rpmbuild is installed, a
+# Homebrew formula, and a checksum manifest. `make packages VERSION=v1.3.4`.
+packages: build
+	@version="$(VERSION)"; \
+	rm -rf $(PKGDIR); mkdir -p $(PKGDIR); \
+	units=""; \
+	for unit in deploy/systemd/*.service deploy/systemd/*.timer; do \
+	  [ -f "$$unit" ] || continue; \
+	  units="$$units $$(basename $$unit)=$$(pwd)/$$unit"; \
+	done; \
+	$(GO) run ./cmd/packager --out $(PKGDIR) \
+	  omega-auto-services=$(BUILDDIR)/omega-auto-services@amd64 \
+	  omega-media-mcp=$(BUILDDIR)/omega-media-mcp@amd64 \
+	  $(if $(filter amd64,$(GOARCH)),,omega-api=$(BUILDDIR)/omega-api@amd64) \
+	  $$units
+	@echo "packages:"; ls -1 $(PKGDIR)

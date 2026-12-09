@@ -11,4 +11,4 @@ ExecStart=%h/.local/bin/omega-auto-services once
 UMask=0077
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=LANG=C.UTF-8
-SyslogIdentifier=omega-model-sync
+SyslogIdentifier=omega-auto-services-sync
