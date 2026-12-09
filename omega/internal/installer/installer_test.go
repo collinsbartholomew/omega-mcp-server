@@ -144,3 +144,41 @@ func TestSystemdUnitSandboxed(t *testing.T) {
 		t.Errorf("unit marks the home read-only, which breaks every client write:\n%s", unit)
 	}
 }
+
+// The periodic sync pass runs with OMEGA_PROBING_ENABLED=true and is the only
+// thing that refreshes the model allowlists. A system unit exports no HOME,
+// so a sync unit without the operator identity cannot even load its settings
+// and exits 2, which freezes every client's model list. Both units must carry
+// the identity.
+func TestSyncUnitCarriesOperatorIdentity(t *testing.T) {
+	plan, err := Install(Options{BinaryPath: "/opt/omega/omega-auto-services", WithTimer: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range plan.Steps {
+		if step.WriteFile == "" || !strings.HasSuffix(step.WriteFile, "-sync.service") {
+			continue
+		}
+		for _, want := range []string{"User=", "Environment=HOME=", "Environment=XDG_CONFIG_HOME=", "ExecStart=/opt/omega/omega-auto-services once"} {
+			if !strings.Contains(step.Content, want) {
+				t.Errorf("sync unit is missing %q:\n%s", want, step.Content)
+			}
+		}
+	}
+	// A user-scope unit already runs as the operator; systemd rejects User=
+	// there, so neither unit may carry it.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	userPlan, err := Install(Options{BinaryPath: "/tmp/omega-auto-services", User: true, WithTimer: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range userPlan.Steps {
+		if step.WriteFile == "" {
+			continue
+		}
+		if strings.Contains(step.Content, "User=") {
+			t.Errorf("user unit carries User=, which systemd rejects:\n%s", step.Content)
+		}
+	}
+}

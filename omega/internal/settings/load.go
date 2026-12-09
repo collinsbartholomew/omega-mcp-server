@@ -17,9 +17,9 @@ import (
 // The decoder rejects unknown fields so a typo in the file fails loudly
 // instead of being silently ignored.
 func Load(path string, lookup func(string) string) (Settings, error) {
-	home := strings.TrimSpace(lookup("HOME"))
-	if home == "" {
-		home, _ = os.UserHomeDir()
+	home, err := ResolveHome(lookup)
+	if err != nil {
+		return Settings{}, err
 	}
 	if path == "" {
 		path = Path(lookup)

@@ -22,15 +22,12 @@ RestartSec=5
 # A system-tied service still belongs to the operator who installed it: the
 # home, the configs and the client files it manages are that user's, so the
 # daemon runs as them and never as root.
-User=%s
-Group=%s
+%s
 # KillSignal/reload keep systemd from treating a normal exit as stopped
 WatchdogSec=0
 UMask=0077
 Environment=OMEGA_PROBING_ENABLED=%s
 SyslogIdentifier=%s
-Environment=HOME=%s
-Environment=XDG_CONFIG_HOME=%s
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 MemoryMax=512M
 MemoryHigh=256M
@@ -63,6 +60,7 @@ Description=Omega model sync (Crush/pi/Zed allowlists)
 [Service]
 Type=oneshot
 ExecStart=%s once
+%s
 UMask=0077
 Environment=OMEGA_PROBING_ENABLED=true
 SyslogIdentifier=%s-sync
@@ -80,9 +78,27 @@ Persistent=true
 WantedBy=timers.target
 `
 
+// unitIdentity binds a unit to the operator who installed it. A system unit
+// starts with an almost empty environment, so without these lines the
+// service cannot find the home directory, the settings file or the client
+// configs it manages, and it exits before doing any work. A user-scope unit
+// already runs as that user with the session environment, and systemd
+// rejects User= there, so both units omit nothing by accident: the block is
+// generated for the scope the install actually uses.
+func unitIdentity(userScope bool, userName, userGroup, userHome string) string {
+	if userScope {
+		return ""
+	}
+	return fmt.Sprintf("User=%s\nGroup=%s\nEnvironment=HOME=%s\nEnvironment=XDG_CONFIG_HOME=%s\n",
+		userName, userGroup, userHome, filepath.Join(userHome, ".config"))
+}
+
 func unitDir(user bool) string {
 	if user {
-		home, _ := os.UserHomeDir()
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			home = os.Getenv("HOME")
+		}
 		return filepath.Join(home, ".config", "systemd", "user")
 	}
 	return "/etc/systemd/system"
@@ -113,7 +129,7 @@ func installPlan(o Options) (Plan, error) {
 	plan.Steps = append(plan.Steps,
 		Step{
 			Description: "systemd service definition", WriteFile: servicePath, Mode: 0o644,
-			Content: fmt.Sprintf(serviceUnit, o.UnitName, o.BinaryPath, userName, userGroup, probing, o.UnitName, userHome, filepath.Join(userHome, ".config"), userHome, userHome, userHome, target),
+			Content: fmt.Sprintf(serviceUnit, o.UnitName, o.BinaryPath, unitIdentity(o.User, userName, userGroup, userHome), probing, o.UnitName, userHome, userHome, userHome, target),
 		},
 		Step{Description: "reload systemd", Command: append([]string{"systemctl"}, append(scope, "daemon-reload")...)},
 		Step{Description: "enable and start the daemon", Command: append([]string{"systemctl"}, append(scope, "enable", "--now", o.UnitName+".service")...)},
@@ -124,7 +140,7 @@ func installPlan(o Options) (Plan, error) {
 		plan.Steps = append(plan.Steps,
 			Step{
 				Description: "model-sync service definition", WriteFile: syncPath, Mode: 0o644,
-				Content: fmt.Sprintf(syncUnit, o.BinaryPath, o.UnitName),
+				Content: fmt.Sprintf(syncUnit, o.BinaryPath, unitIdentity(o.User, userName, userGroup, userHome), o.UnitName),
 			},
 			Step{
 				Description: "model-sync timer definition", WriteFile: timerPath, Mode: 0o644,

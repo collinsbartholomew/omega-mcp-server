@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"omega/internal/settings"
 )
 
 func lookupFrom(values map[string]string) func(string) string {
@@ -313,5 +315,41 @@ func TestLoadConfigEmptyValuesUseDefaults(t *testing.T) {
 func TestLoadConfigRejectsRelativeHome(t *testing.T) {
 	if _, err := loadConfig(lookupFrom(map[string]string{"HOME": "relative/home"})); err == nil {
 		t.Fatal("expected error for relative HOME")
+	}
+}
+
+// A system unit starts with no HOME and Go's own home lookup only reads
+// HOME, so the passwd database is what lets the daemon load its settings
+// under systemd. This is the failure the sync pass hit: exit 2, no refresh.
+func TestLoadConfigWithoutHomeEnv(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", "")
+	lookup := lookupFrom(map[string]string{"OMEGA_SETTINGS_FILE": settingsPath})
+	cfg, err := loadConfig(lookup)
+	if err != nil {
+		t.Fatalf("load config without HOME: %v", err)
+	}
+	if cfg.Interval != 10*time.Minute {
+		t.Errorf("interval = %v, want the 10m default", cfg.Interval)
+	}
+	if cfg.StateDir == "" {
+		t.Error("state dir was not resolved")
+	}
+}
+
+func TestLoadConfigErrorsWhenNoHomeIsKnowable(t *testing.T) {
+	// An OMEGA_SETTINGS_FILE cannot save a run with no home at all: every
+	// state and config path is derived from it.
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if _, err := settings.ResolveHome(func(string) string { return "" }); err == nil {
+		t.Skip("this machine resolves a home without HOME (passwd lookup succeeded)")
+	}
+	if _, err := loadConfig(lookupFrom(map[string]string{"OMEGA_SETTINGS_FILE": "/tmp/settings.json"})); err == nil {
+		t.Error("expected an error when no home can be resolved")
 	}
 }

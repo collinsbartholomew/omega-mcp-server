@@ -382,12 +382,19 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	lock, err := acquireLock(cfg.LockFile)
+	// A second daemon must fail fast: systemd restarts it anyway. The `once`
+	// pass is the periodic sync, and it must wait for an in-flight daemon
+	// sweep or model-list refresh instead of failing the unit, because
+	// probing is its whole job.
+	var lock *fileLock
+	if mode == "once" {
+		lock, err = acquireLockWait(cfg.LockFile, 5*time.Minute)
+	} else {
+		lock, err = acquireLock(cfg.LockFile)
+	}
 	if err != nil {
 		return fmt.Errorf("acquire lock: %w", err)
 	}
-	// The media sweep replaces lock with the lock it reacquired afterwards, so
-	// the exit path must read the variable, not the object it started with.
 	defer func() { lock.Unlock() }()
 
 	writeClientConfigs(cfg, logger)
@@ -416,6 +423,16 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 			logger.Info("no provider needed an update")
 		}
 		return nil
+	}
+
+	// Run mode yields the daemon lock while idle. The periodic sync pass is
+	// the only prober (this daemon runs with probing off) and it takes the
+	// same lock; a daemon that holds the lock for its whole lifetime locks
+	// the sync out for good, so the allowlists stop being refreshed and every
+	// client's model list goes stale. Each pass below reacquires the lock for
+	// the duration of its own writes.
+	if err := lock.Unlock(); err != nil {
+		logger.Warn("could not release the daemon lock", "error", err)
 	}
 
 	logStartup(cfg, logger)
@@ -493,25 +510,37 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 		}
 		// The sweep reads and writes session databases only — never the client
 		// configs a manual write-* command owns — and it serialises against
-		// itself through the sweep slot. Holding the daemon lock across it starved
-		// every operator command for the whole sweep (a full home directory is
-		// hundreds of megabytes), so the lock is released for the duration. Only
-		// the sweep that owns the slot may do that: a sweep that has to wait for
-		// the previous one did not release the lock, so touching it would either
-		// unlock a lock someone else holds or leave the daemon without its lock.
+		// itself through the sweep slot. It holds the daemon lock only for its
+		// own duration: the daemon is idle between passes, and the periodic
+		// sync pass needs the lock then.
 		if !svc.AcquireMediaFix() {
 			return
 		}
 		defer svc.ReleaseMediaFix()
-		if err := releaseAndReacquire(&lock, cfg.LockFile, 30*time.Second, func() {
-			if fixed, err := svc.runMediaFix(ctx, cfg.MediaFix); err != nil {
-				logger.Warn("media-fix failed", "error", err)
-			} else if fixed > 0 {
-				logger.Info("media-fix: stripped images from sessions", "sessions", fixed)
-			}
-		}); err != nil {
-			logger.Error("could not reacquire the daemon lock after the session sweep", "error", err)
+		sweepLock, err := acquireLockWait(cfg.LockFile, 30*time.Second)
+		if err != nil {
+			logger.Error("skipping the session sweep: could not acquire the daemon lock", "error", err)
+			return
 		}
+		defer sweepLock.Unlock()
+		if fixed, err := svc.runMediaFix(ctx, cfg.MediaFix); err != nil {
+			logger.Warn("media-fix failed", "error", err)
+		} else if fixed > 0 {
+			logger.Info("media-fix: stripped images from sessions", "sessions", fixed)
+		}
+	}
+
+	// daemonPass runs one pass of the idle loop under the daemon lock, which
+	// the daemon no longer holds continuously so the sync pass can take it
+	// between sweeps and cycles.
+	daemonPass := func(what string, fn func()) {
+		passLock, err := acquireLockWait(currentCfg.LockFile, 30*time.Second)
+		if err != nil {
+			logger.Warn("skipping pass: could not acquire the daemon lock", "pass", what, "error", err)
+			return
+		}
+		defer passLock.Unlock()
+		fn()
 	}
 
 	if currentCfg.MediaFix.Enabled {
@@ -525,90 +554,100 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 			logger.Info("shutdown requested; allowlists left unchanged")
 			return nil
 		case next := <-reloadC:
-			updated := configFromSettings(next, defaultLookup(), currentCfg.SettingsPath)
-			if err := updated.Validate(); err != nil {
-				logger.Error("reloaded settings rejected; keeping the running configuration", "error", err)
-				continue
-			}
-			nextService, err := NewService(updated, logger)
-			if err != nil {
-				logger.Error("reloaded settings could not be applied", "error", err)
-				continue
-			}
-			currentCfg, currentService = updated, nextService
-			refreshTicker.Reset(currentCfg.ModelListRefreshInterval)
-			cycleTimer.Reset(currentCfg.Interval)
-			mediaFixTicker.Reset(currentCfg.MediaFix.Interval)
-			limitTicker.Reset(limitIntervalOr(currentCfg))
-			if limitsEnabled(currentCfg) {
-				limitC = limitTicker.C
-			} else {
-				limitC = nil
-			}
-			updateTicker.Reset(updateIntervalOr(currentCfg, 6*time.Hour))
-			if updatesEnabled(currentCfg) {
-				updateC = updateTicker.C
-			} else {
-				updateC = nil
-			}
-			refreshC, cycleC = gated(currentCfg)
-			stopBridge()
-			stopBridge = startBridge(ctx, currentCfg, logger)
-			writeClientConfigs(currentCfg, logger)
-			logger.Info("runtime settings applied",
-				"interval", currentCfg.Interval,
-				"model_list_refresh", currentCfg.ModelListRefreshInterval,
-				"concurrency", currentCfg.Concurrency,
-				"max_probe_concurrency", currentCfg.MaxProbeConcurrency,
-				"probing", currentCfg.ProbingEnabled,
-				"media_fix", currentCfg.MediaFix.Enabled,
-				"providers", len(currentCfg.Providers),
-			)
+			daemonPass("settings reload", func() {
+				updated := configFromSettings(next, defaultLookup(), currentCfg.SettingsPath)
+				if err := updated.Validate(); err != nil {
+					logger.Error("reloaded settings rejected; keeping the running configuration", "error", err)
+					return
+				}
+				nextService, err := NewService(updated, logger)
+				if err != nil {
+					logger.Error("reloaded settings could not be applied", "error", err)
+					return
+				}
+				currentCfg, currentService = updated, nextService
+				refreshTicker.Reset(currentCfg.ModelListRefreshInterval)
+				cycleTimer.Reset(currentCfg.Interval)
+				mediaFixTicker.Reset(currentCfg.MediaFix.Interval)
+				limitTicker.Reset(limitIntervalOr(currentCfg))
+				if limitsEnabled(currentCfg) {
+					limitC = limitTicker.C
+				} else {
+					limitC = nil
+				}
+				updateTicker.Reset(updateIntervalOr(currentCfg, 6*time.Hour))
+				if updatesEnabled(currentCfg) {
+					updateC = updateTicker.C
+				} else {
+					updateC = nil
+				}
+				refreshC, cycleC = gated(currentCfg)
+				stopBridge()
+				stopBridge = startBridge(ctx, currentCfg, logger)
+				writeClientConfigs(currentCfg, logger)
+				logger.Info("runtime settings applied",
+					"interval", currentCfg.Interval,
+					"model_list_refresh", currentCfg.ModelListRefreshInterval,
+					"concurrency", currentCfg.Concurrency,
+					"max_probe_concurrency", currentCfg.MaxProbeConcurrency,
+					"probing", currentCfg.ProbingEnabled,
+					"media_fix", currentCfg.MediaFix.Enabled,
+					"providers", len(currentCfg.Providers),
+				)
+			})
 		case <-limitC:
 			// Live limit watcher: re-test limited models/accounts, lift what
 			// recovered, and rewrite the client configs from the new state.
-			currentService.RunLimitRecheck(ctx)
-			writeClientConfigs(currentCfg, logger)
+			daemonPass("limit recheck", func() {
+				currentService.RunLimitRecheck(ctx)
+				writeClientConfigs(currentCfg, logger)
+			})
 		case <-updateC:
 			// Self-update: checked between cycles so a running probe or media
 			// fix is never interrupted; Apply+Reexec happen in this idle state.
-			autoUpdate(ctx, currentCfg, logger)
+			daemonPass("self-update check", func() {
+				autoUpdate(ctx, currentCfg, logger)
+			})
 		case <-refreshC:
 			// Fast path: fetch model list only, register new models immediately
-			currentService.RunModelListRefresh(ctx)
+			daemonPass("model list refresh", func() {
+				currentService.RunModelListRefresh(ctx)
+			})
 		case <-mediaFixTicker.C:
 			if currentCfg.MediaFix.Enabled {
 				go runMediaFix(currentCfg, currentService)
 			}
 		case <-cycleC:
 			// Full cycle: fetch + probe all models, update health + allowlist
-			cycleStart := currentService.now()
-			report := currentService.RunCycle(ctx)
-			if signature := providerSignature(currentCfg); signature != lastProviders {
-				lastProviders = signature
-				logger.Info("provider set changed; rewriting every client config",
-					"providers", len(currentCfg.Providers))
-				writeClientConfigs(currentCfg, logger)
-			} else if anyApplied(report) {
-				// An allowlist that changed mid-cycle (a recovered limit, a new
-				// catalog entry) must reach every client config now, not at the
-				// next restart: the writers are idempotent, so this is cheap.
-				writeClientConfigs(currentCfg, logger)
-			}
-			now := currentService.now()
-			next := cycleStart.Add(currentCfg.Interval)
-			if !next.After(now) {
-				next = now.Add(currentCfg.Interval)
-			}
-			if err := writeStatus(currentCfg, report, &next, now); err != nil {
-				logger.Error("could not write status", "error", err)
-			}
-			logReport(report, logger)
-			if ctx.Err() != nil {
-				logger.Info("shutdown requested during cycle; allowlists left unchanged")
-				return nil
-			}
-			cycleTimer.Reset(time.Until(next))
+			daemonPass("cycle", func() {
+				cycleStart := currentService.now()
+				report := currentService.RunCycle(ctx)
+				if signature := providerSignature(currentCfg); signature != lastProviders {
+					lastProviders = signature
+					logger.Info("provider set changed; rewriting every client config",
+						"providers", len(currentCfg.Providers))
+					writeClientConfigs(currentCfg, logger)
+				} else if anyApplied(report) {
+					// An allowlist that changed mid-cycle (a recovered limit, a new
+					// catalog entry) must reach every client config now, not at the
+					// next restart: the writers are idempotent, so this is cheap.
+					writeClientConfigs(currentCfg, logger)
+				}
+				now := currentService.now()
+				next := cycleStart.Add(currentCfg.Interval)
+				if !next.After(now) {
+					next = now.Add(currentCfg.Interval)
+				}
+				if err := writeStatus(currentCfg, report, &next, now); err != nil {
+					logger.Error("could not write status", "error", err)
+				}
+				logReport(report, logger)
+				if ctx.Err() != nil {
+					logger.Info("shutdown requested during cycle; allowlists left unchanged")
+					return
+				}
+				cycleTimer.Reset(time.Until(next))
+			})
 		}
 	}
 }

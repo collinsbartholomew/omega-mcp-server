@@ -2,7 +2,6 @@ package autosvc
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -270,13 +269,12 @@ func (c *Config) Validate() error {
 // loadConfig builds the runtime configuration from the settings system:
 // defaults, then the settings file, then environment overrides.
 func loadConfig(lookup func(string) string) (Config, error) {
-	home := strings.TrimSpace(lookup("HOME"))
-	if home == "" {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return Config{}, err
-		}
+	// A system unit starts with no HOME, and os.UserHomeDir only reads HOME
+	// back, so the passwd database is what lets the daemon find its settings
+	// under a bare environment.
+	home, err := settings.ResolveHome(lookup)
+	if err != nil {
+		return Config{}, err
 	}
 	if !filepath.IsAbs(home) {
 		return Config{}, fmt.Errorf("HOME must be an absolute path, got %q", home)

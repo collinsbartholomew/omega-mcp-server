@@ -596,9 +596,9 @@ func Path(lookup func(string) string) string {
 	if custom := strings.TrimSpace(lookup("OMEGA_SETTINGS_FILE")); custom != "" {
 		return custom
 	}
-	home := strings.TrimSpace(lookup("HOME"))
-	if home == "" {
-		home, _ = os.UserHomeDir()
+	home, err := ResolveHome(lookup)
+	if err != nil {
+		return ""
 	}
 	base := strings.TrimSpace(lookup("XDG_CONFIG_HOME"))
 	if base == "" {

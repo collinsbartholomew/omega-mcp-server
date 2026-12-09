@@ -16,12 +16,15 @@ import (
 	"runtime"
 )
 
-// userHome is the operator's home directory, resolved the same way the OS does.
+// userHome is the operator's home directory, resolved the same way the OS
+// does. It returns empty when no source knows the home (see ResolveHome for
+// why the passwd fallback matters).
 func userHome() string {
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return home
+	home, err := ResolveHome(os.Getenv)
+	if err != nil {
+		return ""
 	}
-	return os.Getenv("HOME")
+	return home
 }
 
 // appData is the roaming application-data directory on Windows
