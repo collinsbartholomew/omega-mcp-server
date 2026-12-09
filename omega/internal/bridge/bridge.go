@@ -161,7 +161,13 @@ const (
 // nonStreamUpstreamTimeout bounds non-streaming upstream requests. Streaming
 // requests carry no total deadline: they are bounded per-hop by
 // ResponseHeaderTimeout and stay open as long as the upstream streams.
-var nonStreamUpstreamTimeout = 120 * time.Second
+//
+// The bound is generous because the failure it prevents is the expensive kind:
+// a reasoning model can spend minutes on one turn, and a provider queue holds a
+// request while the model warms up. Cutting that short answers a turn the
+// client would have waited for, and the retry the client then performs costs
+// more than the wait did.
+var nonStreamUpstreamTimeout = 300 * time.Second
 
 // upstreamContext applies the request-scoped deadline policy: non-streaming
 // upstream calls get a bounded context, streaming calls inherit the caller's
@@ -184,7 +190,13 @@ func New(cfg Config) *Server {
 		client: &http.Client{Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
 			MaxIdleConns: 200, MaxIdleConnsPerHost: 50, IdleConnTimeout: 90 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+			// A model that thinks before its first byte (or a provider queue
+			// holding the request) exceeds the 30s a cold default allows, and
+			// the failure reaches the client as a 503 on a model that answers
+			// every later turn. The warmup absorbs the cold case; this bound
+			// covers the rest.
+			ResponseHeaderTimeout: 300 * time.Second,
+			ExpectContinueTimeout: 10 * time.Second,
 		}},
 		accounts: map[string][]*accountState{},
 		byID:     map[string]CatalogEntry{},
@@ -279,6 +291,36 @@ func limitScopeFor(status int) limitScope {
 // that should bench something; client errors (other 4xx) must not.
 func rateLimitedStatus(status int) bool {
 	return limitScopeFor(status) != limitNone
+}
+
+// relayWidestRetryAfter makes a relayed provider response carry the longest
+// Retry-After seen across the rotation, not just the one the first account
+// happened to send: a client that backs off should wait for the account that
+// recovers last.
+func relayWidestRetryAfter(resp *http.Response, widest time.Duration) {
+	if resp == nil || widest <= 0 {
+		return
+	}
+	if retryAfterFrom(resp) >= widest {
+		return
+	}
+	resp.Header.Set("Retry-After", strconv.Itoa(retryAfterSeconds(widest)))
+}
+
+// overloadBench is how long an account that answered "service is busy" is
+// stood down. A queue depth clears in seconds, so the account returns to the
+// rotation almost immediately instead of being benched for the whole cooldown
+// while its siblings absorb the traffic.
+const overloadBench = 15 * time.Second
+
+// isOverloadStatus reports whether a status means "the endpoint is busy"
+// rather than "this key may not be used right now".
+func isOverloadStatus(status int) bool {
+	switch status {
+	case http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // sha256Digest returns a comparable digest so token length is not leaked by an
@@ -670,6 +712,10 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 		return nil, "", fmt.Errorf("no eligible account for %s", model)
 	}
 	order := s.order(accounts)
+	// Establish the connection before the turn needs it: a slow model's first
+	// response can outlast a cold connection's patience, and the warmup is
+	// parallel across the accounts that can serve the model.
+	s.warmAccounts(ctx, order, model)
 	const busyRounds = 2
 	var lastErr error
 	var maxRetryAfter time.Duration
@@ -711,6 +757,10 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 			}
 			switch limitScopeFor(resp.StatusCode) {
 			case limitNone:
+				// A turn that reached the provider established the connection,
+				// so the account is warm for this model without a separate
+				// probe being worth its round trip.
+				markWarm(account.account.ID, model)
 				return resp, account.account.ID, nil
 			case limitModel:
 				// The model is not routable on this key. Bench the model on this
@@ -727,8 +777,7 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				}
 				lastErr = fmt.Errorf("provider %s does not serve %s (HTTP %d)", account.account.ID, model, resp.StatusCode)
 				continue
-			}
-			{
+			case limitAccount:
 				after := retryAfterFrom(resp)
 				if after > maxRetryAfter {
 					maxRetryAfter = after
@@ -738,10 +787,30 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				}
 				anyLimited = true
 				accountLimited = true
-				s.noteFailure(account.account.ID, resp.StatusCode, after)
-				s.noteModelFailure(account.account.ID, model, resp.StatusCode, after)
-				s.logger.Warn("bridge rotating after provider limit", "provider", account.account.ID, "status", resp.StatusCode, "retry_after", after.String())
-				_ = resp.Body.Close()
+				// A provider-side overload (503/502/504) is a queue depth, not a
+				// broken key: the account is stood down for seconds, not for the
+				// whole cooldown, so the next request already spreads back to it.
+				// A real limit (429/402/403) benches for its Retry-After or the
+				// configured cooldown.
+				bench := s.cfg.Cooldown
+				if isOverloadStatus(resp.StatusCode) {
+					bench = overloadBench
+					if after > 0 && after < bench {
+						bench = after
+					}
+					s.logger.Warn("bridge rotating after provider overload", "provider", account.account.ID, "status", resp.StatusCode, "stand_down", bench.String())
+				} else {
+					s.logger.Warn("bridge rotating after provider limit", "provider", account.account.ID, "status", resp.StatusCode, "retry_after", after.String())
+				}
+				s.noteFailure(account.account.ID, resp.StatusCode, bench)
+				s.noteModelFailure(account.account.ID, model, resp.StatusCode, bench)
+				// The provider's own answer survives so a caller that must see the
+				// truth (every account busy) is answered with the truth.
+				if lastUnroutable == nil {
+					lastUnroutable = resp
+				} else {
+					_ = resp.Body.Close()
+				}
 				lastErr = fmt.Errorf("provider %s returned HTTP %d", account.account.ID, resp.StatusCode)
 				continue
 			}
@@ -753,12 +822,19 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 		}
 	}
 	if accountLimited {
+		// When every account answered the same way, the client is told what the
+		// provider said: an overload relays the provider's own status and body,
+		// and a quota keeps the 429 with the Retry-After collected here. A
+		// synthetic 429 over a real 503 makes a recoverable overload look like
+		// an exhausted quota.
 		if lastUnroutable != nil {
-			_ = lastUnroutable.Body.Close()
+			relayWidestRetryAfter(lastUnroutable, maxRetryAfter)
+			return lastUnroutable, "", nil
 		}
 		return nil, "", &LimitExhausted{RetryAfter: maxRetryAfter}
 	}
 	if lastUnroutable != nil {
+		relayWidestRetryAfter(lastUnroutable, maxRetryAfter)
 		return lastUnroutable, "", nil
 	}
 	if lastErr == nil {

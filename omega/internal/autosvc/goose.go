@@ -151,8 +151,24 @@ func WriteGooseConfig(cfg Config, logger *slog.Logger) error {
 		}
 		logger.Info("goose provider removed", "path", path)
 	}
-	if account := strings.TrimSpace(cfg.Agents.DefaultAccount); account != "" && containsString(written, account) {
-		if err := writeGooseActive(cfg, target, account, strings.TrimSpace(cfg.Agents.DefaultModel), logger); err != nil {
+	// goose refuses to start a session without an active provider, so a
+	// machine with no default account still gets one: the first account this
+	// pass wrote. Without it a fresh install has provider files goose never
+	// reads.
+	account := strings.TrimSpace(cfg.Agents.DefaultAccount)
+	if !containsString(written, account) {
+		if len(written) > 0 {
+			account = written[0]
+		}
+	}
+	if account != "" {
+		model := strings.TrimSpace(cfg.Agents.DefaultModel)
+		if model == "" {
+			// The same allowlist-derived default the bridge mode uses, in the
+			// account-qualified form a direct provider serves.
+			model = gooseDirectModel(cfg, account)
+		}
+		if err := writeGooseActive(cfg, target, account, model, logger); err != nil {
 			return err
 		}
 	}
@@ -175,11 +191,21 @@ func writeGooseActive(cfg Config, target settings.GooseTarget, account, model st
 	path := gooseConfigPath(target.Dir)
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			logger.Warn("goose config.yaml not found; skipping active provider update", "path", path)
-			return nil
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
-		return err
+		// A machine that has never run goose has no config.yaml, and goose
+		// refuses to start a session without an active provider: create the
+		// minimal document rather than leaving the client unusable. The
+		// extensions block goose itself maintains is left to goose.
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		seed := "active_provider: " + account + "\nproviders:\n  " + account + ":\n    enabled: true\n    configured: true\n"
+		if model != "" {
+			seed += "    model: " + model + "\n"
+		}
+		return atomicWrite(path, []byte(seed), 0o600)
 	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -450,4 +476,18 @@ func familyOfModel(model string) string {
 		return model[:idx]
 	}
 	return ""
+}
+
+// gooseDirectModel picks the active model for a direct-mode account: the
+// allowlist's own primary selection, otherwise its first model. The id carries
+// the account prefix because that is how the per-account entry serves it.
+func gooseDirectModel(cfg Config, account string) string {
+	if large, _ := parseRCSelections(filepath.Join(cfg.ConfigDir, account+"-models.rc")); large != "" {
+		return large
+	}
+	entries, err := parseRCEntries(filepath.Join(cfg.ConfigDir, account+"-models.rc"), account)
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	return account + "/" + entries[0].ID
 }

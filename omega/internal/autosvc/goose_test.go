@@ -180,19 +180,39 @@ func TestWriteGooseActiveProviderPointsConfigAtDefault(t *testing.T) {
 	}
 }
 
-func TestWriteGooseActiveProviderSkippedWithoutDefault(t *testing.T) {
+// goose refuses to start a session without an active provider, so a machine
+// with no configured default still gets one: the first account this pass
+// wrote, with its model from the allowlist. The old behaviour (leave
+// config.yaml untouched) left a fresh install with provider files goose never
+// reads, which is exactly what the conformance harness caught.
+func TestWriteGooseActiveProviderDefaultsToFirstAccount(t *testing.T) {
 	cfg, dir := gooseTestConfig(t)
 	parent := filepath.Dir(dir)
-	original := "active_provider: nvidia\n"
-	if err := os.WriteFile(filepath.Join(parent, "config.yaml"), []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := WriteGooseConfig(cfg, discardLogger()); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	data, _ := os.ReadFile(filepath.Join(parent, "config.yaml"))
-	if string(data) != original {
-		t.Errorf("config.yaml changed without a configured default:\n%s", data)
+	data, err := os.ReadFile(filepath.Join(parent, "config.yaml"))
+	if err != nil {
+		t.Fatalf("config.yaml was not created: %v", err)
+	}
+	var doc struct {
+		ActiveProvider string `yaml:"active_provider"`
+		Providers      map[string]struct {
+			Model string `yaml:"model"`
+		} `yaml:"providers"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("%s: %v", data, err)
+	}
+	if doc.ActiveProvider == "" {
+		t.Fatalf("no active provider:\n%s", data)
+	}
+	entry, ok := doc.Providers[doc.ActiveProvider]
+	if !ok {
+		t.Fatalf("active provider %q has no entry:\n%s", doc.ActiveProvider, data)
+	}
+	if entry.Model == "" {
+		t.Errorf("the active provider has no model:\n%s", data)
 	}
 }
 

@@ -122,7 +122,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		typ, code := responsesErrorForStatus(resp.StatusCode)
-		writeResponsesError(w, resp.StatusCode, upstreamErrorMessage(resp), typ, code, 0)
+		// The provider's own status reaches the client, Retry-After included:
+		// an overload the client can wait out must not read as a dead endpoint.
+		writeResponsesError(w, resp.StatusCode, upstreamErrorMessage(resp), typ, code, retryAfterFrom(resp))
 		return
 	}
 	streaming := call.Stream || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")

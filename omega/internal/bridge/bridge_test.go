@@ -25,9 +25,21 @@ func resetCooldowns() {
 	})
 }
 
+// upstream starts a fake provider. Requests the bridge sends to establish a
+// connection (the warmup pass) are answered without reaching the handler: they
+// are infrastructure, not turns, and a test that counts upstream requests
+// counts turns.
 func upstream(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	server := httptest.NewServer(handler)
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(warmupHeader) != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+			return
+		}
+		handler(w, r)
+	})
+	server := httptest.NewServer(wrapped)
 	t.Cleanup(server.Close)
 	return server
 }

@@ -187,6 +187,11 @@ func (s *Server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		s.noteFailure(accountID, resp.StatusCode, retryAfterHeader(resp))
 		code, message := upstreamErrorCode(resp)
+		// The provider's own status and its Retry-After reach the client: an
+		// overload it can wait out must not read as a dead endpoint.
+		if seconds := retryAfterSeconds(retryAfterFrom(resp)); seconds > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		}
 		writeGeminiError(w, resp.StatusCode, message, code)
 		return
 	}

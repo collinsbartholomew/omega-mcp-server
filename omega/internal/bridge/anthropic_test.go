@@ -14,6 +14,11 @@ import (
 // and not.
 func TestAnthropicMessagesSurface(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(warmupHeader) != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+			return
+		}
 		// The account base URL ends in /v1, so the bridge posts to
 		// /v1/chat/completions.
 		if r.URL.Path != "/v1/chat/completions" {

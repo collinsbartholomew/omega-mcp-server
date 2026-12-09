@@ -223,6 +223,24 @@ func writeCrushrcBridge(cfg Config, target settings.CrushTarget, logger *slog.Lo
 
 	var block strings.Builder
 	block.WriteString(crushBegin + "\n")
+	// The MCP surface is a default: Crush gets the omega server (the model
+	// catalog, chat and limits tools) exactly as Claude and Antigravity do,
+	// unless the operator turned the MCP off entirely.
+	if cfg.MCPEnabled {
+		exe := tokenCommandSelf
+		if resolved, err := os.Executable(); err == nil && resolved != "" {
+			exe = resolved
+		}
+		block.WriteString("mcp add omega \\\n")
+		fmt.Fprintf(&block, "  --command %s \\\n", shellQuote(exe))
+		// --args is repeated once per argument: crush reads each flag's single
+		// value, so a space-separated list is parsed as an unknown flag.
+		block.WriteString("  --args bridge --args mcp \\\n")
+		if cfg.SettingsPath != "" {
+			fmt.Fprintf(&block, "  --env OMEGA_SETTINGS_FILE=%s \\\n", shellQuote(cfg.SettingsPath))
+		}
+		block.WriteString("  --timeout 60\n\n")
+	}
 	base := bridgeBaseURL(cfg)
 	for _, family := range names {
 		if len(byFamily[family]) == 0 {

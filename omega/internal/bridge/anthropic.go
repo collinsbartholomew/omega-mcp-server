@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -450,6 +451,16 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// The provider's own answer is relayed in Anthropic's envelope, with
+		// its Retry-After: an overload Claude Code can wait out must not be
+		// translated into a message that says nothing happened.
+		if seconds := retryAfterSeconds(retryAfterFrom(resp)); seconds > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		}
+		writeAnthropicError(w, anthropicStatus(resp.StatusCode), anthropicErrorType(anthropicStatus(resp.StatusCode)), upstreamErrorMessage(resp))
+		return
+	}
 	messageID := "msg_" + randomToken()
 	streaming := call.Stream || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if streaming {

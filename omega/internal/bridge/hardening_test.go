@@ -732,3 +732,236 @@ func TestLimitsExposesTierPlanAndUsage(t *testing.T) {
 		t.Errorf("limit state = %+v", account)
 	}
 }
+
+// The reported failure: a slow model's first response outlasts a cold
+// connection's patience, and the client sees a 503 "timeout awaiting response
+// headers" on a model that answers every later turn. The warmup establishes
+// the connection in parallel before the turn, so the real request finds a live
+// upstream instead of paying the cold start on the client's clock.
+func TestWarmupProtectsLaterTurnsFromAColdStart(t *testing.T) {
+	resetCooldowns()
+	resetWarms()
+	stateDir := t.TempDir()
+	var requests atomic.Int64
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			// The cold start: a model that thinks before its first byte, or a
+			// provider queue holding the request while the endpoint warms.
+			time.Sleep(2 * time.Second)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	t.Cleanup(slow.Close)
+	s := newBridge(t, stateDir, Account{ID: "warm", Family: "warm", BaseURL: slow.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "warm/m", Family: "warm", Model: "m", Free: true}})
+
+	serve := func(deadline time.Duration) (int, time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
+		defer cancel()
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"warm/m","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+		request.Header.Set("Authorization", "Bearer tok")
+		start := time.Now()
+		s.Handler().ServeHTTP(recorder, request)
+		return recorder.Code, time.Since(start)
+	}
+
+	// The first turn pays the cold start, and the warmup marks the account.
+	if code, elapsed := serve(10 * time.Second); code != http.StatusOK {
+		t.Fatalf("first turn status = %d", code)
+	} else if elapsed < time.Second {
+		t.Errorf("the first turn did not pay the cold start: %s", elapsed)
+	}
+	if at, ok := warmAt("warm", "m"); !ok || time.Since(at) > 5*time.Second {
+		t.Errorf("the account was not marked warm: %v %v", at, ok)
+	}
+
+	// Every later turn is warm: the same request that needed seconds now
+	// answers inside a deadline a client would actually use.
+	if code, elapsed := serve(1500 * time.Millisecond); code != http.StatusOK {
+		t.Fatalf("warm turn status = %d", code)
+	} else if elapsed > 1500*time.Millisecond {
+		t.Errorf("the warm turn was as slow as the cold one: %s", elapsed)
+	}
+}
+
+// A client whose deadline expires during the cold start loses that turn, but
+// the warmup keeps running on its own budget, so the next turn is warm. This
+// is the difference between a one-off slow first turn and the reported
+// failure: a 503 on every turn of a model that works.
+func TestWarmupOutlivesTheClientsDeadline(t *testing.T) {
+	resetCooldowns()
+	resetWarms()
+	stateDir := t.TempDir()
+	var requests atomic.Int64
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			time.Sleep(2 * time.Second)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	t.Cleanup(slow.Close)
+	s := newBridge(t, stateDir, Account{ID: "warm2", Family: "warm2", BaseURL: slow.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "warm2/m", Family: "warm2", Model: "m", Free: true}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"warm2/m","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code == http.StatusOK {
+		t.Skip("the cold start finished before the client deadline; nothing to prove")
+	}
+	// The client is gone; the warmup is not. Wait for it and confirm.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := warmAt("warm2", "m"); ok {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Error("the warmup died with the client's deadline")
+}
+
+// A family whose warmup route does not answer (a Responses-only gateway has no
+// /chat/completions) must not be waited for on every turn.
+func TestWarmupSkipsFamiliesWithoutAWarmupRoute(t *testing.T) {
+	resetWarms()
+	stateDir := t.TempDir()
+	var hits atomic.Int64
+	noChat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The warmup is recognisable by its minimal body; a real turn on the
+		// same route is served normally.
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"hi"`) && strings.Contains(string(body), `"max_tokens":1`) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"no chat route"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	t.Cleanup(noChat.Close)
+	s := newBridge(t, stateDir, Account{ID: "nochat", Family: "nochat", BaseURL: noChat.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "nochat/m", Family: "nochat", Model: "m", Free: true}})
+
+	serve := func() {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"nochat/m","messages":[{"role":"user","content":"hi"}]}`))
+		request.Header.Set("Authorization", "Bearer tok")
+		s.Handler().ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d body = %s", recorder.Code, recorder.Body.String())
+		}
+	}
+	serve()
+	first := hits.Load()
+	serve()
+	if hits.Load() != first {
+		t.Errorf("the unwarmable family was probed again: %d -> %d", first, hits.Load())
+	}
+}
+
+// resetWarms clears the package-global warmup map so tests that run repeatedly
+// or share account ids do not inherit a warm connection.
+func resetWarms() {
+	warmups.Range(func(key, _ any) bool {
+		warmups.Delete(key)
+		return true
+	})
+}
+
+// An overload must not bench an account for the whole cooldown: the queue
+// depth clears in seconds, and the account is back in the rotation on the next
+// request instead of leaving its siblings to absorb the traffic alone.
+func TestOverloadStandsAnAccountDownBriefly(t *testing.T) {
+	resetCooldowns()
+	resetWarms()
+	stateDir := t.TempDir()
+	var used []string
+	var mu sync.Mutex
+	record := func(name string) {
+		mu.Lock()
+		used = append(used, name)
+		mu.Unlock()
+	}
+	busy := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		record("busy")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"Overloaded"}`)
+	})
+	ready := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		record("ready")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	})
+	s := newBridge(t, stateDir,
+		Account{ID: "ov1", Family: "ov", BaseURL: busy.URL, Key: "k1"},
+		Account{ID: "ov2", Family: "ov", BaseURL: ready.URL, Key: "k2"})
+	s.SetCatalog([]CatalogEntry{{ID: "ov/m", Family: "ov", Model: "m", Free: true}})
+
+	serve := func() int {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"ov/m","messages":[{"role":"user","content":"hi"}]}`))
+		request.Header.Set("Authorization", "Bearer tok")
+		s.Handler().ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+	if code := serve(); code != http.StatusOK {
+		t.Fatalf("first turn status = %d: the ready account must serve it", code)
+	}
+	// The busy account is benched, so the second turn uses the ready one.
+	if code := serve(); code != http.StatusOK {
+		t.Fatalf("second turn status = %d", code)
+	}
+	mu.Lock()
+	got := append([]string(nil), used...)
+	mu.Unlock()
+	if !containsString(got, "ready") {
+		t.Fatalf("the ready account never served a turn: %v", got)
+	}
+	// The busy account is stood down, not benched for the cooldown, so it is
+	// back in the rotation within seconds.
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(s.eligible("ov", "m", true)) == 2 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Error("the busy account did not return to the rotation after the stand-down")
+}
+
+// When every account is busy the client is told the provider's own status, not
+// a synthetic 429: an overload is recoverable and a client that retries should
+// see 503, while a quota sees 429 with the Retry-After.
+func TestAllAccountsOverloadedRelaysTheProviderStatus(t *testing.T) {
+	resetCooldowns()
+	resetWarms()
+	stateDir := t.TempDir()
+	busy := upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":"Overloaded","type":"Overloaded"}`)
+	})
+	s := newBridge(t, stateDir, Account{ID: "ovonly", Family: "ovonly", BaseURL: busy.URL, Key: "k"})
+	s.SetCatalog([]CatalogEntry{{ID: "ovonly/m", Family: "ovonly", Model: "m", Free: true}})
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"ovonly/m","messages":[{"role":"user","content":"hi"}]}`))
+	request.Header.Set("Authorization", "Bearer tok")
+	s.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want the provider's 503 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "Overloaded") {
+		t.Errorf("body = %s, want the provider's own answer", recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "7" {
+		t.Errorf("Retry-After = %q, want the provider's 7", got)
+	}
+}
