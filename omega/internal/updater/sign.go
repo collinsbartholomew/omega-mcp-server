@@ -61,9 +61,6 @@ func Sign(privateKey []byte, body []byte) ([]byte, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("private key is %d bytes, want %d", len(privateKey), ed25519.PrivateKeySize)
 	}
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("private key is %d bytes, want %d", len(privateKey), ed25519.PrivateKeySize)
-	}
 	public := ed25519.PrivateKey(privateKey).Public().(ed25519.PublicKey)
 	var out bytes.Buffer
 	out.WriteString(signaturePrefix)
@@ -90,8 +87,9 @@ func VerifyFile(path string, publicKey []byte) error {
 // signature made with a different key fails even when it is well-formed, so a
 // release re-signed by a third party does not pass.
 func VerifySignature(publicKey []byte, body, signature []byte) error {
-	if len(publicKey) != ed25519.PublicKeySize {
-		return fmt.Errorf("public key is %d bytes, want %d", len(publicKey), ed25519.PublicKeySize)
+	key, err := normalizePublicKey(publicKey)
+	if err != nil {
+		return err
 	}
 	if !bytes.HasPrefix(signature, []byte(signaturePrefix)) {
 		return fmt.Errorf("not an omega release signature")
@@ -113,7 +111,7 @@ func VerifySignature(publicKey []byte, body, signature []byte) error {
 	if err != nil {
 		return fmt.Errorf("signature key id is not base64: %w", err)
 	}
-	if !bytes.Equal(wantID, keyID(publicKey)) {
+	if !bytes.Equal(wantID, keyID(key)) {
 		return fmt.Errorf("signature was made with a different key")
 	}
 	sig, err := base64.StdEncoding.DecodeString(sigLine)
@@ -123,7 +121,7 @@ func VerifySignature(publicKey []byte, body, signature []byte) error {
 	if len(sig) != ed25519.SignatureSize {
 		return fmt.Errorf("signature is %d bytes, want %d", len(sig), ed25519.SignatureSize)
 	}
-	if !ed25519.Verify(publicKey, body, sig) {
+	if !ed25519.Verify(key, body, sig) {
 		return fmt.Errorf("signature does not match this file")
 	}
 	return nil
@@ -135,6 +133,23 @@ func keyID(public ed25519.PublicKey) []byte {
 	return sum[:signingKeyIDLen]
 }
 
+// normalizePublicKey accepts a public key in either form it reaches the
+// verifier in: raw key bytes (as GenerateSigningKey returns and the settings
+// decode), or the base64 text `update keygen` prints and an operator saves to a
+// file, which almost always carries a trailing newline. Whitespace is trimmed
+// before deciding, so a key file that ends in "\n" verifies instead of
+// failing with a byte count that looks like a corrupt key.
+func normalizePublicKey(key []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(key)
+	if len(trimmed) == ed25519.PublicKeySize {
+		return trimmed, nil
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(string(trimmed)); err == nil && len(decoded) == ed25519.PublicKeySize {
+		return decoded, nil
+	}
+	return nil, fmt.Errorf("public key is %d bytes, want %d", len(trimmed), ed25519.PublicKeySize)
+}
+
 // LoadSigningKey reads a private key written by `update keygen`.
 func LoadSigningKey(path string) ([]byte, error) {
 	body, err := os.ReadFile(path)
@@ -142,4 +157,18 @@ func LoadSigningKey(path string) ([]byte, error) {
 		return nil, err
 	}
 	return base64.StdEncoding.DecodeString(string(bytes.TrimSpace(body)))
+}
+
+// LoadPublicKey reads a public key file written by `update keygen`: base64
+// text, optionally with a trailing newline.
+func LoadPublicKey(path string) ([]byte, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := normalizePublicKey(body)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return key, nil
 }

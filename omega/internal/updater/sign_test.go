@@ -83,6 +83,57 @@ func TestSignAndVerifyFile(t *testing.T) {
 	}
 }
 
+// A public key saved from `update keygen` output carries a trailing newline.
+// The verifier must accept that file (and the base64 text it holds, and raw key
+// bytes) so an operator pinning the key from a shell redirect does not get
+// "public key is 45 bytes, want 32".
+func TestVerifyFileAcceptsKeyFileWithTrailingNewline(t *testing.T) {
+	public, private, err := GenerateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "omega_v1.4.0_linux_amd64.tar.gz")
+	if err := os.WriteFile(path, []byte("release bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignFile(path, private); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "omega-public.key")
+	if err := os.WriteFile(keyPath, append([]byte(base64Encode(public)), '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadPublicKey(keyPath)
+	if err != nil {
+		t.Fatalf("LoadPublicKey: %v", err)
+	}
+	if err := VerifyFile(path, loaded); err != nil {
+		t.Errorf("verify with the loaded key: %v", err)
+	}
+	// The key file's raw bytes (base64 text plus newline) also verify.
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyFile(path, raw); err != nil {
+		t.Errorf("verify with the raw key file: %v", err)
+	}
+	// A key that is neither 32 bytes nor base64 of 32 bytes is still refused.
+	if err := VerifySignature([]byte("not a key\n"), []byte("release bytes"), mustSign(t, private, []byte("release bytes"))); err == nil {
+		t.Error("a garbage key verified")
+	}
+}
+
+func mustSign(t *testing.T, private, body []byte) []byte {
+	t.Helper()
+	signature, err := Sign(private, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signature
+}
+
 func TestLoadSigningKey(t *testing.T) {
 	public, private, err := GenerateSigningKey()
 	if err != nil {

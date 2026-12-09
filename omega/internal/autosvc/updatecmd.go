@@ -17,9 +17,10 @@ import (
 )
 
 func updateUsage() {
-	fmt.Fprintln(os.Stderr, "usage: omega-auto-services update <check|apply|status|keygen|sign> [--restart]")
+	fmt.Fprintln(os.Stderr, "usage: omega-auto-services update <check|apply|status|keygen|sign|verify> [--restart]")
 	fmt.Fprintln(os.Stderr, "  keygen   print a release signing keypair (public half is pinned in the settings)")
 	fmt.Fprintln(os.Stderr, "  sign     sign a release file with a private key")
+	fmt.Fprintln(os.Stderr, "  verify   check a downloaded file against its .sig with the pinned key")
 	fmt.Fprintln(os.Stderr, "  check    ask the release manifest whether a newer version exists")
 	fmt.Fprintln(os.Stderr, "  apply    download, verify and install the newest release (--restart re-execs now)")
 	fmt.Fprintln(os.Stderr, "  status   show the configured update policy")
@@ -32,8 +33,10 @@ func runUpdateCommand(args []string, cfg Config, logger *slog.Logger) int {
 		return 2
 	}
 	if !cfg.UpdateEnabled || strings.TrimSpace(cfg.UpdateManifestURL) == "" {
-		fmt.Fprintln(os.Stderr, "self-update is disabled; set update.enabled=true and update.manifest_url to a latest.json or GitHub releases endpoint")
-		return 1
+		if args[0] != "verify" {
+			fmt.Fprintln(os.Stderr, "self-update is disabled; set update.enabled=true and update.manifest_url to a latest.json or GitHub releases endpoint")
+			return 1
+		}
 	}
 	client := updater.HTTPClient()
 	switch args[0] {
@@ -41,6 +44,8 @@ func runUpdateCommand(args []string, cfg Config, logger *slog.Logger) int {
 		return runUpdateKeygen(logger)
 	case "sign":
 		return runUpdateSign(args[1:], logger)
+	case "verify":
+		return runUpdateVerify(args[1:], cfg, logger)
 	case "status":
 		out, _ := json.MarshalIndent(map[string]any{
 			"current_version":  version.Version,
@@ -229,6 +234,36 @@ func decodeSigningKey(encoded string) []byte {
 		return nil
 	}
 	return key
+}
+
+// runUpdateVerify checks a downloaded release file against its detached
+// signature. It is deliberately offline: an operator, or CI, can verify an
+// artifact with the pinned key before it is installed anywhere, which is the
+// check a self-update performs in the middle of Apply.
+func runUpdateVerify(args []string, cfg Config, logger *slog.Logger) int {
+	if len(args) < 1 || len(args) > 2 {
+		fmt.Fprintln(os.Stderr, "usage: omega-auto-services update verify <file> [public-key-file]")
+		return 2
+	}
+	key := cfg.UpdatePublicKey
+	if len(args) == 2 {
+		loaded, err := updater.LoadPublicKey(args[1])
+		if err != nil {
+			logger.Error("cannot read the public key", "error", err)
+			return 1
+		}
+		key = loaded
+	}
+	if len(key) == 0 {
+		fmt.Fprintln(os.Stderr, "no pinned public key: pass a public key file or set update.public_key")
+		return 2
+	}
+	if err := updater.VerifyFile(args[0], key); err != nil {
+		logger.Error("signature verification failed", "file", args[0], "error", err)
+		return 1
+	}
+	logger.Info("signature verified", "file", args[0])
+	return 0
 }
 
 // runUpdateKeygen prints a fresh signing keypair: the public half is pinned in
