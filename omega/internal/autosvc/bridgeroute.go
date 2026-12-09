@@ -308,6 +308,13 @@ func exportCredentialsUnix(cfg Config, keys map[string]string, logger *slog.Logg
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	for _, name := range names {
+		// On Windows the per-user environment is the launch surface; on unix the
+		// rc block below is. Both are written so either surface resolves.
+		if err := writeUserEnvVar(name, keys[name]); err != nil {
+			return err
+		}
+	}
 	block := shellExportBegin + "\n"
 	for _, name := range names {
 		block += "export " + name + "=" + shellQuote(keys[name]) + "\n"
