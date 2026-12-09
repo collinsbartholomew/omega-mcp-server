@@ -234,12 +234,17 @@ func writeCrushrcBridge(cfg Config, target settings.CrushTarget, logger *slog.Lo
 		block.WriteString("mcp add omega \\\n")
 		fmt.Fprintf(&block, "  --command %s \\\n", shellQuote(exe))
 		// --args is repeated once per argument: crush reads each flag's single
-		// value, so a space-separated list is parsed as an unknown flag.
+		// value, so a space-separated list is parsed as an unknown flag. Only
+		// the flags crush's parser accepts together are emitted: --env takes one
+		// entry and conflicts with --timeout, so the timeout is left at crush's
+		// own default (which is generous) and --env only names the settings file
+		// when it is not the default location.
 		block.WriteString("  --args bridge --args mcp \\\n")
 		if cfg.SettingsPath != "" {
-			fmt.Fprintf(&block, "  --env OMEGA_SETTINGS_FILE=%s \\\n", shellQuote(cfg.SettingsPath))
+			fmt.Fprintf(&block, "  --env OMEGA_SETTINGS_FILE=%s\n\n", shellQuote(cfg.SettingsPath))
+		} else {
+			block.WriteString("\n")
 		}
-		block.WriteString("  --timeout 60\n\n")
 	}
 	base := bridgeBaseURL(cfg)
 	for _, family := range names {
