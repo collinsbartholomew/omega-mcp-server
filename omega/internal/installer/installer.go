@@ -27,6 +27,11 @@ type Options struct {
 	WithTimer bool
 	// UnitName is the service name (default: omega-auto-services).
 	UnitName string
+	// InstallDir overrides where the binaries are placed (Windows Program
+	// Files by default); every other platform installs the unit only.
+	InstallDir string
+	// Version is recorded in Add/Remove Programs on Windows.
+	Version string
 }
 
 // Step is one filesystem or command action.

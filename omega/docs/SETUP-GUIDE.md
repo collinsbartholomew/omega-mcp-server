@@ -256,3 +256,19 @@ omega-auto-services write-rc          # regenerate allowlists from state
 Troubleshooting, per-client details and the full settings reference live in
 `docs/user/01..09` and `docs/CONTEXT-MANAGEMENT.md`. The mechanical cause of
 the two classic 401s is in section 1: a wrong-family key is the reason.
+### Windows: a setup, not an unpack
+
+The Windows archive carries `omega-setup.exe` alongside the four binaries.
+Double-clicking it shows the administrator prompt a normal application setup
+shows; the elevated setup then copies the binaries into `C:\Program Files\Omega`,
+registers the `omega-auto-services` service with restart-on-failure, creates
+the 30-minute model-sync scheduled task, and adds Omega to Add/Remove
+Programs with a working uninstall entry. Removing it from Add/Remove Programs
+stops and deletes the service and the task and removes the files.
+
+    omega-setup.exe                  # double-click (or run from an elevated shell)
+    omega-setup.exe --dry-run       # print exactly what it would do
+    omega-setup.exe uninstall       # the same flow in reverse
+
+Every other platform is unchanged: `sudo omega-auto-services install` (or
+`--user` for a per-user service).

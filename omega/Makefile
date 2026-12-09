@@ -122,6 +122,9 @@ crossbuild:
 # The updater's manifest still names the daemon archive per platform.
 DIST_BINS := media-mcp api worker auto-services
 DIST_EXTRAS := README.md ../LICENSE
+# The double-clickable Windows setup entry point: the daemon binary, named for
+# what the operator runs it for (it self-elevates and installs the service).
+SETUP_ENTRY := omega-setup.exe
 
 dist:
 	$(RMRF) dist
@@ -137,6 +140,9 @@ dist:
 	        -o "$$stage/$$name" ./cmd/$$bin || exit 1; \
 	      if [ "$$os" = "windows" ]; then mv "$$stage/$$name" "$$stage/$$name.exe"; fi; \
 	    done; \
+	    if [ "$$os" = "windows" ]; then \
+	      cp "$$stage/omega-auto-services.exe" "$$stage/$(SETUP_ENTRY)" || exit 1; \
+	    fi; \
 	    for extra in $(DIST_EXTRAS); do \
 	      if [ -f "$$extra" ]; then cp "$$extra" "$$stage/"; fi; \
 	    done; \

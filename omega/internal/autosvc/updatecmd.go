@@ -149,7 +149,7 @@ func installUsage() {
 // system service needs root/Administrator; the check is explicit so the
 // failure explains itself.
 func runInstallerCommand(command string, args []string, logger *slog.Logger) int {
-	options := installer.Options{WithTimer: true}
+	options := installer.Options{WithTimer: true, Version: version.String()}
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--dry-run":
@@ -174,6 +174,17 @@ func runInstallerCommand(command string, args []string, logger *slog.Logger) int
 	build := installer.Install
 	if command == "uninstall" {
 		build = installer.Uninstall
+	}
+	// On Windows a setup that needs Administrator cannot simply refuse: it
+	// re-executes itself elevated, so a double-clicked installer shows the
+	// UAC prompt a normal application setup shows and this process waits for
+	// the elevated child's verdict.
+	if elevated, err := installer.EnsureElevated(os.Args[1:]); err != nil {
+		logger.Error("could not request administrator rights", "error", err)
+		return 1
+	} else if elevated {
+		logger.Info("waiting for the elevated setup to finish")
+		return 0
 	}
 	plan, err := build(options)
 	if err != nil {
