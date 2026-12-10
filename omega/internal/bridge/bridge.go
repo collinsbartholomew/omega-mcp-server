@@ -1374,7 +1374,12 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// A restart is one stop plus one start, so the stop phase is part of
+		// the downtime an agent feels: the grace is short enough that a
+		// stop+start stays inside the five-second budget even with a slow
+		// disk, and a stream the upstream keeps feeding is cut rather than
+		// holding the whole service up.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			// Shutdown waits for in-flight responses, and a stream the model
