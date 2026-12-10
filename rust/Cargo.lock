@@ -255,10 +255,23 @@ version = "0.1.0"
 [[package]]
 name = "omega-autosvc"
 version = "0.1.0"
+dependencies = [
+ "omega-fslock",
+ "omega-fsx",
+ "omega-logging",
+ "omega-settings",
+ "omega-updater",
+ "omega-version",
+ "tempfile",
+]
 
 [[package]]
 name = "omega-bridge"
 version = "0.1.0"
+dependencies = [
+ "omega-logging",
+ "omega-settings",
+]
 
 [[package]]
 name = "omega-circuit"
@@ -286,6 +299,10 @@ dependencies = [
 [[package]]
 name = "omega-cmd-release-manifest"
 version = "0.1.0"
+dependencies = [
+ "omega-packaging",
+ "omega-updater",
+]
 
 [[package]]
 name = "omega-cmd-setup"
@@ -350,6 +367,9 @@ version = "0.1.0"
 [[package]]
 name = "omega-memory"
 version = "0.1.0"
+dependencies = [
+ "omega-fslock",
+]
 
 [[package]]
 name = "omega-metrics"

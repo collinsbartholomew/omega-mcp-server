@@ -9,3 +9,8 @@ license.workspace = true
 [lib]
 name = "omega_memory"
 path = "src/lib.rs"
+
+[dependencies]
+# Go: `omega/internal/fslock` — the per-session cross-process ledger lock.
+# Workspace path dependency, not crates.io: this crate stays std-only.
+omega-fslock = { path = "../omega-fslock" }

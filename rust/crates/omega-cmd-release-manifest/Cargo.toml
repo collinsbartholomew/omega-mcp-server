@@ -9,3 +9,7 @@ license.workspace = true
 [[bin]]
 name = "release-manifest"
 path = "src/main.rs"
+
+[dependencies]
+omega-packaging = { path = "../omega-packaging" }
+omega-updater = { path = "../omega-updater" }

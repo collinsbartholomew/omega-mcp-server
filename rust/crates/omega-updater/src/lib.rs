@@ -12,7 +12,7 @@
 //! - `internal/updater/replace_windows.go` → `replace.rs` (`#[cfg(windows)]`)
 
 mod apply;
-mod manifest;
+pub mod manifest;
 mod platform;
 mod reexec;
 mod replace;
@@ -22,7 +22,7 @@ mod verify;
 // Re-export public API with Rust-idiomatic names
 pub use apply::apply;
 pub use manifest::require_https;
-pub use manifest::{Manifest, Update, compare_versions, fetch_manifest};
+pub use manifest::{Artifact, Manifest, Update, compare_versions, fetch_manifest};
 pub use platform::platform_name;
 pub use reexec::reexec;
 pub use sign::{
