@@ -70,7 +70,11 @@ fn getenv(key: &str) -> String {
 /// Returns the trimmed value when it is set, or `None`.
 fn non_empty(value: String) -> Option<String> {
     let trimmed = value.trim().to_string();
-    if trimmed.is_empty() { None } else { Some(trimmed) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 #[cfg(all(test, unix))]

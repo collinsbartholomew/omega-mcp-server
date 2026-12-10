@@ -264,6 +264,30 @@ pub fn deepai_code_path(home: &str) -> String {
     join(&[&base, ".pi", "agent"])
 }
 
+/// Returns the settings file location: `OMEGA_SETTINGS_FILE`, else
+/// `<config home>/omega/settings.json`.
+///
+/// Ported from `omega/internal/settings/settings.go` (`Path`). It lives in
+/// this module because the Go file that declares it (`settings.go`) is the
+/// same file that declares the `Settings` struct; the path resolution it
+/// needs is the one `paths.go` owns.
+pub fn settings_path(lookup: &dyn Fn(&str) -> String) -> String {
+    let custom = lookup("OMEGA_SETTINGS_FILE").trim().to_string();
+    if !custom.is_empty() {
+        return custom;
+    }
+    let Ok(home) = resolve_home(lookup) else {
+        return String::new();
+    };
+    let base = lookup("XDG_CONFIG_HOME").trim().to_string();
+    let base = if base.is_empty() {
+        join(&[&home, ".config"])
+    } else {
+        base
+    };
+    join(&[&base, "omega", "settings.json"])
+}
+
 /// The passwd-derived home, used by the platform helpers that need it.
 pub(crate) fn passwd_home_public() -> String {
     passwd_home()
@@ -275,7 +299,10 @@ mod tests {
 
     #[test]
     fn joins_like_filepath() {
-        assert_eq!(join(&["/home/omega", ".config", "crush", "crushrc"]), "/home/omega/.config/crush/crushrc");
+        assert_eq!(
+            join(&["/home/omega", ".config", "crush", "crushrc"]),
+            "/home/omega/.config/crush/crushrc"
+        );
         assert_eq!(join(&["/tmp", "custom", "crushrc"]), "/tmp/custom/crushrc");
         assert_eq!(join(&["", "a", "", "b"]), "a/b");
     }

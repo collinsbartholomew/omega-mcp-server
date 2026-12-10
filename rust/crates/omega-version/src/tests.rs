@@ -71,7 +71,11 @@ fn platform_is_go_os_and_go_arch() {
     assert_eq!(platform(), expected);
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    assert_eq!(platform(), "linux-amd64", "the Go release spelling for this host");
+    assert_eq!(
+        platform(),
+        "linux-amd64",
+        "the Go release spelling for this host"
+    );
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     assert_eq!(platform(), "darwin-arm64");
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

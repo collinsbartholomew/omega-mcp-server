@@ -22,11 +22,6 @@ pub(crate) fn replace_impl(src: &Path, dst: &Path) -> io::Result<()> {
 pub(crate) fn link_error(src: &Path, dst: &Path, err: io::Error) -> io::Error {
     io::Error::new(
         err.kind(),
-        format!(
-            "rename {} {}: {}",
-            src.display(),
-            dst.display(),
-            err
-        ),
+        format!("rename {} {}: {}", src.display(), dst.display(), err),
     )
 }

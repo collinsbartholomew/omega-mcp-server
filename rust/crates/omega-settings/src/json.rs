@@ -112,8 +112,12 @@ impl std::error::Error for ParseError {}
 /// position because `json.Unmarshal` is what the loader uses for the raw
 /// map).
 pub fn parse(data: &[u8]) -> Result<Json, ParseError> {
-    let text = std::str::from_utf8(data).map_err(|_| ParseError("invalid character in JSON text".to_string()))?;
-    let mut parser = Parser { chars: text.as_bytes(), pos: 0 };
+    let text = std::str::from_utf8(data)
+        .map_err(|_| ParseError("invalid character in JSON text".to_string()))?;
+    let mut parser = Parser {
+        chars: text.as_bytes(),
+        pos: 0,
+    };
     parser.skip_ws();
     let value = parser.parse_value()?;
     parser.skip_ws();
@@ -270,9 +274,11 @@ impl<'a> Parser<'a> {
 
     /// Decodes the bytes into a string, replacing invalid UTF-8 with the
     /// Unicode replacement character the way Go's `encoding/json` does.
-    fn decode_bytes(bytes: Vec<u8>) -> String {
-        String::from_utf8(bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned())
+    fn decode_bytes(bytes: &[u8]) -> String {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+        }
     }
 
     fn parse_string(&mut self) -> Result<String, ParseError> {
@@ -284,7 +290,7 @@ impl<'a> Parser<'a> {
                 None => return Err(self.error("unterminated string")),
             };
             match byte {
-                b'"' => return Ok(Self::decode_bytes(out)),
+                b'"' => return Ok(Self::decode_bytes(&out)),
                 b'\\' => {
                     let escape = match self.bump() {
                         Some(byte) => byte,
@@ -313,8 +319,9 @@ impl<'a> Parser<'a> {
                                     if !(0xDC00..0xE000).contains(&low) {
                                         return Err(self.error("invalid low surrogate"));
                                     }
-                                    let combined =
-                                        0x10000 + ((code as u32) - 0xD800) * 0x400 + ((low as u32) - 0xDC00);
+                                    let combined = 0x10000
+                                        + ((code as u32) - 0xD800) * 0x400
+                                        + ((low as u32) - 0xDC00);
                                     let ch = char::from_u32(combined)
                                         .ok_or_else(|| self.error("invalid surrogate pair"))?;
                                     let mut buffer = [0u8; 4];
@@ -547,7 +554,11 @@ where
 
 /// Converts a `BTreeMap` of strings into a JSON object with sorted keys.
 pub fn object_from_map(map: &BTreeMap<String, String>) -> Json {
-    Json::Object(map.iter().map(|(k, v)| (k.clone(), Json::String(v.clone()))).collect())
+    Json::Object(
+        map.iter()
+            .map(|(k, v)| (k.clone(), Json::String(v.clone())))
+            .collect(),
+    )
 }
 
 /// Quotes a string the way Go's `strconv.Quote` does, which is what

@@ -652,3 +652,696 @@ impl Bridge {
         self.models.clone()
     }
 }
+/// Builds the JSON document of a settings value, field for field, in the
+/// Go declaration order.
+///
+/// Ported from `omega/internal/settings/settings.go` (the struct tags) and
+/// `omega/internal/settings/load.go` (`Save`), where `json.MarshalIndent(doc,
+/// "", "  ")` writes that order with the `omitempty` rules applied.
+impl Settings {
+    /// Returns the JSON document for these settings.
+    pub fn to_json(&self) -> Json {
+        json::object(vec![
+            ("autoservices".into(), self.auto_services.to_json()),
+            ("media_fix".into(), self.media_fix.to_json()),
+            ("providers".into(), self.providers.to_json()),
+            ("feed".into(), self.feed.to_json()),
+            ("logging".into(), self.logging.to_json()),
+            ("server".into(), self.server.to_json()),
+            ("database".into(), self.database.to_json()),
+            ("storage".into(), self.storage.to_json()),
+            ("nvidia".into(), self.nvidia.to_json()),
+            ("mcp".into(), self.mcp.to_json()),
+            ("job".into(), self.job.to_json()),
+            ("update".into(), self.update.to_json()),
+            ("bridge".into(), self.bridge.to_json()),
+            ("limits".into(), self.limits.to_json()),
+            ("memory".into(), self.memory.to_json()),
+            ("clients".into(), self.clients.to_json()),
+            ("agents".into(), self.agents.to_json()),
+        ])
+    }
+}
+
+/// Builds the JSON document for a value, honouring the `omitempty` rules
+/// the Go struct tags declare.
+trait SettingsJson {
+    /// Returns the JSON object for this section.
+    fn to_json(&self) -> Json;
+}
+
+/// A string field: always present unless the tag says `omitempty`.
+fn str_field(key: &str, value: &str, omitempty: bool) -> Option<(String, Json)> {
+    if omitempty && value.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), Json::String(value.to_string())))
+}
+
+/// An integer field: always present unless the tag says `omitempty`.
+fn int_field(key: &str, value: i64, omitempty: bool) -> Option<(String, Json)> {
+    if omitempty && value == 0 {
+        return None;
+    }
+    Some((key.to_string(), Json::Number(value.to_string())))
+}
+
+/// A bool field: always present unless the tag says `omitempty`.
+fn bool_field(key: &str, value: bool, omitempty: bool) -> Option<(String, Json)> {
+    if omitempty && !value {
+        return None;
+    }
+    Some((key.to_string(), Json::Bool(value)))
+}
+
+/// A string-list field: always present unless the tag says `omitempty`.
+fn vec_field(key: &str, value: &[String], omitempty: bool) -> Option<(String, Json)> {
+    if omitempty && value.is_empty() {
+        return None;
+    }
+    Some((
+        key.to_string(),
+        Json::Array(value.iter().map(|v| Json::String(v.clone())).collect()),
+    ))
+}
+
+/// A nested section, always present (structs are not `omitempty` in the Go
+/// tags of this package).
+fn sub_field(key: &str, value: &impl SettingsJson) -> Option<(String, Json)> {
+    Some((key.to_string(), value.to_json()))
+}
+
+/// A `Duration` field, marshalled as a quoted Go duration string.
+fn duration_field(key: &str, value: Duration) -> Option<(String, Json)> {
+    Some((key.to_string(), Json::String(value.to_string())))
+}
+
+/// A `Size` field, marshalled as a bare integer (`"0"` for zero).
+fn size_field(key: &str, value: Size) -> Option<(String, Json)> {
+    Some((key.to_string(), Json::Number(value.marshal_json())))
+}
+
+/// The string-map field of the providers section.
+fn accounts_field(accounts: &BTreeMap<String, String>) -> Option<(String, Json)> {
+    if accounts.is_empty() {
+        return None;
+    }
+    Some(("accounts".to_string(), json::object_from_map(accounts)))
+}
+
+impl SettingsJson for Agents {
+    fn to_json(&self) -> Json {
+        let mut entries: Vec<(String, Json)> = Vec::new();
+        if let Some(entry) = str_field("default_account", &self.default_account, true) {
+            entries.push(entry);
+        }
+        if let Some(entry) = str_field("default_model", &self.default_model, true) {
+            entries.push(entry);
+        }
+        if !self.persistent.is_empty() {
+            entries.push((
+                "persistent".to_string(),
+                Json::Array(self.persistent.iter().map(SettingsJson::to_json).collect()),
+            ));
+        }
+        json::object(entries)
+    }
+}
+
+impl SettingsJson for PersistentAgent {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("name", &self.name, false),
+                str_field("purpose", &self.purpose, true),
+                str_field("account", &self.account, true),
+                str_field("model", &self.model, false),
+                str_field("tier", &self.tier, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Clients {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                sub_field("crush", &self.crush),
+                sub_field("codex", &self.codex),
+                sub_field("hermes", &self.hermes),
+                sub_field("antigravity", &self.antigravity),
+                sub_field("goose", &self.goose),
+                sub_field("claude", &self.claude),
+                sub_field("deepai_code", &self.deepai_code),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for ClaudeTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                str_field("base_url", &self.base_url, false),
+                bool_field("mcp", self.mcp, false),
+                bool_field("only_if_installed", self.only_if_installed, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for DeepAICodeTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for CrushTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                duration_field("request_timeout", self.request_timeout),
+                bool_field("only_if_installed", self.only_if_installed, false),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for CodexTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                vec_field("chatgpt_accounts", &self.chatgpt_accounts, true),
+                str_field("base_url", &self.base_url, true),
+                str_field("reasoning_effort", &self.reasoning_effort, true),
+                str_field("model", &self.model, false),
+                bool_field("only_if_installed", self.only_if_installed, false),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for GooseTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("dir", &self.dir, false),
+                bool_field("only_if_installed", self.only_if_installed, false),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for HermesTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                str_field("env_path", &self.env_path, false),
+                str_field("model", &self.model, false),
+                bool_field("only_if_installed", self.only_if_installed, false),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for AntigravityTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                str_field("gemini_base_url", &self.gemini_base_url, true),
+                str_field("settings_path", &self.settings_path, true),
+                str_field("model", &self.model, false),
+                bool_field("only_if_installed", self.only_if_installed, false),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for ClientTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                bool_field("only_if_installed", self.only_if_installed, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Memory {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("dir", &self.dir, true),
+                bool_field("redact", self.redact, false),
+                sub_field("compaction", &self.compaction),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for MemoryCompaction {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                int_field("after_turns", self.after_turns, false),
+                int_field("token_budget_pct", self.token_budget_pct, false),
+                int_field("token_budget_tokens", self.token_budget_tokens, false),
+                int_field("keep_turns", self.keep_turns, false),
+                int_field("tool_output_cap_bytes", self.tool_output_cap_bytes, false),
+                str_field("strategy", &self.strategy, false),
+                str_field("model", &self.model, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Limits {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                duration_field("monitor_interval", self.monitor_interval),
+                duration_field("model_cooldown", self.model_cooldown),
+                duration_field("account_cooldown", self.account_cooldown),
+                bool_field("honor_retry_after", self.honor_retry_after, false),
+                bool_field("drop_limited_models", self.drop_limited_models, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Bridge {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("bind", &self.bind, false),
+                int_field("port", self.port, false),
+                str_field("auth_token", &self.auth_token, false),
+                bool_field("allow_anonymous", self.allow_anonymous, false),
+                str_field("rotation", &self.rotation, false),
+                duration_field("cooldown", self.cooldown),
+                str_field("models", &self.models, false),
+                sub_field("mcp", &self.mcp),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for MCPBridge {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("transport", &self.transport, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Update {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("manifest_url", &self.manifest_url, false),
+                duration_field("check_interval", self.check_interval),
+                bool_field("auto_apply", self.auto_apply, false),
+                bool_field("allow_prerelease", self.allow_prerelease, false),
+                bool_field("require_checksum", self.require_checksum, false),
+                str_field("public_key", &self.public_key, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for AutoServices {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("probing_enabled", self.probing_enabled, false),
+                str_field("base_url", &self.base_url, false),
+                duration_field("interval", self.interval),
+                duration_field(
+                    "model_list_refresh_interval",
+                    self.model_list_refresh_interval,
+                ),
+                duration_field("probe_timeout", self.probe_timeout),
+                duration_field("provider_timeout", self.provider_timeout),
+                duration_field("full_rerun_interval", self.full_rerun_interval),
+                duration_field("models_timeout", self.models_timeout),
+                duration_field("media_probe_timeout", self.media_probe_timeout),
+                int_field("concurrency", self.concurrency, false),
+                int_field("max_probe_concurrency", self.max_probe_concurrency, false),
+                duration_field("healthy_recheck_interval", self.healthy_recheck_interval),
+                duration_field("media_recheck_interval", self.media_recheck_interval),
+                duration_field("overload_cooldown", self.overload_cooldown),
+                str_field("config_dir", &self.config_dir, false),
+                str_field("state_dir", &self.state_dir, false),
+                sub_field("goose", &self.goose),
+                sub_field("zed", &self.zed),
+                duration_field("reload_interval", self.reload_interval),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Client {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                str_field("path", &self.path, false),
+                str_field("base_url", &self.base_url, true),
+                str_field("rotation", &self.rotation, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Goose {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("config_dir", &self.config_dir, false),
+                str_field("provider_name", &self.provider_name, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for MediaFix {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("sanitize_controls", self.sanitize_controls, false),
+                bool_field("enabled", self.enabled, false),
+                int_field("keep", self.keep, false),
+                int_field("threshold", self.threshold, false),
+                duration_field("interval", self.interval),
+                size_field("max_db_bytes", self.max_db_bytes),
+                int_field(
+                    "max_control_rows_per_sweep",
+                    self.max_control_rows_per_sweep,
+                    true,
+                ),
+                vec_field("db_roots", &self.db_roots, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Providers {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("keys_file", &self.keys_file, false),
+                int_field("max_accounts", self.max_accounts, false),
+                str_field("models", &self.models, false),
+                duration_field("tier_recheck_interval", self.tier_recheck_interval),
+                accounts_field(&self.accounts),
+                Some((
+                    "families".to_string(),
+                    Json::Array(self.families.iter().map(SettingsJson::to_json).collect()),
+                )),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Family {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("prefix", &self.prefix, false),
+                str_field("display_name", &self.display_name, false),
+                str_field("key_prefix", &self.key_prefix, false),
+                str_field("base_url", &self.base_url, false),
+                str_field("client_base_url", &self.client_base_url, false),
+                bool_field("free_only", self.free_only, false),
+                int_field("default_max_tokens", self.default_max_tokens, false),
+                str_field("primary", &self.primary, true),
+                str_field("small", &self.small, true),
+                bool_field("enabled", self.enabled, false),
+                str_field("legacy_glob", &self.legacy_glob, true),
+                bool_field("bare_first_id", self.bare_first_id, true),
+                bool_field("use_global_base_url", self.use_global_base_url, true),
+                str_field("reasoning_effort", &self.reasoning_effort, true),
+                str_field("tier_url", &self.tier_url, true),
+                bool_field("free_suffix", self.free_suffix, true),
+                bool_field("has_pricing", self.has_pricing, true),
+                str_field("wire_api", &self.wire_api, true),
+                str_field("models", &self.models, true),
+                bool_field("free_models_field", self.free_models_field, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Feed {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                bool_field("enabled", self.enabled, false),
+                int_field("port", self.port, false),
+                str_field("base_url", &self.base_url, false),
+                str_field("auth_token", &self.auth_token, false),
+                duration_field("read_timeout", self.read_timeout),
+                duration_field("write_timeout", self.write_timeout),
+                vec_field("cors_origins", &self.cors_origins, true),
+                int_field("rate_limit_rps", self.rate_limit_rps, false),
+                int_field("rate_limit_burst", self.rate_burst, false),
+                int_field("rate_limit_max_ips", self.max_ips, false),
+                sub_field("key_pool", &self.key_pool),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for KeyPool {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                duration_field("cooldown", self.cooldown),
+                int_field("max_failures", self.max_failures, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Logging {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("level", &self.level, false),
+                str_field("output", &self.output, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Server {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("host", &self.host, false),
+                int_field("port", self.port, false),
+                duration_field("read_timeout", self.read_timeout),
+                duration_field("write_timeout", self.write_timeout),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Database {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("host", &self.host, false),
+                int_field("port", self.port, false),
+                str_field("user", &self.user, false),
+                str_field("password", &self.password, false),
+                str_field("name", &self.name, false),
+                str_field("ssl_mode", &self.ssl_mode, false),
+                int_field("max_conns", self.max_conns, false),
+                int_field("max_idle_conns", self.max_idle_conns, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Storage {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("endpoint", &self.endpoint, false),
+                str_field("access_key", &self.access_key, false),
+                str_field("secret_key", &self.secret_key, false),
+                str_field("bucket", &self.bucket, false),
+                str_field("region", &self.region, false),
+                bool_field("use_ssl", self.use_ssl, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for NVIDIA {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("api_key", &self.api_key, false),
+                str_field("base_url", &self.base_url, false),
+                duration_field("timeout", self.timeout),
+                int_field("max_retries", self.max_retries, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for MCP {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("name", &self.name, false),
+                str_field("version", &self.version, false),
+                str_field("transport", &self.transport, false),
+                bool_field("enabled", self.enabled, false),
+                int_field("tool_output_cap", self.tool_output_cap, false),
+                vec_field("models", &self.models, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
+impl SettingsJson for Job {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                int_field("worker_count", self.worker_count, false),
+                int_field("queue_size", self.queue_size, false),
+                int_field("max_retries", self.max_retries, false),
+                duration_field("retry_delay", self.retry_delay),
+                duration_field("timeout", self.timeout),
+                int_field("concurrency_limit", self.concurrency_limit, false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}

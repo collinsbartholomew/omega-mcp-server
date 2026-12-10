@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use crate::json;
+
 /// Nanoseconds per unit, mirroring Go's `time` package constants.
 const NANOSECOND: i64 = 1;
 const MICROSECOND: i64 = 1_000;
@@ -28,6 +30,11 @@ impl Duration {
     /// Returns the duration in nanoseconds, the way `time.Duration(d)` does.
     pub fn nanos(&self) -> i64 {
         self.0
+    }
+
+    /// Formats the duration the way Go's `time.Duration.String()` does.
+    pub fn to_go_string(&self) -> String {
+        format_go_duration(self.0)
     }
 
     /// Returns the duration in seconds as a float, which is what the Go
@@ -83,7 +90,7 @@ pub fn format_go_duration(nanos: i64) -> String {
         }
     } else {
         let total_seconds = (value / SECOND as u128) as u64;
-        let (whole, fraction) = format_fraction((value % SECOND as u128) as u64, 9);
+        let (_, fraction) = format_fraction((value % SECOND as u128) as u64, 9);
         let seconds = total_seconds % 60;
         let minutes_total = total_seconds / 60;
         let minutes = minutes_total % 60;
@@ -166,7 +173,7 @@ pub fn parse_go_duration(text: &str) -> Result<i64, String> {
                 return Err(format!(
                     "time: unknown unit \"{}\" in duration \"{}\"",
                     unit, text
-                ))
+                ));
             }
         };
         // Go scales the integer part first and guards the overflow, then
@@ -325,7 +332,10 @@ mod tests {
         assert_eq!(format_go_duration(1 * MINUTE), "1m0s");
         assert_eq!(format_go_duration(59 * SECOND), "59s");
         assert_eq!(format_go_duration(SECOND + 500 * MILLISECOND), "1.5s");
-        assert_eq!(format_go_duration(MICROSECOND + MICROSECOND / 2), "1.5\u{b5}s");
+        assert_eq!(
+            format_go_duration(MICROSECOND + MICROSECOND / 2),
+            "1.5\u{b5}s"
+        );
         assert_eq!(format_go_duration(MILLISECOND + MILLISECOND / 4), "1.25ms");
         assert_eq!(format_go_duration(500 * NANOSECOND), "500ns");
         assert_eq!(format_go_duration(-5 * MINUTE), "-5m0s");
@@ -351,7 +361,10 @@ mod tests {
     fn unmarshals_duration_and_size() {
         let parsed = unmarshal_duration("\"1h30m\"").unwrap();
         assert_eq!(parsed, Some(Duration(90 * MINUTE)));
-        assert_eq!(unmarshal_duration("600").unwrap(), Some(Duration(10 * MINUTE)));
+        assert_eq!(
+            unmarshal_duration("600").unwrap(),
+            Some(Duration(10 * MINUTE))
+        );
         assert_eq!(unmarshal_duration("null").unwrap(), None);
         assert_eq!(unmarshal_duration("\"\"").unwrap(), None);
         assert!(unmarshal_duration("\"nonsense\"").is_err());

@@ -10,7 +10,8 @@
 use std::env;
 
 /// The error returned when no source knows the home directory.
-pub const NO_HOME_ERROR: &str = "$HOME is not defined and the passwd database has no home for this user";
+pub const NO_HOME_ERROR: &str =
+    "$HOME is not defined and the passwd database has no home for this user";
 
 /// Returns the home directory for the given environment lookup, in order of
 /// preference: the `HOME` variable, `USERPROFILE` (which on Windows does
@@ -35,7 +36,11 @@ pub fn resolve_home(lookup: &dyn Fn(&str) -> String) -> Result<String, String> {
 /// Returns the trimmed value when it is not empty, or `None`.
 fn non_empty(value: String) -> Option<String> {
     let trimmed = value.trim().to_string();
-    if trimmed.is_empty() { None } else { Some(trimmed) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 /// Asks the account database directly. The Go implementation calls
@@ -75,8 +80,14 @@ pub fn passwd_home() -> String {
 mod tests {
     use super::*;
 
-    fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> String + '_ {
-        move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()).unwrap_or_default()
+    fn lookup_from<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> String + 'a {
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+                .unwrap_or_default()
+        }
     }
 
     #[test]
