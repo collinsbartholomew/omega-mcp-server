@@ -447,15 +447,24 @@ func fixSession(ctx context.Context, dbPath, sessionID string, keep int) (int, i
 func findCrushDBs(extraRoots []string) ([]string, error) {
 	seen := make(map[string]struct{})
 	var dbs []string
+	var firstErr error
 
 	add := func(p string) {
 		if _, ok := seen[p]; ok {
 			return
 		}
-		if st, err := os.Stat(p); err == nil && !st.IsDir() && strings.HasSuffix(p, "crush.db") {
-			seen[p] = struct{}{}
-			dbs = append(dbs, p)
+		st, err := os.Stat(p)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return
 		}
+		if st.IsDir() || !strings.HasSuffix(p, "crush.db") {
+			return
+		}
+		seen[p] = struct{}{}
+		dbs = append(dbs, p)
 	}
 
 	home, _ := os.UserHomeDir()
@@ -478,7 +487,7 @@ func findCrushDBs(extraRoots []string) ([]string, error) {
 	}
 
 	sort.Strings(dbs)
-	return dbs, nil
+	return dbs, firstErr
 }
 
 // crushDBWalkBudget bounds one discovery walk. A walk that runs out of budget
@@ -688,7 +697,7 @@ func (c *discoveryCache) get(extraRoots []string) ([]string, error) {
 	rootsKey := strings.Join(extraRoots, "\x00")
 	c.mu.RLock()
 	if time.Now().Before(c.expires) && len(c.dbs) > 0 && c.roots == rootsKey {
-		dbs := c.dbs
+		dbs := append([]string{}, c.dbs...)
 		c.mu.RUnlock()
 		return dbs, nil
 	}
@@ -698,7 +707,8 @@ func (c *discoveryCache) get(extraRoots []string) ([]string, error) {
 	defer c.mu.Unlock()
 	// Double-check after acquiring write lock
 	if time.Now().Before(c.expires) && len(c.dbs) > 0 && c.roots == rootsKey {
-		return c.dbs, nil
+		dbs := append([]string{}, c.dbs...)
+		return dbs, nil
 	}
 	found, err := findCrushDBs(extraRoots)
 	if err != nil {
@@ -707,7 +717,8 @@ func (c *discoveryCache) get(extraRoots []string) ([]string, error) {
 	c.dbs = mergeKnownDBs(c.dbs, found)
 	c.roots = rootsKey
 	c.expires = time.Now().Add(60 * time.Second) // refresh every 60s
-	return c.dbs, nil
+	dbs := append([]string{}, c.dbs...)
+	return dbs, nil
 }
 
 // mergeKnownDBs unions the previous list with the freshly found one, dropping

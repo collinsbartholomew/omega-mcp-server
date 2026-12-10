@@ -6,6 +6,7 @@ package autosvc
 // writer keeps, or print what is on disk.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -16,20 +17,27 @@ import (
 
 // syncProjectConfigs scans the configured roots and refreshes the per-project
 // configs. It runs once per daemon start (run/once), never in the cycle loop,
-// so a slow home directory cannot slow probing.
+// so a slow home directory cannot slow probing. The scan is run in a goroutine
+// with a deadline so that startup is not blocked by a large tree.
 func syncProjectConfigs(cfg Config, logger *slog.Logger) {
 	roots := ProjectScanRoots(defaultLookup())
 	if len(roots) == 0 {
 		return
 	}
-	count, err := RunProjectConfigSync(roots, cfg, logger)
-	if err != nil {
-		logger.Warn("project config sync failed", "error", err)
-		return
-	}
-	if count > 0 {
-		logger.Info("project configs synced", "projects", count, "roots", roots)
-	}
+	// The scan itself is bounded by projectScanMaxDepth and the skip list; the
+	// deadline here bounds it in wall time too, and stops being a decorator
+	// only if the walk checks the clock - which it now does.
+	go func() {
+		scanCtx, cancel := context.WithTimeout(context.Background(), projectScanBudget)
+		defer cancel()
+		count, err := runProjectConfigSyncWithin(scanCtx, roots, cfg, logger)
+		if err != nil {
+			logger.Warn("project config sync failed", "error", err)
+		}
+		if count > 0 {
+			logger.Info("project configs synced", "projects", count, "roots", roots)
+		}
+	}()
 }
 
 func runProjectCommand(args []string, cfg Config, logger *slog.Logger) int {

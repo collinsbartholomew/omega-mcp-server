@@ -17,6 +17,7 @@ package autosvc
 // memory toggle, bridge endpoint).
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,10 +98,20 @@ func detectAgents(dir string) []string {
 // every directory that hosts at least one agent folder, including the root
 // itself. The walk is read-only and skips the usual huge directories.
 func findAgentProjects(roots []string) []string {
+	return findAgentProjectsWithin(context.Background(), roots)
+}
+
+// findAgentProjectsWithin is the project walk with a deadline: between
+// directories it asks the context, so a budget that expires stops descending
+// instead of running a home directory for minutes.
+func findAgentProjectsWithin(ctx context.Context, roots []string) []string {
 	seen := map[string]bool{}
 	var found []string
 	var visit func(dir string, depth int)
 	visit = func(dir string, depth int) {
+		if ctx.Err() != nil {
+			return
+		}
 		clean := filepath.Clean(dir)
 		if seen[clean] {
 			return
@@ -243,11 +254,30 @@ func RestoreProjectConfig(project string, logger *slog.Logger) error {
 	return nil
 }
 
+// projectScanBudget bounds one project-config scan in wall time. The walk is
+// depth-limited too, but a wide tree can still take minutes, and this runs in
+// a goroutine off the daemon's startup where nothing would ever notice.
+const projectScanBudget = 30 * time.Second
+
 // RunProjectConfigSync scans the given roots and writes a config for every
 // agent project found. It never removes a config, so a moved or renamed
 // project keeps its file until the user deletes it.
 func RunProjectConfigSync(roots []string, cfg Config, logger *slog.Logger) (int, error) {
 	projects := findAgentProjects(roots)
+	for _, project := range projects {
+		if _, err := GenerateProjectConfig(project, cfg, logger); err != nil {
+			logger.Warn("project config skipped", "project", project, "error", err)
+		}
+	}
+	return len(projects), nil
+}
+
+// runProjectConfigSyncWithin is RunProjectConfigSync that stops scanning at
+// the deadline: the walk checks the clock between directories, so a budget
+// that expires mid-scan leaves the projects it already found configured and
+// the next start picks up the rest.
+func runProjectConfigSyncWithin(ctx context.Context, roots []string, cfg Config, logger *slog.Logger) (int, error) {
+	projects := findAgentProjectsWithin(ctx, roots)
 	for _, project := range projects {
 		if _, err := GenerateProjectConfig(project, cfg, logger); err != nil {
 			logger.Warn("project config skipped", "project", project, "error", err)

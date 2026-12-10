@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -64,7 +65,10 @@ func atomicWrite(path string, data []byte, perm os.FileMode) error {
 	tmp = ""
 
 	if dirFile, err := os.Open(dir); err == nil {
-		dirFile.Sync()
+		if err := dirFile.Sync(); err != nil {
+			dirFile.Close()
+			return err
+		}
 		dirFile.Close()
 	}
 	return nil
@@ -116,7 +120,8 @@ func acquireLockWait(path string, timeout time.Duration) (*fileLock, error) {
 		if !errors.Is(err, ErrLockBusy) || !time.Now().Before(deadline) {
 			return nil, err
 		}
-		time.Sleep(250 * time.Millisecond)
+		jitter := 150 + rand.Intn(200) // 150-350ms
+		time.Sleep(time.Duration(jitter) * time.Millisecond)
 	}
 }
 

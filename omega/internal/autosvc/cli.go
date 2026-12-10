@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -85,10 +86,15 @@ func Main(args []string) int {
 			logger.Error("configuration validation failed", "error", err)
 			return 2
 		}
-		logger = buildLogger(cfg, logger)
+		logger, logCloser := buildLogger(cfg, logger)
 		for _, warning := range cfg.Warnings {
 			logger.Warn("provider discovery", "warning", warning)
 		}
+		defer func() {
+			if logCloser != nil {
+				logCloser.Close()
+			}
+		}()
 		if command == "status" {
 			if err := printStatus(cfg.StatusFile, os.Stdout); err != nil {
 				fmt.Fprintln(os.Stderr, err)
@@ -214,7 +220,7 @@ func Main(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: omega-auto-services <run|once|status|feed|write-rc|write-crushrc|write-zed|write-codex|write-hermes|write-antigravity|write-goose|media-fix|config|update|install|uninstall|version>")
+	fmt.Fprintln(os.Stderr, "usage: omega-auto-services <run|once|status|feed|write-rc|write-crushrc|write-zed|write-codex|write-hermes|write-antigravity|write-goose|write-deepai|env|token|recover|agents|project|config|bridge|media-fix|update|install|uninstall|version>")
 	fmt.Fprintln(os.Stderr, "  run          refresh model allowlists continuously (includes media-fix)")
 	fmt.Fprintln(os.Stderr, "  once         refresh once and exit")
 	fmt.Fprintln(os.Stderr, "  status       print the last cycle status")
@@ -227,6 +233,12 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  write-antigravity register the Omega MCP in Antigravity mcp_config.json")
 	fmt.Fprintln(os.Stderr, "  write-goose  write goose custom_providers JSON files (no API calls)")
 	fmt.Fprintln(os.Stderr, "  write-deepai  refresh the deepai-code pi agent config (models.json + auth.json, no API calls)")
+	fmt.Fprintln(os.Stderr, "  env          manage environment credentials")
+	fmt.Fprintln(os.Stderr, "    refresh    re-export every managed credential for the current user")
+	fmt.Fprintln(os.Stderr, "  token        print one credential for the config writers (Codex auth.command)")
+	fmt.Fprintln(os.Stderr, "  recover      revert every managed client config to its backup and turn the MCP off")
+	fmt.Fprintln(os.Stderr, "  agents       list the permanent roster of named agents and run one turn through a chosen agent")
+	fmt.Fprintln(os.Stderr, "  project      inspect or edit per-project configuration")
 	fmt.Fprintln(os.Stderr, "  config       inspect or edit the settings file (init, show, get, set, unset, validate)")
 	fmt.Fprintln(os.Stderr, "  bridge       run the OpenAI/Gemini-compatible provider bridge or its MCP server")
 	fmt.Fprintln(os.Stderr, "  media-fix    strip base64 images from Crush session history to prevent 422 errors")
@@ -397,7 +409,13 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	}
 	defer func() { lock.Unlock() }()
 
-	writeClientConfigs(cfg, logger)
+	writeClientConfigsErr := writeClientConfigs(cfg, logger)
+	if writeClientConfigsErr != nil {
+		if mode == "once" {
+			return writeClientConfigsErr
+		}
+		logger.Error("client config write failed", "error", writeClientConfigsErr)
+	}
 	syncProjectConfigs(cfg, logger)
 
 	if mode == "once" {
@@ -694,48 +712,63 @@ func updateIntervalOr(cfg Config, fallback time.Duration) time.Duration {
 func providerSignature(cfg Config) string {
 	ids := make([]string, 0, len(cfg.Providers))
 	for _, provider := range cfg.Providers {
-		ids = append(ids, provider.ID+"|"+provider.KeyVar+"|"+provider.BaseURL)
+		policy := provider.ModelsPolicy + "|" + strconv.FormatBool(provider.FreeOnly) + "|" + strconv.Itoa(provider.DefaultMaxTokens) + "|" + provider.ReasoningEffort + "|" + provider.WireAPI + "|" + provider.TierURL
+		ids = append(ids, provider.ID+"|"+provider.KeyVar+"|"+provider.BaseURL+"|"+policy)
 	}
 	sort.Strings(ids)
 	return strings.Join(ids, ",")
 }
 
 // writeClientConfigs refreshes the downstream client configs (Crush rc, Zed,
-// Codex, Hermes, Antigravity, goose) from the Crush allowlists.
-func writeClientConfigs(cfg Config, logger *slog.Logger) {
+// Codex, Hermes, Antigravity, goose) from the Crush allowlists. Write
+// failures are logged at Error level so a broken client config does not persist
+// silently. When the command was an explicit write-* the caller must return
+// non-zero; the daemon's periodic rewrites are non-fatal (a cycle must not
+// die because one client config is unreadable).
+func writeClientConfigs(cfg Config, logger *slog.Logger) error {
 	// Every bridge-pointed client names the bridge credential through its own
 	// mechanism (a literal in a 0600 file, or an environment variable for the
 	// clients that only take one), so the variable is exported once, here,
 	// into the shell rc files those clients launch from.
 	if err := ensureBridgeCredentialExport(cfg, logger); err != nil {
-		logger.Warn("bridge credential export failed", "error", err)
+		logger.Error("bridge credential export failed", "error", err)
+		return err
 	}
 	if err := WriteCrushrc(cfg, logger); err != nil {
-		logger.Warn("crush rc write failed", "error", err)
+		logger.Error("crush rc write failed", "error", err)
+		return err
 	}
 	if cfg.ZedEnabled {
 		if err := WriteZedSettings(cfg, logger); err != nil {
-			logger.Warn("zed settings write failed", "error", err)
+			logger.Error("zed settings write failed", "error", err)
+			return err
 		}
 	}
 	if err := WriteCodexConfig(cfg, logger); err != nil {
-		logger.Warn("codex config write failed", "error", err)
+		logger.Error("codex config write failed", "error", err)
+		return err
 	}
 	if err := WriteHermesConfig(cfg, logger); err != nil {
-		logger.Warn("hermes config write failed", "error", err)
+		logger.Error("hermes config write failed", "error", err)
+		return err
 	}
 	if err := WriteAntigravityConfig(cfg, logger); err != nil {
-		logger.Warn("antigravity config write failed", "error", err)
+		logger.Error("antigravity config write failed", "error", err)
+		return err
 	}
 	if err := WriteGooseConfig(cfg, logger); err != nil {
-		logger.Warn("goose config write failed", "error", err)
+		logger.Error("goose config write failed", "error", err)
+		return err
 	}
 	if err := WriteDeepAICodeConfig(cfg, logger); err != nil {
-		logger.Warn("deepai-code config write failed", "error", err)
+		logger.Error("deepai-code config write failed", "error", err)
+		return err
 	}
 	if err := WriteClaudeConfig(cfg, logger); err != nil {
-		logger.Warn("claude config write failed", "error", err)
+		logger.Error("claude config write failed", "error", err)
+		return err
 	}
+	return nil
 }
 
 // logStartup reports the effective configuration so a misconfigured daemon is
@@ -794,7 +827,7 @@ func providerFailures(report CycleReport) int {
 
 // buildLogger applies the configured log level and destination (stderr,
 // stdout, or a file path).
-func buildLogger(cfg Config, fallback *slog.Logger) *slog.Logger {
+func buildLogger(cfg Config, fallback *slog.Logger) (*slog.Logger, io.Closer) {
 	level := slog.LevelInfo
 	switch strings.ToLower(strings.TrimSpace(cfg.Logging.Level)) {
 	case "debug":
@@ -805,6 +838,7 @@ func buildLogger(cfg Config, fallback *slog.Logger) *slog.Logger {
 		level = slog.LevelError
 	}
 	var output io.Writer = os.Stderr
+	var closer io.Closer = nil
 	switch out := strings.TrimSpace(cfg.Logging.Output); out {
 	case "", "stderr":
 		output = os.Stderr
@@ -816,9 +850,10 @@ func buildLogger(cfg Config, fallback *slog.Logger) *slog.Logger {
 			fallback.Warn("could not open log file; using stderr", "path", out, "error", err)
 		} else {
 			output = file
+			closer = file
 		}
 	}
-	return slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: level}))
+	return slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: level})), closer
 }
 
 func logReport(report CycleReport, logger *slog.Logger) {
