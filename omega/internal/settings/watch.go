@@ -2,8 +2,8 @@ package settings
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"context"
+	"crypto/sha256"
 	"log/slog"
 	"os"
 	"time"
