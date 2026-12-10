@@ -175,12 +175,24 @@ mod tests {
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in data.chunks(3) {
-            let group = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let group = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
             let bits = ((group[0] as u32) << 16) | ((group[1] as u32) << 8) | group[2] as u32;
             out.push(ALPHABET[(bits >> 18) as usize & 63] as char);
             out.push(ALPHABET[(bits >> 12) as usize & 63] as char);
-            out.push(if chunk.len() > 1 { ALPHABET[(bits >> 6) as usize & 63] as char } else { '=' });
-            out.push(if chunk.len() > 2 { ALPHABET[bits as usize & 63] as char } else { '=' });
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(bits >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[bits as usize & 63] as char
+            } else {
+                '='
+            });
         }
         out
     }
@@ -290,7 +302,11 @@ mod tests {
         store.add_session("session-c", "session-c");
         store.add_message("m1", "session-c", &binary_parts(&media_payload("E")));
         store.add_message("m2", "session-c", &binary_parts(&media_payload("F")));
-        store.add_message("m3", "session-c", r#"[{"data":{"text":"plain"},"type":"text"}]"#);
+        store.add_message(
+            "m3",
+            "session-c",
+            r#"[{"data":{"text":"plain"},"type":"text"}]"#,
+        );
 
         let plan = plan_session_images(&store, "session-c").unwrap();
         assert_eq!(plan.media_messages, 2);
@@ -408,7 +424,8 @@ mod tests {
         };
         let scans = SessionScanCache::new();
         let discovery = DiscoveryCache::new();
-        let fixed = run_media_fix(&store, &cfg, &logger, &scans, &discovery, None, &lookup).unwrap();
+        let fixed =
+            run_media_fix(&store, &cfg, &logger, &scans, &discovery, None, &lookup).unwrap();
         assert_eq!(fixed, 1, "one session was fixed");
         let key = format!(
             "{}\u{0}session-d",
@@ -418,7 +435,8 @@ mod tests {
         assert_eq!(state.messages, 2);
 
         // The second pass finds the same state and does nothing.
-        let fixed = run_media_fix(&store, &cfg, &logger, &scans, &discovery, None, &lookup).unwrap();
+        let fixed =
+            run_media_fix(&store, &cfg, &logger, &scans, &discovery, None, &lookup).unwrap();
         assert_eq!(fixed, 0, "the unchanged session was skipped");
     }
 
@@ -455,7 +473,8 @@ mod tests {
         };
         let scans = SessionScanCache::new();
         let discovery = DiscoveryCache::new();
-        let fixed = run_media_fix(&store, &cfg, &logger, &scans, &discovery, None, &lookup).unwrap();
+        let fixed =
+            run_media_fix(&store, &cfg, &logger, &scans, &discovery, None, &lookup).unwrap();
         assert_eq!(fixed, 0, "the oversized database was skipped");
     }
 
@@ -478,7 +497,16 @@ mod tests {
         let scans = SessionScanCache::new();
         let discovery = DiscoveryCache::new();
         assert_eq!(
-            run_media_fix(&store, &cfg, &quiet_logger(), &scans, &discovery, None, &lookup).unwrap(),
+            run_media_fix(
+                &store,
+                &cfg,
+                &quiet_logger(),
+                &scans,
+                &discovery,
+                None,
+                &lookup
+            )
+            .unwrap(),
             0
         );
     }
@@ -530,7 +558,10 @@ mod tests {
             );
         }
         let updated = sanitize_session_controls(&store, 0, &quiet_logger(), "/tmp/x/crush.db");
-        assert_eq!(updated, DEFAULT_CONTROL_ROWS_PER_SWEEP, "one sweep is capped");
+        assert_eq!(
+            updated, DEFAULT_CONTROL_ROWS_PER_SWEEP,
+            "one sweep is capped"
+        );
     }
 
     /// Go: `TestSanitizeSessionControlsCleansEveryField`.
@@ -583,7 +614,10 @@ mod tests {
         assert_eq!(cleaned, BACKLOG, "the whole backlog was drained");
         for index in 0..BACKLOG {
             let got = store.message_parts(&format!("m{index}")).unwrap();
-            assert!(!got.contains("\\u0000"), "message m{index} is still poisoned: {got}");
+            assert!(
+                !got.contains("\\u0000"),
+                "message m{index} is still poisoned: {got}"
+            );
         }
     }
 
@@ -629,7 +663,9 @@ mod tests {
     /// A base64 payload whose decoded form is the WebM/Matroska EBML magic
     /// followed by eight more bytes, so the detector's 12-byte floor is met.
     fn webm_payload() -> String {
-        let raw = [0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let raw = [
+            0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
         encode_base64(&raw)
     }
 
@@ -637,9 +673,15 @@ mod tests {
     /// else.
     #[test]
     fn media_candidate_predicate_matches_the_detector_shapes() {
-        assert!(matches_media_candidate_predicate(&binary_parts(&media_payload("A"))));
-        assert!(matches_media_candidate_predicate(&tool_result_parts(&media_payload("A"))));
-        assert!(!matches_media_candidate_predicate(r#"[{"data":{"text":"plain"},"type":"text"}]"#));
+        assert!(matches_media_candidate_predicate(&binary_parts(
+            &media_payload("A")
+        )));
+        assert!(matches_media_candidate_predicate(&tool_result_parts(
+            &media_payload("A")
+        )));
+        assert!(!matches_media_candidate_predicate(
+            r#"[{"data":{"text":"plain"},"type":"text"}]"#
+        ));
     }
 
     /// Go: the discovery walk. Well-known locations are always checked, the
@@ -736,18 +778,25 @@ mod tests {
         for index in 0..MAX_SESSION_SCAN_ENTRIES + 5 {
             cache.set(
                 &format!("key{index}"),
-                SessionScanState { messages: 1, max_row_id: 1 },
+                SessionScanState {
+                    messages: 1,
+                    max_row_id: 1,
+                },
             );
         }
         // One eviction batch (a quarter of the cap) leaves when the cap is
         // reached: the oldest entries go, the rest stay.
         assert!(cache.get("key0").is_none(), "the oldest entry was evicted");
         assert!(
-            cache.get(&format!("key{}", SESSION_SCAN_EVICT_BATCH)).is_some(),
+            cache
+                .get(&format!("key{}", SESSION_SCAN_EVICT_BATCH))
+                .is_some(),
             "a too-large batch was evicted"
         );
         assert!(
-            cache.get(&format!("key{}", MAX_SESSION_SCAN_ENTRIES + 4)).is_some(),
+            cache
+                .get(&format!("key{}", MAX_SESSION_SCAN_ENTRIES + 4))
+                .is_some(),
             "the newest entry is present"
         );
     }
@@ -802,7 +851,10 @@ mod tests {
             "the session is still too large"
         );
         // A session already under the limit is left alone.
-        assert_eq!(trim_session_to_size(&store, "session-trim", 1 << 20), (0, 0));
+        assert_eq!(
+            trim_session_to_size(&store, "session-trim", 1 << 20),
+            (0, 0)
+        );
     }
 }
 /// One message as the fixer sees it.
@@ -1318,27 +1370,30 @@ pub fn find_media_slots(parts_json: &str) -> Vec<MediaSlot> {
         };
         match part_type.as_str() {
             "tool_result" => {
-                if let Some(inner) = string_field(data, "data") {
-                    if inner.len() > MIN_MEDIA_LEN && is_base64_media(&inner) {
-                        slots.push(MediaSlot {
-                            part_index: index,
-                            kind: "tool_result",
-                            size: inner.len(),
-                        });
-                        continue;
-                    }
+                if let Some(inner) = string_field(data, "data")
+                    && inner.len() > MIN_MEDIA_LEN
+                    && is_base64_media(&inner)
+                {
+                    slots.push(MediaSlot {
+                        part_index: index,
+                        kind: "tool_result",
+                        size: inner.len(),
+                    });
+                    continue;
                 }
                 // The nested payload must prove it is media before it is
                 // blanked: a long text tool result (a log dump, a stack trace)
                 // is payload the operator wants kept, and a size check alone
                 // would destroy it.
-                if let Some(inner_map) = object_field(data, "data") {
-                    if let Some(payload) = string_field(inner_map, "Data") {
-                        if payload.len() > MIN_MEDIA_LEN && is_base64_media(&payload) {
-                            slots.push(MediaSlot {
-                                part_index: index,
-                                kind: "tool_result_nested",
-                                size: payload.len(),
+                if let Some(inner_map) = object_field(data, "data")
+                    && let Some(payload) = string_field(inner_map, "Data")
+                    && payload.len() > MIN_MEDIA_LEN
+                    && is_base64_media(&payload)
+                {
+                    slots.push(MediaSlot {
+                        part_index: index,
+                        kind: "tool_result_nested",
+                        size: payload.len(),
                             });
                         }
                     }
@@ -2456,7 +2511,8 @@ pub fn trim_session_to_size(
     while total > max_bytes {
         // Go reads a batch of 50 ids and deletes from it, so the re-read of
         // the remaining rows stays cheap on a large session.
-        let batch: Vec<(String, i64)> = rows.iter().skip(cursor).take(BATCH_SIZE).cloned().collect();
+        let batch: Vec<(String, i64)> =
+            rows.iter().skip(cursor).take(BATCH_SIZE).cloned().collect();
         cursor += batch.len();
         if batch.is_empty() {
             break;

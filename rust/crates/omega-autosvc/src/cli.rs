@@ -494,7 +494,6 @@ pub fn build_logger(
         path => match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .write(true)
             .open(path)
         {
             Ok(file) => {
@@ -842,13 +841,13 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
     // the only prober (this daemon runs with probing off) and it takes the
     // same lock, so a daemon that holds the lock for its whole lifetime locks
     // the sync out for good and every client's model list goes stale.
-    if let Some(lock) = lock.as_mut() {
-        if let Err(error) = lock.unlock() {
-            logger.warn(
-                "could not release the daemon lock",
-                &[Attr::string("error", error.to_string())],
-            );
-        }
+    if let Some(lock) = lock.as_mut()
+        && let Err(error) = lock.unlock()
+    {
+        logger.warn(
+            "could not release the daemon lock",
+            &[Attr::string("error", error.to_string())],
+        );
     }
     drop(lock);
 
@@ -989,37 +988,37 @@ fn run_daemon(
         }
 
         let now = Instant::now();
-        if let Some(due) = limit_due {
-            if now >= due {
-                limit_at = now + current.limit_interval_or();
-                limit_due = current.limits_enabled().then_some(limit_at);
-                daemon_pass(&current, logger.as_ref(), "limit recheck", &mut || {
-                    // Go: re-test limited models and lift what recovered,
-                    // then rewrite the client configs from the new state.
-                    service.run_limit_recheck();
-                    let _ = writers.write_all(&current, logger);
-                });
-            }
+        if let Some(due) = limit_due
+            && now >= due
+        {
+            limit_at = now + current.limit_interval_or();
+            limit_due = current.limits_enabled().then_some(limit_at);
+            daemon_pass(&current, logger.as_ref(), "limit recheck", &mut || {
+                // Go: re-test limited models and lift what recovered,
+                // then rewrite the client configs from the new state.
+                service.run_limit_recheck();
+                let _ = writers.write_all(&current, logger);
+            });
         }
         let now = Instant::now();
-        if let Some(due) = update_due {
-            if now >= due {
-                update_at = now + current.update_interval_or(Duration::from_secs(6 * 3600));
-                update_due = current.updates_enabled().then_some(update_at);
-                daemon_pass(&current, logger.as_ref(), "self-update check", &mut || {
-                    crate::updatecmd::auto_update(&current, logger);
-                });
-            }
+        if let Some(due) = update_due
+            && now >= due
+        {
+            update_at = now + current.update_interval_or(Duration::from_secs(6 * 3600));
+            update_due = current.updates_enabled().then_some(update_at);
+            daemon_pass(&current, logger.as_ref(), "self-update check", &mut || {
+                crate::updatecmd::auto_update(&current, logger);
+            });
         }
         let now = Instant::now();
-        if let Some(due) = refresh_due {
-            if now >= due {
-                refresh_at = now + current.model_list_refresh_interval;
-                refresh_due = current.probing_enabled.then_some(refresh_at);
-                daemon_pass(&current, logger.as_ref(), "model list refresh", &mut || {
-                    service.run_model_list_refresh();
-                });
-            }
+        if let Some(due) = refresh_due
+            && now >= due
+        {
+            refresh_at = now + current.model_list_refresh_interval;
+            refresh_due = current.probing_enabled.then_some(refresh_at);
+            daemon_pass(&current, logger.as_ref(), "model list refresh", &mut || {
+                service.run_model_list_refresh();
+            });
         }
         let now = Instant::now();
         if now >= media_at {

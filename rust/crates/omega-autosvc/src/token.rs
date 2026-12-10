@@ -89,10 +89,10 @@ pub fn run_token_command(args: &[String], cfg: &Config) -> i32 {
         return 1;
     };
     // The client captures stdout, so warnings are simply dropped here.
-    match crate::keyfile::load_provider_key(account, &omega_logging::Logger::new(
-        omega_logging::Level::Warn,
-        |_line: &str| {},
-    )) {
+    match crate::keyfile::load_provider_key(
+        account,
+        &omega_logging::Logger::new(omega_logging::Level::Warn, |_line: &str| {}),
+    ) {
         Ok(key) => {
             println!("{key}");
             0
@@ -118,8 +118,14 @@ mod tests {
     #[test]
     fn find_provider_matches_the_writers_naming() {
         let providers = vec![provider("nvidia1"), provider("tokenharbor")];
-        assert_eq!(find_provider(&providers, "nvidia1").map(|p| p.id.as_str()), Some("nvidia1"));
-        assert_eq!(find_provider(&providers, "tokenharbor").map(|p| p.id.as_str()), Some("tokenharbor"));
+        assert_eq!(
+            find_provider(&providers, "nvidia1").map(|p| p.id.as_str()),
+            Some("nvidia1")
+        );
+        assert_eq!(
+            find_provider(&providers, "tokenharbor").map(|p| p.id.as_str()),
+            Some("tokenharbor")
+        );
         assert!(find_provider(&providers, "coarena").is_none());
     }
 

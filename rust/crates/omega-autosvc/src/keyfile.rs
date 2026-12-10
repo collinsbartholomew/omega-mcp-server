@@ -33,12 +33,11 @@ pub fn read_key_file(path: &str, var_name: &str) -> Result<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("export") {
-            if let Some(first) = rest.chars().next() {
-                if first == ' ' || first == '\t' {
-                    line = rest.trim();
-                }
-            }
+        if let Some(rest) = line.strip_prefix("export")
+            && let Some(first) = rest.chars().next()
+            && (first == ' ' || first == '\t')
+        {
+            line = rest.trim();
         }
         let Some((key, val)) = line.split_once('=') else {
             continue;
@@ -147,7 +146,10 @@ pub fn check_key_permissions(_path: &str, _logger: &omega_logging::Logger) {}
 ///
 /// The error text Go produces: `"no API key configured for provider <id> (no
 /// env key, no key file)"`, or `"provider <id>: <read error>"`.
-pub fn load_provider_key(provider: &Provider, logger: &omega_logging::Logger) -> Result<String, String> {
+pub fn load_provider_key(
+    provider: &Provider,
+    logger: &omega_logging::Logger,
+) -> Result<String, String> {
     if !provider.key.is_empty() {
         return Ok(provider.key.clone());
     }

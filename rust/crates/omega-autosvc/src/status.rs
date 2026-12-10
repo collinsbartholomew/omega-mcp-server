@@ -11,9 +11,9 @@ use std::io::Write;
 
 use omega_logging::Attr;
 
+use crate::cli::CycleReport;
 use crate::config::Config;
 use crate::files;
-use crate::cli::CycleReport;
 
 /// One provider's outcome in the status file.
 ///
@@ -67,7 +67,10 @@ impl Status {
                 let mut entry: Vec<(String, Json)> = vec![
                     ("name".to_string(), Json::String(status.name.clone())),
                     ("total".to_string(), Json::Number(status.total.to_string())),
-                    ("available".to_string(), Json::Number(status.available.to_string())),
+                    (
+                        "available".to_string(),
+                        Json::Number(status.available.to_string()),
+                    ),
                     (
                         "observed_available".to_string(),
                         Json::Number(status.observed_available.to_string()),
@@ -222,7 +225,8 @@ pub fn print_status(path: &str, out: &mut dyn Write) -> Result<(), String> {
     };
     // The file is written by this program, so a parse failure means a corrupted
     // or hand-truncated file: report it rather than printing raw bytes.
-    let document = omega_settings::json::parse(&data).map_err(|_| "invalid status file".to_string())?;
+    let document =
+        omega_settings::json::parse(&data).map_err(|_| "invalid status file".to_string())?;
     let pretty = omega_settings::json::marshal_indent_sorted(&document);
     writeln!(out, "{pretty}").map_err(|error| error.to_string())?;
     Ok(())
@@ -267,7 +271,10 @@ mod tests {
         assert!(json.contains("\"applied\": true"), "{json}");
         assert!(json.contains("\"tier\": \"free\""), "{json}");
         // `deferred` and `tier` are Go's `omitempty`.
-        assert!(!json.contains("\"deferred\""), "a non-deferred provider carries the field");
+        assert!(
+            !json.contains("\"deferred\""),
+            "a non-deferred provider carries the field"
+        );
         assert!(json.contains("\"next_probe_at\": 1800000000"), "{json}");
         assert!(json.contains("\"duration_seconds\": 12.5"), "{json}");
     }
@@ -312,7 +319,11 @@ mod tests {
 
         // A missing file is "no status yet", not an error.
         let mut printed = Vec::new();
-        print_status(&dir.path().join("absent.json").to_string_lossy(), &mut printed).unwrap();
+        print_status(
+            &dir.path().join("absent.json").to_string_lossy(),
+            &mut printed,
+        )
+        .unwrap();
         assert_eq!(String::from_utf8(printed).unwrap().trim(), "no status yet");
 
         // A corrupted file is reported, never printed raw.

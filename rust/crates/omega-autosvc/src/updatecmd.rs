@@ -280,7 +280,10 @@ fn run_apply_with_target(
     ) {
         Ok(update) => update,
         Err(err) => {
-            logger.error("update check failed", &[Attr::string("error", err.to_string())]);
+            logger.error(
+                "update check failed",
+                &[Attr::string("error", err.to_string())],
+            );
             return 1;
         }
     };
@@ -288,7 +291,8 @@ fn run_apply_with_target(
         println!("already up to date ({})", update.current);
         return 0;
     }
-    let public_key = (!cfg.update_public_key.is_empty()).then_some(cfg.update_public_key.as_slice());
+    let public_key =
+        (!cfg.update_public_key.is_empty()).then_some(cfg.update_public_key.as_slice());
     if let Err(err) = omega_updater::apply(
         &agent,
         cfg.update_manifest_url.trim(),
@@ -452,12 +456,18 @@ pub fn auto_update(cfg: &Config, logger: &omega_logging::Logger) {
     ) {
         Ok(update) => update,
         Err(err) => {
-            logger.warn("update check failed", &[Attr::string("error", err.to_string())]);
+            logger.warn(
+                "update check failed",
+                &[Attr::string("error", err.to_string())],
+            );
             return;
         }
     };
     if !update.available {
-        logger.info("already up to date", &[Attr::string("version", version::version())]);
+        logger.info(
+            "already up to date",
+            &[Attr::string("version", version::version())],
+        );
         return;
     }
     logger.info(
@@ -482,7 +492,8 @@ pub fn auto_update(cfg: &Config, logger: &omega_logging::Logger) {
             return;
         }
     };
-    let public_key = (!cfg.update_public_key.is_empty()).then_some(cfg.update_public_key.as_slice());
+    let public_key =
+        (!cfg.update_public_key.is_empty()).then_some(cfg.update_public_key.as_slice());
     if let Err(err) = omega_updater::apply(
         &agent,
         cfg.update_manifest_url.trim(),
@@ -746,8 +757,14 @@ mod wire_tests {
     fn disabled_policy_refuses_check_and_apply() {
         let mut cfg = test_config("http://127.0.0.1:1/latest.json".to_string());
         cfg.update_enabled = false;
-        assert_eq!(run_update_command(&["check".to_string()], &cfg, &logger()), 1);
-        assert_eq!(run_update_command(&["apply".to_string()], &cfg, &logger()), 1);
+        assert_eq!(
+            run_update_command(&["check".to_string()], &cfg, &logger()),
+            1
+        );
+        assert_eq!(
+            run_update_command(&["apply".to_string()], &cfg, &logger()),
+            1
+        );
         // ... but verify still runs with a disabled policy.
         let dir = std::env::temp_dir().join(format!("omega-verify-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");

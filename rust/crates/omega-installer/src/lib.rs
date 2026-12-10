@@ -218,16 +218,17 @@ pub fn unit_identity(
 pub fn invoking_operator() -> (String, String) {
     if let Ok(sudo_user) = env::var("SUDO_USER") {
         let sudo_user = sudo_user.trim().to_string();
-        if !sudo_user.is_empty() {
-            if let Some(home) = home_by_name(&sudo_user) {
-                return (sudo_user, home);
-            }
+        let sudo_home = home_by_name(&sudo_user);
+        if !sudo_user.is_empty()
+            && let Some(home) = sudo_home
+        {
+            return (sudo_user, home);
         }
     }
-    if let Ok(current) = current_user() {
-        if !current.home.is_empty() {
-            return (current.name, current.home);
-        }
+    if let Ok(current) = current_user()
+        && !current.home.is_empty()
+    {
+        return (current.name, current.home);
     }
     let home = env::var("HOME").unwrap_or_default();
     (String::new(), home.trim().to_string())
@@ -483,7 +484,7 @@ fn linux_install_plan(o: Options) -> Result<Plan, String> {
             description: "model-sync timer definition".to_string(),
             write_file: timer_path,
             mode: 0o644,
-            content: format!("{}", sync_timer_content()),
+            content: sync_timer_content(),
             command: Vec::new(),
         });
         steps.push(Step {
@@ -669,7 +670,10 @@ fn format_percents(template: &str, args: &[&str]) -> String {
 }
 
 fn xml_escape(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn plist_dir(user: bool) -> String {
@@ -724,7 +728,10 @@ fn daemon_plist_content(
     unit_name: &str,
     home: &str,
 ) -> String {
-    let config = Path::new(home).join(".config").to_string_lossy().into_owned();
+    let config = Path::new(home)
+        .join(".config")
+        .to_string_lossy()
+        .into_owned();
     let args = [
         label,
         &xml_escape(binary),
@@ -746,7 +753,10 @@ fn sync_plist_content(
     unit_name: &str,
     home: &str,
 ) -> String {
-    let config = Path::new(home).join(".config").to_string_lossy().into_owned();
+    let config = Path::new(home)
+        .join(".config")
+        .to_string_lossy()
+        .into_owned();
     let args = [
         sync_label,
         &xml_escape(binary),
@@ -765,11 +775,7 @@ fn darwin_install_plan(o: Options) -> Result<Plan, String> {
     darwin_install_plan_with(o, &user_name, &user_home)
 }
 
-fn darwin_install_plan_with(
-    o: Options,
-    user_name: &str,
-    user_home: &str,
-) -> Result<Plan, String> {
+fn darwin_install_plan_with(o: Options, user_name: &str, user_home: &str) -> Result<Plan, String> {
     if user_home.trim().is_empty() {
         return Err("resolve the installing user's home directory".to_string());
     }
@@ -787,7 +793,10 @@ fn darwin_install_plan_with(
     let user_name_line = if o.user {
         String::new()
     } else {
-        format!("  <key>UserName</key><string>{}</string>\n", xml_escape(user_name))
+        format!(
+            "  <key>UserName</key><string>{}</string>\n",
+            xml_escape(user_name)
+        )
     };
     let mut plan = Plan {
         needs_root: !o.user,
@@ -797,7 +806,14 @@ fn darwin_install_plan_with(
         description: "launchd daemon definition".to_string(),
         write_file: plist_path.clone(),
         mode: 0o644,
-        content: daemon_plist_content(&label, &o.binary_path, &user_name_line, &logs, &o.unit_name, user_home),
+        content: daemon_plist_content(
+            &label,
+            &o.binary_path,
+            &user_name_line,
+            &logs,
+            &o.unit_name,
+            user_home,
+        ),
         command: Vec::new(),
     });
     plan.steps.push(Step {
@@ -820,7 +836,13 @@ fn darwin_install_plan_with(
             description: "model-sync launchd definition".to_string(),
             write_file: sync_path.clone(),
             mode: 0o644,
-            content: sync_plist_content(&sync_label, &o.binary_path, &logs, &o.unit_name, user_home),
+            content: sync_plist_content(
+                &sync_label,
+                &o.binary_path,
+                &logs,
+                &o.unit_name,
+                user_home,
+            ),
             command: Vec::new(),
         });
         plan.steps.push(Step {
@@ -876,7 +898,8 @@ fn darwin_uninstall_plan(o: Options) -> Result<Plan, String> {
 
 // ---- Windows (sc.exe + registry) -------------------------------------------
 
-const WINDOWS_UNINSTALL_KEY: &str = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Omega";
+const WINDOWS_UNINSTALL_KEY: &str =
+    r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\Omega";
 
 // installDir is where a Windows setup puts the binaries: Program Files, the
 // location every other application on the machine uses, so the daemon's files
@@ -886,7 +909,8 @@ fn windows_install_dir(o: &Options) -> String {
     if !o.install_dir.trim().is_empty() {
         return o.install_dir.clone();
     }
-    let program_files = env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
+    let program_files =
+        env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
     format!("{program_files}\\Omega")
 }
 
@@ -1095,12 +1119,20 @@ fn windows_uninstall_plan(o: Options) -> Result<Plan, String> {
     let steps = vec![
         Step {
             description: "stop the service".to_string(),
-            command: vec!["sc.exe".to_string(), "stop".to_string(), o.unit_name.clone()],
+            command: vec![
+                "sc.exe".to_string(),
+                "stop".to_string(),
+                o.unit_name.clone(),
+            ],
             ..Default::default()
         },
         Step {
             description: "delete the service".to_string(),
-            command: vec!["sc.exe".to_string(), "delete".to_string(), o.unit_name.clone()],
+            command: vec![
+                "sc.exe".to_string(),
+                "delete".to_string(),
+                o.unit_name.clone(),
+            ],
             ..Default::default()
         },
         Step {
@@ -1141,6 +1173,32 @@ fn windows_uninstall_plan(o: Options) -> Result<Plan, String> {
         steps,
         needs_root: true,
     })
+}
+
+// Platform-specific elevation functions
+
+/// ensure_elevated makes the Windows install behave like a normal application
+/// setup: a double-clicked installer runs as the invoking user, and the service
+/// registration needs Administrator, so the process re-executes itself with the
+/// "runas" verb and Windows shows its UAC prompt.
+///
+/// On Unix, this is a no-op: the privilege model there is sudo-style, not UAC.
+#[cfg(windows)]
+pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
+    // On Windows: check if already elevated, if not, spawn elevated child
+    // and return (true, Some(parent_pid)) so parent can wait
+    // TODO: Implement using Windows API ShellExecute with "runas" verb
+    // For now, just return not elevated (no, wait for parent)
+    let _ = _args;
+    Ok((false, None))
+}
+
+/// ensure_elevated is a no-op off Windows
+#[cfg(not(windows))]
+pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
+    let _ = _args;
+    // Already "elevated" (or on Unix where elevation is handled differently)
+    Ok((false, None))
 }
 
 #[cfg(test)]
@@ -1290,30 +1348,4 @@ mod tests {
         assert!(service.content.contains("User="));
         assert!(service.content.contains("Environment=HOME="));
     }
-}
-
-// Platform-specific elevation functions
-
-/// ensure_elevated makes the Windows install behave like a normal application
-/// setup: a double-clicked installer runs as the invoking user, and the service
-/// registration needs Administrator, so the process re-executes itself with the
-/// "runas" verb and Windows shows its UAC prompt.
-///
-/// On Unix, this is a no-op: the privilege model there is sudo-style, not UAC.
-#[cfg(windows)]
-pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
-    // On Windows: check if already elevated, if not, spawn elevated child
-    // and return (true, Some(parent_pid)) so parent can wait
-    // TODO: Implement using Windows API ShellExecute with "runas" verb
-    // For now, just return not elevated (no, wait for parent)
-    let _ = _args;
-    Ok((false, None))
-}
-
-/// ensure_elevated is a no-op off Windows
-#[cfg(not(windows))]
-pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
-    let _ = _args;
-    // Already "elevated" (or on Unix where elevation is handled differently)
-    Ok((false, None))
 }

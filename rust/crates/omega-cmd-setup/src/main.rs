@@ -18,13 +18,13 @@ fn main() {
     // On Windows: An unelevated run re-executes itself elevated, so the operator
     // sees one prompt and this process waits.
     // (On Unix, ensure_elevated is a no-op)
-    if let Ok((elevated, wait_for_parent)) = ensure_elevated(&args[1..]) {
-        if elevated {
-            println!("waiting for the elevated setup to finish...");
-            // On Windows, wait for the parent to complete
-            let _ = wait_for_parent;
-            return;
-        }
+    if let Ok((elevated, wait_for_parent)) = ensure_elevated(&args[1..])
+        && elevated
+    {
+        println!("waiting for the elevated setup to finish...");
+        // On Windows, wait for the parent to complete
+        let _ = wait_for_parent;
+        return;
     }
 
     // Dispatch based on arguments

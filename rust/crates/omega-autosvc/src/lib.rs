@@ -48,12 +48,12 @@ pub mod config;
 pub mod env;
 pub mod envrefresh;
 pub mod files;
-pub mod keyfile;
-pub mod token;
-pub mod status;
 pub mod installcmd;
+pub mod keyfile;
 pub mod mediafix;
 pub mod paths;
+pub mod status;
+pub mod token;
 pub mod updatecmd;
 
 pub use config::Config;

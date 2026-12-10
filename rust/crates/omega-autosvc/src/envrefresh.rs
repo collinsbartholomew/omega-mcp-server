@@ -62,10 +62,10 @@ pub fn shell_quote(value: &str) -> String {
 /// Go: `func removeDelimitedBlock(content, begin, end string) string`.
 pub fn remove_delimited_block(content: &str, begin: &str, end: &str) -> String {
     let mut content = content.to_string();
-    if let Some(start) = content.find(begin) {
-        if let Some(stop) = content[start..].find(end) {
-            content = content[..start].to_string() + &content[start + stop + end.len()..];
-        }
+    if let Some(start) = content.find(begin)
+        && let Some(stop) = content[start..].find(end)
+    {
+        content = content[..start].to_string() + &content[start + stop + end.len()..];
     }
     content.trim_end_matches('\n').to_string()
 }
@@ -112,11 +112,15 @@ pub fn backup_and_write(path: &str, content: &[u8], logger: &Logger) -> Result<(
     match std::fs::read(path) {
         Ok(current) => {
             if current == content {
-                logger.info("client config already up to date", &[Attr::string("path", path.to_string())]);
+                logger.info(
+                    "client config already up to date",
+                    &[Attr::string("path", path.to_string())],
+                );
                 return Ok(());
             }
             // The backup goes through the atomic writer, so it is always 0600.
-            if let Err(error) = crate::files::atomic_write(&format!("{path}.bak"), &current, 0o600) {
+            if let Err(error) = crate::files::atomic_write(&format!("{path}.bak"), &current, 0o600)
+            {
                 logger.warn(
                     "could not refresh the config backup",
                     &[
@@ -135,8 +139,12 @@ pub fn backup_and_write(path: &str, content: &[u8], logger: &Logger) -> Result<(
     if !dir.is_empty() && dir != "." {
         std::fs::create_dir_all(&dir).map_err(|error| format!("create {}: {}", dir, error))?;
     }
-    crate::files::atomic_write(path, content, 0o600).map_err(|error| format!("write {path}: {error}"))?;
-    logger.info("client config written", &[Attr::string("path", path.to_string())]);
+    crate::files::atomic_write(path, content, 0o600)
+        .map_err(|error| format!("write {path}: {error}"))?;
+    logger.info(
+        "client config written",
+        &[Attr::string("path", path.to_string())],
+    );
     Ok(())
 }
 
@@ -252,7 +260,8 @@ pub fn export_credentials(
             continue; // the operator chose their rc files; do not create one
         };
         let content = String::from_utf8_lossy(&data).into_owned();
-        let updated = replace_delimited_block(&content, SHELL_EXPORT_BEGIN, SHELL_EXPORT_END, &block);
+        let updated =
+            replace_delimited_block(&content, SHELL_EXPORT_BEGIN, SHELL_EXPORT_END, &block);
         if updated == content {
             continue;
         }
@@ -341,7 +350,9 @@ mod tests {
 
     #[test]
     fn remove_delimited_block_drops_only_the_managed_block() {
-        let content = format!("line one\n{SHELL_EXPORT_BEGIN}\nexport OMEGA_BRIDGE_AUTH_TOKEN='x'\n{SHELL_EXPORT_END}\nline two\n");
+        let content = format!(
+            "line one\n{SHELL_EXPORT_BEGIN}\nexport OMEGA_BRIDGE_AUTH_TOKEN='x'\n{SHELL_EXPORT_END}\nline two\n"
+        );
         let cleaned = remove_delimited_block(&content, SHELL_EXPORT_BEGIN, SHELL_EXPORT_END);
         // Go trims only the trailing newlines, so the blank line the block
         // left behind stays.
@@ -350,11 +361,21 @@ mod tests {
 
     #[test]
     fn replace_delimited_block_is_idempotent() {
-        let block = format!("{SHELL_EXPORT_BEGIN}\nexport OMEGA_BRIDGE_AUTH_TOKEN='x'\n{SHELL_EXPORT_END}\n");
-        let once = replace_delimited_block("keep this line", SHELL_EXPORT_BEGIN, SHELL_EXPORT_END, &block);
+        let block = format!(
+            "{SHELL_EXPORT_BEGIN}\nexport OMEGA_BRIDGE_AUTH_TOKEN='x'\n{SHELL_EXPORT_END}\n"
+        );
+        let once = replace_delimited_block(
+            "keep this line",
+            SHELL_EXPORT_BEGIN,
+            SHELL_EXPORT_END,
+            &block,
+        );
         let twice = replace_delimited_block(&once, SHELL_EXPORT_BEGIN, SHELL_EXPORT_END, &block);
         assert_eq!(once, twice, "the writer is not idempotent");
-        assert!(once.contains("keep this line"), "the operator's content was lost");
+        assert!(
+            once.contains("keep this line"),
+            "the operator's content was lost"
+        );
     }
 
     #[test]
@@ -367,12 +388,25 @@ mod tests {
         )
         .unwrap();
         let keys = read_registered_keys(&path.to_string_lossy()).unwrap();
-        assert_eq!(keys.get("NVIDIA_AGENT_1").map(String::as_str), Some("nvapi-one"));
-        assert_eq!(keys.get("NVIDIA_AGENT_2").map(String::as_str), Some("nvapi-two"));
-        assert_eq!(keys.get("NVIDIA_AGENT_3").map(String::as_str), Some("nvapi-three"));
+        assert_eq!(
+            keys.get("NVIDIA_AGENT_1").map(String::as_str),
+            Some("nvapi-one")
+        );
+        assert_eq!(
+            keys.get("NVIDIA_AGENT_2").map(String::as_str),
+            Some("nvapi-two")
+        );
+        assert_eq!(
+            keys.get("NVIDIA_AGENT_3").map(String::as_str),
+            Some("nvapi-three")
+        );
         assert_eq!(keys.len(), 3);
         // A missing file is an empty set, not an error.
-        assert!(read_registered_keys(&dir.path().join("absent.env").to_string_lossy()).unwrap().is_empty());
+        assert!(
+            read_registered_keys(&dir.path().join("absent.env").to_string_lossy())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// The full refresh path: the credentials land in the rc file inside the
@@ -392,7 +426,10 @@ mod tests {
         let lookup = lookup_for(&home_text);
         export_credentials(&cfg, &keys, &logger, &lookup).unwrap();
         let written = std::fs::read_to_string(&zshrc).unwrap();
-        assert!(written.contains("export EDITOR=vim"), "the operator's content was lost");
+        assert!(
+            written.contains("export EDITOR=vim"),
+            "the operator's content was lost"
+        );
         assert!(written.contains(SHELL_EXPORT_BEGIN));
         assert!(written.contains("export NVIDIA_AGENT_1='nvapi-one'"));
 

@@ -115,7 +115,10 @@ pub fn run_installer_command(
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
-            logger.error("could not build the install plan", &[Attr::string("error", error)]);
+            logger.error(
+                "could not build the install plan",
+                &[Attr::string("error", error)],
+            );
             return 1;
         }
     };
