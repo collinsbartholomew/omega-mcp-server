@@ -15,5 +15,5 @@ path = "src/lib.rs"
 # reader, the upstream client and sha256 are implemented here against std only;
 # the JSON value type and the logger come from the already-ported std-only
 # sibling crates.
-omega-settings = { path = "../omega-settings" }
-omega-logging = { path = "../omega-logging" }
+# No dependencies yet: the router, the state cache and the JSON reader are
+# std-only. The settings and logging crates join when the daemon wiring lands.

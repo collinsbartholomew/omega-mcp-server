@@ -1,18 +1,17 @@
 //! Rust port of Go package `omega/internal/bridge`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
-//! RUST-PORT-PLAN.md at the repository root.
-//!
-//! ## Go files to port
-//! - `internal/bridge/bridge.go`
-//! - `internal/bridge/catalog.go`
-//! - `internal/bridge/responses.go`
-//! - `internal/bridge/anthropic.go`
-//! - `internal/bridge/gemini.go`
-//! - `internal/bridge/warmup.go`
-//! - `internal/bridge/mcp.go`
+//! The bridge is the local endpoint every AI client points at: it holds the
+//! provider keys on its own side, rotates them when one hits a limit, and
+//! speaks three wire protocols. The crate is deliberately dependency-free -
+//! the HTTP/1.1 reader, the upstream client and the JSON handling are written
+//! here against std, and the settings/logging come from the already-ported
+//! std-only sibling crates.
 
-/// Placeholder until the port of this crate lands.
-#[allow(dead_code)]
-pub fn placeholder() {}
+pub mod catalog;
+pub mod http;
+pub mod server;
+
+pub use catalog::{
+    CatalogEntry, PersistedAccount, PersistedModel, PersistedProvider, StateFileCache,
+};
+pub use server::{Config, Server};
