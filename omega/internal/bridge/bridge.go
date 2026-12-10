@@ -169,6 +169,24 @@ type Server struct {
 	// temporarily gated is recognised instead of reported as unknown.
 	roster  map[string]CatalogEntry
 	rrIndex map[string]int
+	// accountIndex maps an account id to its state so the rotation notes are
+	// a map lookup, not an unsynchronised scan of every account on every
+	// request.
+	accountIndex map[string]*accountState
+	// stateCache memoises the parsed provider-state files keyed by path and
+	// invalidated by mtime+size. Re-reading 23 files of ~19 KB per request
+	// (and once per model per account on every refresh) was the bridge's
+	// largest hidden IO cost.
+	stateCache map[string]cachedStateFile
+	stateMu    sync.Mutex
+}
+
+// cachedStateFile is one parsed state file with the stat that validates it.
+type cachedStateFile struct {
+	modTime  time.Time
+	size     int64
+	account  persistedAccount
+	provider persistedProvider
 }
 
 const (
@@ -223,11 +241,15 @@ func New(cfg Config) *Server {
 			ResponseHeaderTimeout: 300 * time.Second,
 			ExpectContinueTimeout: 10 * time.Second,
 		}},
-		accounts: map[string][]*accountState{},
-		byID:     map[string]CatalogEntry{},
+		accounts:     map[string][]*accountState{},
+		byID:         map[string]CatalogEntry{},
+		accountIndex: map[string]*accountState{},
+		stateCache:   map[string]cachedStateFile{},
 	}
 	for _, account := range cfg.Accounts {
-		server.accounts[account.Family] = append(server.accounts[account.Family], &accountState{account: account})
+		state := &accountState{account: account}
+		server.accounts[account.Family] = append(server.accounts[account.Family], state)
+		server.accountIndex[account.ID] = state
 	}
 	return server
 }
@@ -1214,13 +1236,9 @@ func (s *Server) order(accounts []*accountState) []*accountState {
 }
 
 func (s *Server) noteSuccess(accountID string) {
-	for _, accounts := range s.accounts {
-		for _, account := range accounts {
-			if account.account.ID == accountID {
-				account.usage.Add(1)
-				account.cooldownUntil.Store(0)
-			}
-		}
+	if account, ok := s.accountIndex[accountID]; ok {
+		account.usage.Add(1)
+		account.cooldownUntil.Store(0)
 	}
 }
 
@@ -1235,12 +1253,8 @@ func (s *Server) noteFailure(accountID string, status int, retryAfter time.Durat
 	if retryAfter > 0 {
 		until = time.Now().Add(retryAfter)
 	}
-	for _, accounts := range s.accounts {
-		for _, account := range accounts {
-			if account.account.ID == accountID {
-				account.cooldownUntil.Store(until.UnixNano())
-			}
-		}
+	if account, ok := s.accountIndex[accountID]; ok {
+		account.cooldownUntil.Store(until.UnixNano())
 	}
 }
 

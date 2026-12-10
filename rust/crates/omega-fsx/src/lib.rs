@@ -1,14 +1,21 @@
 //! Rust port of Go package `omega/internal/fsx`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
-//! RUST-PORT-PLAN.md at the repository root.
+//! ## Go files ported here
+//! - `internal/fsx/fsx.go` — the public [`replace`] entry point
+//! - `internal/fsx/replace_unix.go` — the Unix body (`os.Rename`)
+//! - `internal/fsx/replace_windows.go` — the Windows body (MoveFileEx/ReplaceFileW)
 //!
-//! ## Go files to port
-//! - `internal/fsx/fsx.go`
-//! - `internal/fsx/replace_unix.go`
-//! - `internal/fsx/replace_windows.go`
+//! The package exists so the settings writer, the self-updater and the client
+//! writers all share one replacement technique instead of each growing a
+//! platform-specific copy, and it stays dependency-free (std only, no crates).
 
-/// Placeholder until the port of this crate lands.
-#[allow(dead_code)]
-pub fn placeholder() {}
+mod replace;
+#[cfg(unix)]
+mod replace_unix;
+#[cfg(windows)]
+mod replace_windows;
+
+pub use replace::replace;
+
+#[cfg(test)]
+mod tests;

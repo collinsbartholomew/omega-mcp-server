@@ -1,0 +1,282 @@
+//! Resolves where each supported client keeps its configuration, per
+//! operating system.
+//!
+//! Ported from `omega/internal/settings/paths.go` (`userHome`, `appData`,
+//! `localAppData`, `firstNonEmpty`, `CrushRcPath`, `CodexPath`,
+//! `ClaudePath`, `ZedSettingsPath`, `GooseProvidersDir`, `HermesPaths`,
+//! `AntigravityPaths`, `AntigravityMCPPath`, `AntigravitySettingsPath`,
+//! `DeepAICodePath`) plus the two platform split files
+//! `omega/internal/settings/zedpath_unix.go`,
+//! `omega/internal/settings/zedpath_windows.go`,
+//! `omega/internal/settings/goosepath_unix.go` and
+//! `omega/internal/settings/goosepath_windows.go`
+//! (`DefaultZedSettingsPath`, `DefaultGooseProvidersDir`).
+//!
+//! A config the tool cannot find is a config the tool cannot write, so
+//! these are not cosmetic: on Windows the clients live under `%APPDATA%`
+//! and `%USERPROFILE%`, not under a dotfile in `$HOME`. Every function
+//! honours the client's own environment override first (a launched shell
+//! may have `CRUSH_GLOBAL_CONFIG` or `CODEX_HOME` set), then falls back to
+//! the platform default, then to the Unix default so a machine the tool has
+//! never seen still resolves.
+
+use std::env;
+use std::path::{Component, PathBuf};
+
+use crate::home::{passwd_home, resolve_home};
+
+/// The operator's home directory, resolved the same way the OS does. It
+/// returns empty when no source knows the home (see
+/// `home::resolve_home` for why the passwd fallback matters).
+///
+/// Ported from `omega/internal/settings/paths.go` (`userHome`).
+pub fn user_home() -> String {
+    resolve_home(&|key: &str| env::var(key).unwrap_or_default()).unwrap_or_default()
+}
+
+/// The roaming application-data directory on Windows
+/// (`%APPDATA%`, normally `C:\Users\<user>\AppData\Roaming`); it is empty
+/// elsewhere.
+///
+/// Ported from `omega/internal/settings/paths.go` (`appData`).
+pub fn app_data() -> String {
+    if !cfg!(windows) {
+        return String::new();
+    }
+    if let Ok(dir) = env::var("APPDATA") {
+        if !dir.is_empty() {
+            return dir;
+        }
+    }
+    let home = user_home();
+    if !home.is_empty() {
+        return join(&[&home, "AppData", "Roaming"]);
+    }
+    String::new()
+}
+
+/// The local application-data directory on Windows; empty elsewhere.
+///
+/// Ported from `omega/internal/settings/paths.go` (`localAppData`).
+pub fn local_app_data() -> String {
+    if !cfg!(windows) {
+        return String::new();
+    }
+    if let Ok(dir) = env::var("LOCALAPPDATA") {
+        if !dir.is_empty() {
+            return dir;
+        }
+    }
+    let home = user_home();
+    if !home.is_empty() {
+        return join(&[&home, "AppData", "Local"]);
+    }
+    String::new()
+}
+
+/// Returns the first value that is set, or an empty string.
+///
+/// Ported from `omega/internal/settings/paths.go` (`firstNonEmpty`).
+pub fn first_non_empty(values: &[&str]) -> String {
+    for value in values {
+        if !value.is_empty() {
+            return (*value).to_string();
+        }
+    }
+    String::new()
+}
+
+/// Joins path elements with the platform separator, skipping empty ones and
+/// cleaning the result, which is what `filepath.Join` does.
+pub(crate) fn join(parts: &[&str]) -> String {
+    let mut path = PathBuf::new();
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        path.push(part);
+    }
+    clean(&path)
+}
+
+/// Applies `filepath.Clean`: collapses `.` and `..` where possible and
+/// removes redundant separators.
+fn clean(path: &std::path::Path) -> String {
+    let mut out = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push_str(&prefix.as_os_str().to_string_lossy()),
+            Component::RootDir => {
+                if !out.ends_with(std::path::MAIN_SEPARATOR) {
+                    out.push(std::path::MAIN_SEPARATOR);
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Go's Clean keeps `..` when it cannot be folded away.
+                if !out.is_empty() && !out.ends_with("..") {
+                    let trimmed = out.trim_end_matches(std::path::MAIN_SEPARATOR);
+                    if let Some(index) = trimmed.rfind(std::path::MAIN_SEPARATOR) {
+                        out.truncate(index + 1);
+                        continue;
+                    }
+                }
+                if !out.is_empty() && !out.ends_with(std::path::MAIN_SEPARATOR) {
+                    out.push(std::path::MAIN_SEPARATOR);
+                }
+                out.push_str("..");
+            }
+            Component::Normal(part) => {
+                let text = part.to_string_lossy();
+                if !out.is_empty() && !out.ends_with(std::path::MAIN_SEPARATOR) {
+                    out.push(std::path::MAIN_SEPARATOR);
+                }
+                out.push_str(&text);
+            }
+        }
+    }
+    out
+}
+
+/// Reads an environment variable, treating an empty value as unset.
+fn env_or_empty(key: &str) -> String {
+    env::var(key).unwrap_or_default()
+}
+
+/// The crushrc the daemon writes. Crush searches the current directory,
+/// then the global config; the global one is the stable target.
+///
+/// Ported from `omega/internal/settings/paths.go` (`CrushRcPath`).
+pub fn crush_rc_path(home: &str) -> String {
+    if let Ok(override_dir) = env::var("CRUSH_GLOBAL_CONFIG") {
+        if !override_dir.is_empty() {
+            // The override points at a config file the operator chose.
+            return override_dir;
+        }
+    }
+    if cfg!(windows) {
+        let profile = first_non_empty(&[&env_or_empty("USERPROFILE"), home]);
+        if !profile.is_empty() {
+            return join(&[&profile, ".config", "crush", "crushrc"]);
+        }
+    }
+    join(&[home, ".config", "crush", "crushrc"])
+}
+
+/// Codex's `config.toml`.
+///
+/// Ported from `omega/internal/settings/paths.go` (`CodexPath`).
+pub fn codex_path(home: &str) -> String {
+    if let Ok(home_dir) = env::var("CODEX_HOME") {
+        if !home_dir.is_empty() {
+            return join(&[&home_dir, "config.toml"]);
+        }
+    }
+    let base = first_non_empty(&[home, &user_home()]);
+    join(&[&base, ".codex", "config.toml"])
+}
+
+/// Claude Code's `settings.json`.
+///
+/// Ported from `omega/internal/settings/paths.go` (`ClaudePath`).
+pub fn claude_path(home: &str) -> String {
+    if let Ok(dir) = env::var("CLAUDE_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return join(&[&dir, "settings.json"]);
+        }
+    }
+    let base = first_non_empty(&[home, &user_home()]);
+    join(&[&base, ".claude", "settings.json"])
+}
+
+/// Zed's `settings.json`.
+///
+/// Ported from `omega/internal/settings/paths.go` (`ZedSettingsPath`).
+/// Note the lookup argument is accepted and ignored, exactly like the Go
+/// signature's `_ = lookup`.
+pub fn zed_settings_path(home: &str, _lookup: &dyn Fn(&str) -> String) -> String {
+    let dir = app_data();
+    if !dir.is_empty() {
+        return join(&[&dir, "Zed", "settings.json"]);
+    }
+    let base = first_non_empty(&[home, &user_home()]);
+    join(&[&base, ".config", "zed", "settings.json"])
+}
+
+/// goose's declarative `custom_providers` directory.
+///
+/// Ported from `omega/internal/settings/paths.go` (`GooseProvidersDir`).
+pub fn goose_providers_dir(home: &str) -> String {
+    if let Ok(root) = env::var("GOOSE_CONFIG_ROOT") {
+        if !root.is_empty() {
+            return join(&[&root, "custom_providers"]);
+        }
+    }
+    let dir = app_data();
+    if !dir.is_empty() {
+        return join(&[&dir, "Block", "goose", "config", "custom_providers"]);
+    }
+    let base = first_non_empty(&[home, &user_home()]);
+    join(&[&base, ".config", "goose", "custom_providers"])
+}
+
+/// hermes's config and its companion `.env`.
+///
+/// Ported from `omega/internal/settings/paths.go` (`HermesPaths`).
+pub fn hermes_paths(home: &str) -> (String, String) {
+    let base = join(&[&first_non_empty(&[home, &user_home()]), ".hermes"]);
+    (join(&[&base, "config.yaml"]), join(&[&base, ".env"]))
+}
+
+/// The Antigravity (Gemini CLI) MCP config and its CLI settings: the MCP
+/// config under `~/.gemini/config`, the CLI settings next to it.
+///
+/// Ported from `omega/internal/settings/paths.go` (`AntigravityPaths`).
+pub fn antigravity_paths(home: &str) -> (String, String) {
+    let base = join(&[&first_non_empty(&[home, &user_home()]), ".gemini"]);
+    (
+        join(&[&base, "config", "mcp_config.json"]),
+        join(&[&base, "antigravity-cli", "settings.json"]),
+    )
+}
+
+/// The Antigravity MCP config (`mcp_config.json`).
+///
+/// Ported from `omega/internal/settings/paths.go` (`AntigravityMCPPath`).
+pub fn antigravity_mcp_path(home: &str) -> String {
+    let (mcp_config, _) = antigravity_paths(home);
+    mcp_config
+}
+
+/// The Antigravity CLI `settings.json`.
+///
+/// Ported from `omega/internal/settings/paths.go` (`AntigravitySettingsPath`).
+pub fn antigravity_settings_path(home: &str) -> String {
+    let (_, settings_path) = antigravity_paths(home);
+    settings_path
+}
+
+/// The deepai-code agent directory (pi).
+///
+/// Ported from `omega/internal/settings/paths.go` (`DeepAICodePath`).
+pub fn deepai_code_path(home: &str) -> String {
+    let base = first_non_empty(&[home, &user_home()]);
+    join(&[&base, ".pi", "agent"])
+}
+
+/// The passwd-derived home, used by the platform helpers that need it.
+pub(crate) fn passwd_home_public() -> String {
+    passwd_home()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_like_filepath() {
+        assert_eq!(join(&["/home/omega", ".config", "crush", "crushrc"]), "/home/omega/.config/crush/crushrc");
+        assert_eq!(join(&["/tmp", "custom", "crushrc"]), "/tmp/custom/crushrc");
+        assert_eq!(join(&["", "a", "", "b"]), "a/b");
+    }
+}

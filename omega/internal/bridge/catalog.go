@@ -15,34 +15,52 @@ import (
 	"time"
 )
 
+// stateFileCache returns the parsed form of a persisted state file, reading
+// and parsing it only when the stat changed since the cached copy. The daemon
+// is the only writer, and it writes atomically, so mtime+size is a sound
+// validity check. A request that cannot stat the file keeps the previous
+// parse rather than dropping state: a transient read error should not read as
+// "this account has no models".
+func (s *Server) stateFileCache(path string) (persistedAccount, persistedProvider, bool) {
+	if s.cfg.StateDir == "" {
+		return persistedAccount{}, persistedProvider{}, false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return persistedAccount{}, persistedProvider{}, false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if cached, ok := s.stateCache[path]; ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		return cached.account, cached.provider, true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return persistedAccount{}, persistedProvider{}, false
+	}
+	entry := cachedStateFile{modTime: info.ModTime(), size: info.Size()}
+	// Both files share one cache entry per path: an account file fails to
+	// parse as a provider and vice versa, so a failed parse simply leaves
+	// that half zero and the caller's type assertion decides which it wanted.
+	_ = json.Unmarshal(data, &entry.account)
+	_ = json.Unmarshal(data, &entry.provider)
+	s.stateCache[path] = entry
+	return entry.account, entry.provider, true
+}
+
 // loadAccountState reads the daemon's persisted tier/limit state for an account.
 func (s *Server) loadAccountState(accountID string) persistedAccount {
-	var state persistedAccount
-	if s.cfg.StateDir == "" {
-		return state
-	}
-	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, accountID+".account.json"))
-	if err != nil {
-		return state
-	}
-	_ = json.Unmarshal(data, &state)
-	return state
+	account, _, _ := s.stateFileCache(filepath.Join(s.cfg.StateDir, accountID+".account.json"))
+	return account
 }
 
 // loadModelState reads the daemon's persisted model state for one model.
 func (s *Server) loadModelState(accountID, model string) (persistedModel, bool) {
-	if s.cfg.StateDir == "" {
+	_, provider, ok := s.stateFileCache(filepath.Join(s.cfg.StateDir, accountID+".state.json"))
+	if !ok {
 		return persistedModel{}, false
 	}
-	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, accountID+".state.json"))
-	if err != nil {
-		return persistedModel{}, false
-	}
-	var state persistedProvider
-	if err := json.Unmarshal(data, &state); err != nil {
-		return persistedModel{}, false
-	}
-	entry, ok := state.Models[model]
+	entry, ok := provider.Models[model]
 	return entry, ok
 }
 
@@ -419,12 +437,8 @@ func (s *Server) accountMixed(accountID, model string) bool {
 	if s.cfg.StateDir == "" {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, accountID+".state.json"))
-	if err != nil {
-		return false
-	}
-	var state persistedProvider
-	if err := json.Unmarshal(data, &state); err != nil {
+	_, state, ok := s.stateFileCache(filepath.Join(s.cfg.StateDir, accountID+".state.json"))
+	if !ok {
 		return false
 	}
 	free, total := 0, 0

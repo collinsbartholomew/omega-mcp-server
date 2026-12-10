@@ -140,6 +140,12 @@ func keyID(public ed25519.PublicKey) []byte {
 // before deciding, so a key file that ends in "\n" verifies instead of
 // failing with a byte count that looks like a corrupt key.
 func normalizePublicKey(key []byte) ([]byte, error) {
+	// Raw key bytes are never trimmed: a 32-byte key whose final byte happens
+	// to be 0x0A would otherwise be shortened into a 31-byte "corrupt" key.
+	// Only the base64 text form is trimmed of its newline.
+	if len(key) == ed25519.PublicKeySize {
+		return key, nil
+	}
 	trimmed := bytes.TrimSpace(key)
 	if len(trimmed) == ed25519.PublicKeySize {
 		return trimmed, nil
