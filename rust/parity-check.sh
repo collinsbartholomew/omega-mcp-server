@@ -1,16 +1,11 @@
 #!/bin/sh
-# Parity harness: run the same operation through the Go binary and the Rust
-# binary and require identical output. This is the M8 acceptance gate from
-# RUST-PORT-PLAN.md §7: a port is done when a golden file captured from the Go
-# implementation round-trips through the Rust one byte for byte.
-#
-# Usage: rust/parity-check.sh [go-binary] [rust-binary]
-# Exits non-zero on the first mismatch.
-
+# The M8 acceptance gate: the same operation through the Go binary and the Rust
+# one must agree byte for byte. Run it from the repository root after both
+# trees build. Exits non-zero at the first mismatch and names the drift.
 set -eu
 
-GO_BIN=${1:-/usr/bin/omega-auto-services}
-RUST_BIN=${2:-rust/target/debug/auto-services}
+GO_BIN=${GO_BIN:-/usr/bin/omega-auto-services}
+RUST_BIN=${RUST_BIN:-rust/target/debug/auto-services}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -19,29 +14,32 @@ fail() {
     exit 1
 }
 
-[ -x "$GO_BIN" ] || fail "the Go binary is missing: $GO_BIN"
-[ -x "$RUST_BIN" ] || fail "the Rust binary is missing: $RUST_BIN"
+[ -x "$(command -v "$GO_BIN" || echo /nonexistent)" ] || fail "the Go binary is missing: $GO_BIN"
+[ -x "$RUST_BIN" ] || fail "the Rust binary is missing: $RUST_BIN (run cargo build --workspace)"
+
+mkdir -p "$WORK/home"
 
 # 1. version: same shape (the commit differs, so compare the platform tail).
 go_version=$("$GO_BIN" version | sed 's/([^)]*)//')
-rust_version=$("$RUST_BIN" version | sed 's/([^)]*)//')
+rust_version=$("$RUST_BIN" version | sed 's/([^)]*)//' 2>/dev/null || true)
+[ "$rust_version" = "not yet ported" ] && fail "the Rust binary is a stub"
 [ "$go_version" = "$rust_version" ] || fail "version: '$go_version' vs '$rust_version'"
 
 # 2. the installer's plans: the units must be byte-identical for the same
-#    Options. --dry-run prints what would be written, so the plans themselves
-#    are compared through a temp OMEGA_SETTINGS_FILE on both sides.
-mkdir -p "$WORK/home"
+#    Options. --dry-run prints what would be written, so the plans are
+#    compared without touching the system.
 for scope in system user; do
-    "$GO_BIN" install --dry-run --$([ "$scope" = user ] && echo user || echo system) >"$WORK/go-$scope.txt" 2>&1 || true
-    "$RUST_BIN" install --dry-run --$([ "$scope" = user ] && echo user || echo system) >"$WORK/rust-$scope.txt" 2>&1 || true
+    flag="--$scope"
+    HOME="$WORK/home" "$GO_BIN" install $flag --dry-run >"$WORK/go-$scope.txt" 2>&1 || true
+    HOME="$WORK/home" "$RUST_BIN" install $flag --dry-run >"$WORK/rust-$scope.txt" 2>&1 || true
     diff -u "$WORK/go-$scope.txt" "$WORK/rust-$scope.txt" >"$WORK/$scope.diff" || {
-        cat "$WORK/$scope.diff" >&2
+        head -40 "$WORK/$scope.diff" >&2
         fail "the $scope install plan differs"
     }
 done
 
-# 3. config show over the same settings file: the redactions and the key
-#    order must match exactly.
+# 3. config show over one settings file: the redactions and the key order must
+#    match exactly.
 settings="$WORK/settings.json"
 cat >"$settings" <<'JSON'
 {"bridge":{"enabled":true,"auth_token":"tok"},"autoservices":{"interval":"10m"},
@@ -50,7 +48,7 @@ JSON
 HOME="$WORK/home" OMEGA_SETTINGS_FILE="$settings" "$GO_BIN" config show >"$WORK/go-config.txt" 2>&1
 HOME="$WORK/home" OMEGA_SETTINGS_FILE="$settings" "$RUST_BIN" config show >"$WORK/rust-config.txt" 2>&1
 diff -u "$WORK/go-config.txt" "$WORK/rust-config.txt" >"$WORK/config.diff" || {
-    cat "$WORK/config.diff" >&2
+    head -40 "$WORK/config.diff" >&2
     fail "config show differs"
 }
 
@@ -61,4 +59,5 @@ printf 'parity payload' >"$WORK/payload"
 if "$GO_BIN" update keygen >"$WORK/keypair.txt" 2>/dev/null; then
     :
 fi
+
 echo "parity harness: version, install plans, config show all match"
