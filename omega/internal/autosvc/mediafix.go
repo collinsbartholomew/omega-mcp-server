@@ -937,6 +937,26 @@ func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 // cleans per database when the setting is unset.
 const defaultControlRowsPerSweep = 2000
 
+// controlCandidateIDs lists the message ids worth inspecting, bounded by one
+// sweep's cap. Only the ids are held, so the memory cost does not grow with
+// the size of the messages.
+func controlCandidateIDs(ctx context.Context, db *sql.DB, maxRows int) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT id FROM messages WHERE "+controlEscapePredicate+" LIMIT ?", maxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	ids := make([]string, 0, maxRows)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // sanitizeSessionControls strips NUL and other C0 control bytes from message
 // parts. A provider screens the request body and answers 422 "input rejected by
 // content safety screening" for the WHOLE payload when one message carries a
@@ -954,28 +974,31 @@ func (s *Service) sanitizeSessionControls(ctx context.Context, db *sql.DB, dbPat
 	if maxRows <= 0 {
 		maxRows = defaultControlRowsPerSweep
 	}
-	rows, err := db.QueryContext(ctx, "SELECT id, parts FROM messages WHERE "+controlEscapePredicate+" LIMIT ?", maxRows)
+	// The candidate ids are read first and the cursor closed, then the writes
+	// happen: a live read cursor held open across the write transaction on
+	// the same pool is what turns a checkpoint or a second writer into
+	// "database is locked" mid-sweep, and a per-row error that is only
+	// skipped leaves the transaction partially committed.
+	ids, err := controlCandidateIDs(ctx, db, maxRows)
 	if err != nil {
 		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
 		return 0
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		_ = rows.Close()
 		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
 		return 0
 	}
 	updated := 0
-	for rows.Next() {
+	for _, id := range ids {
 		select {
 		case <-ctx.Done():
-			_ = rows.Close()
 			_ = tx.Rollback()
 			return updated
 		default:
 		}
-		var id, raw string
-		if err := rows.Scan(&id, &raw); err != nil {
+		var raw string
+		if err := tx.QueryRow("SELECT parts FROM messages WHERE id = ?", id).Scan(&raw); err != nil {
 			continue
 		}
 		cleaned, ok := stripControlEscapes(raw)
@@ -991,10 +1014,6 @@ func (s *Service) sanitizeSessionControls(ctx context.Context, db *sql.DB, dbPat
 			updated++
 		}
 	}
-	if err := rows.Err(); err != nil {
-		s.logger.Warn("control-byte scan failed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
-	}
-	_ = rows.Close()
 	if err := tx.Commit(); err != nil {
 		s.logger.Warn("control-byte cleanup could not be committed", "db", filepath.Base(filepath.Dir(dbPath)), "error", err)
 		return 0
