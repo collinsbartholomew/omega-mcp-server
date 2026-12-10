@@ -597,3 +597,82 @@ Instructions served: "for all the agent softwares supported, i want you to check
 - **Overload spreading**: an account answering 503/502/504 is a queue depth, not a broken key, so it is stood down for 15 seconds rather than the whole cooldown and returns to the rotation almost immediately; only a real limit (429/402/403) benches for its Retry-After. When every account answers the same way the client is told what the provider said, carrying the widest Retry-After seen across the rotation, so an overload reads as a recoverable 503 instead of a synthetic 429 over it.
 - **x-api-key is a credential source** on the Anthropic surface: Claude Code sends it for ANTHROPIC_API_KEY and the bridge answers 401 without it.
 - **The MCP server is registered in Crush** (`mcp add omega` in the managed crushrc block, with the repeated `--args` form), so the model catalog, chat and limits tools are available wherever Claude and Antigravity already had them, subject to the same `mcp.enabled` switch.
+
+---
+
+## Phase 22 — The audit cycle: release-blocking defects, identity parity, the state cache
+
+Instructions: "run the build without resource limit ... then update the one on
+the system", then "port the entire project to pure rust ... revisit the entire
+deduped prompts one by one ... check the community for research data ... update
+all docs properly too and push to github ... every direct behavioural instruction
+must be appended to the AGENTS md file".
+
+Steps (each verified live before moving on; the daemon restarted in under five
+seconds on every deploy, and the model allowlists kept refreshing):
+
+- **The model allowlists were frozen.** The systemd sync unit is the only
+  component that probes providers, and it was written without the operator
+  identity the daemon unit carries, so under systemd's bare environment it could
+  not resolve a home directory and exited before doing any work. It then lost a
+  race for the daemon lock to a daemon that held the lock for its entire
+  lifetime. The installer writes the sync unit with the daemon's User/HOME/
+  config-home lines (omitted for a user-scope install, where systemd rejects
+  them); configuration loading falls back to the account database when no HOME
+  is exported, which is what a system unit looks like; the run daemon yields the
+  lock while idle and takes it per pass; and the once pass waits for an in-flight
+  sweep. Live: the sync unit exits 0 and the catalog refreshes.
+- **Release signing** (Ed25519, stdlib only): `update keygen`, `update sign`, and
+  `update verify <file> [key]` which works offline, with or without a pinned
+  key. A pinned key file with a trailing newline decodes the same as the raw
+  bytes (a raw key is never trimmed), and the token is only sent to GitHub's
+  hosts. v1.4.0 is published with 24 signed assets.
+- **The .deb put its maintainer scripts in the data archive**, where dpkg
+  extracts them to `/postinst` and `/prerm` and never runs them, so `apt install`
+  installed the binaries but never enabled the service; they now live in the
+  control archive and enable the units the package ships. The rpm had the same
+  house style and now derives its unit names from the unit set. cmd/setup
+  panicked on a nil logger, which killed the Windows setup after it copied the
+  binaries.
+- **Bridge corrections**: a malformed body is no longer reported as a missing
+  model; an invalid conversation is refused before a provider call; unknown
+  paths answer a JSON envelope with the route list; `/health` aliases
+  `/healthz`; POST surfaces answer 405 with `Allow`; an oversized Anthropic body
+  answers 413; a plain upstream 500 benches 15s instead of 2 minutes and no
+  longer re-runs the whole rotation; an empty relaying provider body is replaced
+  by a bridge-owned error; the query-string credential is Gemini-only (URLs land
+  in logs and history); a provider serving a different model than requested is
+  annotated and logged; the served id carries the `:free` marker the allowlist
+  writer already carried (decided before dedup, so the model is not served
+  twice); the Anthropic stream numbers every block from one counter, stops them
+  in open order, and maps stop_reason from the upstream finish reason.
+- **Identity parity across the desktop platforms**: the Windows service now
+  carries the operator's environment (HOME/USERPROFILE/XDG plus the probing
+  flag) through its registry key, the macOS sync job carries
+  EnvironmentVariables, the daemon plist carries UserName in system scope, logs
+  move to ~/Library/Logs in user scope, and the Windows sync task runs a small
+  wrapper because schtasks cannot set an environment. Each platform's plan
+  asserts these invariants in its own test.
+- **The media fixer proves what it strips**: the verification read the wrong key
+  for tool_result (always zero, so success was claimed blind), the nested branch
+  blanked any 500-byte payload without proving it was media (destroying long
+  text tool results), and the SQL pre-filter did not know MP4/WebM, so every
+  video blob was invisible. Fixed, with tests.
+- **The bridge stopped re-reading 23 state files per request**: parsed state is
+  memoised per path and validated by mtime+size, and the rotation notes are
+  index lookups instead of an unsynchronised scan of every account. `/v1/models`
+  went from 250-470 ms to ~2-12 ms.
+- **The Rust port begins** (`rust/`, 38 crates mirroring the Go packages,
+  pure-Rust, edition 2024): plan at `RUST-PORT-PLAN.md`, milestones M1-M8.
+- **Docs**: AGENTS.md (the behavioural rules, with the code that enforces each),
+  the platform parity audit, the release playbook, and prompt-coverage reports
+  for all 482 prompts (109 fully implemented, 98 partial, 133 not implemented in
+  the ranges reviewed; the gaps are research memos and product surface this
+  repository does not claim).
+
+Corrections to earlier phases: the "full suite green" notes were true at the
+time of each phase but are no longer - keep the verb tense per phase. Phase 20's
+`releaseAndReacquire` is now referenced only by its own test; the daemon's live
+mechanism is the per-pass lock. Phase 15's `:free` marker now actually reaches
+the catalog entry (it was decided after the dedup check, so the map key and the
+advertised id disagreed).
