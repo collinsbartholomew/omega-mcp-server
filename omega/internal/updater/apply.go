@@ -3,7 +3,6 @@ package updater
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -64,34 +63,65 @@ func Apply(ctx context.Context, client *http.Client, manifestURL string, artifac
 	if artifact.Size > 0 && resp.ContentLength > 0 && resp.ContentLength != artifact.Size {
 		return fmt.Errorf("download %s: Content-Length %d does not match manifest size %d", artifact.Name, resp.ContentLength, artifact.Size)
 	}
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+	// The artifact streams straight to the temp file the binary will be
+	// installed from: reading it whole into RAM and then copying the member
+	// out of that buffer cost twice the artifact size on a unit the systemd
+	// unit caps at MemoryMax=512M. The checksum is computed while it copies,
+	// so nothing is held for it either.
+	dir := filepath.Dir(targetPath)
+	downloadTemp, err := os.CreateTemp(dir, ".omega-update-download-*")
 	if err != nil {
 		return err
 	}
-	if artifact.Size > 0 && int64(len(payload)) != artifact.Size {
-		return fmt.Errorf("download %s: %d bytes on disk, manifest says %d", artifact.Name, len(payload), artifact.Size)
+	downloadName := downloadTemp.Name()
+	defer func() { _ = os.Remove(downloadName) }()
+	hasher := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(downloadTemp, hasher), io.LimitReader(resp.Body, maxArtifactBytes))
+	if err != nil {
+		_ = downloadTemp.Close()
+		return fmt.Errorf("download %s: %w", artifact.Name, err)
+	}
+	if copied >= maxArtifactBytes {
+		_ = downloadTemp.Close()
+		return fmt.Errorf("download %s: larger than the %d-byte cap", artifact.Name, int64(maxArtifactBytes))
+	}
+	if artifact.Size > 0 && copied != artifact.Size {
+		_ = downloadTemp.Close()
+		return fmt.Errorf("download %s: %d bytes on disk, manifest says %d", artifact.Name, copied, artifact.Size)
 	}
 	if requireChecksum {
-		sum := sha256.Sum256(payload)
-		if !strings.EqualFold(hex.EncodeToString(sum[:]), artifact.SHA256) {
-			return fmt.Errorf("checksum mismatch for %s: expected %s, got %s", artifact.Name, artifact.SHA256, hex.EncodeToString(sum[:]))
+		sum := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(sum, artifact.SHA256) {
+			_ = downloadTemp.Close()
+			return fmt.Errorf("checksum mismatch for %s: expected %s, got %s", artifact.Name, artifact.SHA256, sum)
 		}
 	}
 	if len(publicKey) > 0 {
+		// Ed25519 signs the message itself rather than a digest, so the
+		// verification reads the file once; everything else streams.
+		payload, readErr := os.ReadFile(downloadName)
+		if readErr != nil {
+			_ = downloadTemp.Close()
+			return readErr
+		}
 		if err := verifyArtifactSignature(ctx, client, manifestURL, artifact, payload, publicKey); err != nil {
+			_ = downloadTemp.Close()
 			return err
 		}
 	}
 
-	binary, err := extractBinary(artifact.Name, payload)
+	binary, err := extractBinaryFromFile(artifact.Name, downloadName)
 	if err != nil {
+		_ = downloadTemp.Close()
 		return err
 	}
 	if len(binary) == 0 {
+		_ = downloadTemp.Close()
 		return errors.New("archive does not contain the auto-services binary")
 	}
+	_ = downloadTemp.Close()
 
-	dir := filepath.Dir(targetPath)
+	// The install image is its own temp file, synced and renamed into place.
 	temp, err := os.CreateTemp(dir, ".omega-update-*")
 	if err != nil {
 		return err
@@ -126,6 +156,11 @@ func Apply(ctx context.Context, client *http.Client, manifestURL string, artifac
 	}
 	return nil
 }
+
+// maxArtifactBytes caps a downloaded release archive. The manifest publishes
+// the size, and the download is refused as soon as it passes this bound rather
+// than after the fact.
+const maxArtifactBytes = int64(512 << 20)
 
 // resolveArtifactURL builds the asset URL from the manifest URL's directory:
 // https://host/repo/releases/download/v1.2.3/latest.json + name.
@@ -220,10 +255,22 @@ func restorePrevious(targetPath string) error {
 
 // extractBinary pulls "omega-auto-services" (or its .exe variant) out of a
 // tar.gz or zip archive.
-func extractBinary(name string, payload []byte) ([]byte, error) {
+// extractBinaryFromFile reads the auto-services binary out of the downloaded
+// archive at path. Reading from the file keeps the whole archive out of memory:
+// only the member is held.
+func extractBinaryFromFile(name, path string) ([]byte, error) {
 	switch {
 	case strings.HasSuffix(name, ".zip"):
-		reader, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = file.Close() }()
+		info, err := file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		reader, err := zip.NewReader(file, info.Size())
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +286,12 @@ func extractBinary(name string, payload []byte) ([]byte, error) {
 			return io.ReadAll(io.LimitReader(handle, 512<<20))
 		}
 	case strings.HasSuffix(name, ".tar.gz"), strings.HasSuffix(name, ".tgz"):
-		gz, err := gzip.NewReader(bytes.NewReader(payload))
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = file.Close() }()
+		gz, err := gzip.NewReader(file)
 		if err != nil {
 			return nil, err
 		}
