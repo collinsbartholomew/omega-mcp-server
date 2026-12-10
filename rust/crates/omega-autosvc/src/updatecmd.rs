@@ -306,14 +306,14 @@ fn run_apply_with_target(
     }
     println!("installed {} at {}", update.remote.version, target);
     for arg in args {
-        if arg == "--restart" {
-            if let Err(err) = omega_updater::reexec(target) {
-                logger.error(
-                    "re-exec failed; restart the service to use the new version",
-                    &[Attr::string("error", err.to_string())],
-                );
-                return 1;
-            }
+        if arg == "--restart"
+            && let Err(err) = omega_updater::reexec(target)
+        {
+            logger.error(
+                "re-exec failed; restart the service to use the new version",
+                &[Attr::string("error", err.to_string())],
+            );
+            return 1;
         }
     }
     0

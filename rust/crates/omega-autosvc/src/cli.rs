@@ -1042,45 +1042,45 @@ fn run_daemon(
             }
         }
         let now = Instant::now();
-        if let Some(due) = cycle_due {
-            if now >= due {
-                let cycle_start = service.now();
-                daemon_pass(&current, logger.as_ref(), "cycle", &mut || {
-                    let report = service.run_cycle();
-                    let signature = current.provider_signature();
-                    if signature != last_providers {
-                        // An account that appeared after startup must reach
-                        // every client config, not only the ones a cycle
-                        // happens to touch.
-                        last_providers = signature;
-                        logger.info(
-                            "provider set changed; rewriting every client config",
-                            &[num("providers", current.providers.len() as i64)],
-                        );
-                        let _ = writers.write_all(&current, logger);
-                    } else if any_applied(&report) {
-                        // An allowlist that changed mid-cycle (a recovered
-                        // limit, a new catalog entry) must reach every client
-                        // config now, not at the next restart: the writers are
-                        // idempotent, so this is cheap.
-                        let _ = writers.write_all(&current, logger);
-                    }
-                    if shutdown.load(Ordering::SeqCst) {
-                        logger.info(
-                            "shutdown requested during cycle; allowlists left unchanged",
-                            &[],
-                        );
-                        return;
-                    }
-                    let now = service.now();
-                    let mut next = cycle_start + current.interval;
-                    if next <= now {
-                        next = now + current.interval;
-                    }
-                    cycle_at = next;
-                    cycle_due = current.probing_enabled.then_some(cycle_at);
-                });
-            }
+        if let Some(due) = cycle_due
+            && now >= due
+        {
+            let cycle_start = service.now();
+            daemon_pass(&current, logger.as_ref(), "cycle", &mut || {
+                let report = service.run_cycle();
+                let signature = current.provider_signature();
+                if signature != last_providers {
+                    // An account that appeared after startup must reach
+                    // every client config, not only the ones a cycle
+                    // happens to touch.
+                    last_providers = signature;
+                    logger.info(
+                        "provider set changed; rewriting every client config",
+                        &[num("providers", current.providers.len() as i64)],
+                    );
+                    let _ = writers.write_all(&current, logger);
+                } else if any_applied(&report) {
+                    // An allowlist that changed mid-cycle (a recovered
+                    // limit, a new catalog entry) must reach every client
+                    // config now, not at the next restart: the writers are
+                    // idempotent, so this is cheap.
+                    let _ = writers.write_all(&current, logger);
+                }
+                if shutdown.load(Ordering::SeqCst) {
+                    logger.info(
+                        "shutdown requested during cycle; allowlists left unchanged",
+                        &[],
+                    );
+                    return;
+                }
+                let now = service.now();
+                let mut next = cycle_start + current.interval;
+                if next <= now {
+                    next = now + current.interval;
+                }
+                cycle_at = next;
+                cycle_due = current.probing_enabled.then_some(cycle_at);
+            });
         }
 
         let _ = reload_tx;

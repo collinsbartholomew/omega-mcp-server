@@ -302,8 +302,11 @@ mod tests {
     fn write_and_print_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let mut cfg = Config::default();
-        cfg.status_file = path.to_string_lossy().into_owned();
+        let cfg = Config {
+            status_file: path.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let mut cfg = cfg;
         write_status(&cfg, &report(), None, 1_700_000_000, 3.0).unwrap();
         #[cfg(unix)]
         {

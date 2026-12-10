@@ -49,11 +49,11 @@ pub fn clean(path: &str) -> String {
         match element {
             "" | "." => {}
             ".." => {
-                if let Some(last) = out.last() {
-                    if *last != ".." {
-                        out.pop();
-                        continue;
-                    }
+                if let Some(last) = out.last()
+                    && *last != ".."
+                {
+                    out.pop();
+                    continue;
                 }
                 if !rooted {
                     out.push("..");

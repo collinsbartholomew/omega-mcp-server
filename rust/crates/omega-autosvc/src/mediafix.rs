@@ -1394,9 +1394,8 @@ pub fn find_media_slots(parts_json: &str) -> Vec<MediaSlot> {
                         part_index: index,
                         kind: "tool_result_nested",
                         size: payload.len(),
-                            });
-                        }
-                    }
+                    });
+                    continue;
                 }
             }
             "binary" => {
@@ -1538,35 +1537,34 @@ pub fn apply_session_plan(
             let mut blanked = 0;
             match slot.kind {
                 "tool_result" => {
-                    if let Some(value) = string_field(&data, "data") {
-                        if !value.is_empty() {
-                            set_field(&mut parts[slot.part_index], "data", |inner| {
-                                set_string(inner, "data", "")
-                            });
-                            blanked = value.len();
-                        }
+                    if let Some(value) = string_field(&data, "data")
+                        && !value.is_empty()
+                    {
+                        set_field(&mut parts[slot.part_index], "data", |inner| {
+                            set_string(inner, "data", "")
+                        });
+                        blanked = value.len();
                     }
                 }
                 "tool_result_nested" => {
-                    if let Some(inner) = object_field(&data, "data") {
-                        if let Some(value) = string_field(inner, "Data") {
-                            if !value.is_empty() {
-                                set_field(&mut parts[slot.part_index], "data", |outer| {
-                                    set_string(outer, "Data", "")
-                                });
-                                blanked = value.len();
-                            }
-                        }
+                    if let Some(inner) = object_field(&data, "data")
+                        && let Some(value) = string_field(inner, "Data")
+                        && !value.is_empty()
+                    {
+                        set_field(&mut parts[slot.part_index], "data", |outer| {
+                            set_string(outer, "Data", "")
+                        });
+                        blanked = value.len();
                     }
                 }
                 "binary" => {
-                    if let Some(value) = string_field(&data, "Data") {
-                        if !value.is_empty() {
-                            set_field(&mut parts[slot.part_index], "data", |inner| {
-                                set_string(inner, "Data", "")
-                            });
-                            blanked = value.len();
-                        }
+                    if let Some(value) = string_field(&data, "Data")
+                        && !value.is_empty()
+                    {
+                        set_field(&mut parts[slot.part_index], "data", |inner| {
+                            set_string(inner, "Data", "")
+                        });
+                        blanked = value.len();
                     }
                 }
                 _ => {}
@@ -1739,7 +1737,7 @@ fn is_control_byte(ch: char) -> bool {
 /// anything changed.
 ///
 /// Go: `func stripControlsDeep(value any) bool`.
-fn strip_controls_deep(value: &mut Vec<(String, JsonValue)>) -> bool {
+fn strip_controls_deep(value: &mut [(String, JsonValue)]) -> bool {
     let mut changed = false;
     for (_, inner) in value.iter_mut() {
         if controls_deep_value(inner) {
@@ -1753,10 +1751,7 @@ fn strip_controls_deep(value: &mut Vec<(String, JsonValue)>) -> bool {
 /// The value form of [`strip_controls_deep`].
 fn controls_deep_value(value: &mut JsonValue) -> bool {
     match value {
-        JsonValue::String(text) => {
-            let clean = strip_control_characters(text);
-            if clean != *text { true } else { false }
-        }
+        JsonValue::String(text) => strip_control_characters(text) != *text,
         JsonValue::Object(entries) => strip_controls_deep(entries),
         JsonValue::Array(items) => {
             let mut changed = false;
@@ -1775,7 +1770,7 @@ fn controls_deep_value(value: &mut JsonValue) -> bool {
 /// Returns `value` with control bytes stripped at every depth.
 ///
 /// Go: `func deepClean(value any) any`.
-fn deep_clean(value: &mut Vec<(String, JsonValue)>) {
+fn deep_clean(value: &mut [(String, JsonValue)]) {
     for (_, inner) in value.iter_mut() {
         deep_clean_value(inner);
     }
@@ -2296,20 +2291,19 @@ pub fn run_media_fix(
         if deadline.is_some_and(|deadline| Instant::now() > deadline) {
             return Ok(fixed);
         }
-        if cfg.max_db_bytes > 0 {
-            if let Ok(info) = std::fs::metadata(&db_path) {
-                if info.len() > cfg.max_db_bytes as u64 {
-                    logger.warn(
-                        "media-fix skipped oversized database",
-                        &[
-                            Attr::string("db", db_path.clone()),
-                            num("size_bytes", info.len() as i64),
-                            num("max_bytes", cfg.max_db_bytes),
-                        ],
-                    );
-                    continue;
-                }
-            }
+        if cfg.max_db_bytes > 0
+            && let Ok(info) = std::fs::metadata(&db_path)
+            && info.len() > cfg.max_db_bytes as u64
+        {
+            logger.warn(
+                "media-fix skipped oversized database",
+                &[
+                    Attr::string("db", db_path.clone()),
+                    num("size_bytes", info.len() as i64),
+                    num("max_bytes", cfg.max_db_bytes),
+                ],
+            );
+            continue;
         }
         let db_name = crate::paths::base(&crate::paths::dir(&db_path));
         for session in store.sessions()? {

@@ -133,8 +133,10 @@ mod tests {
     /// the credential reaches stdout.
     #[test]
     fn bridge_credential_is_printed_when_no_provider_is_named() {
-        let mut cfg = Config::default();
-        cfg.bridge_token = "bridge-token".to_string();
+        let mut cfg = Config {
+            bridge_token: "bridge-token".to_string(),
+            ..Config::default()
+        };
         // The command writes to stdout, so the exit code is what a test can
         // assert without capturing the process's stdout.
         assert_eq!(run_token_command(&[], &cfg), 0);

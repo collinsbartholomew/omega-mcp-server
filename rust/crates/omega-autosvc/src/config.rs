@@ -946,17 +946,20 @@ mod tests {
 
     #[test]
     fn validate_rejects_broken_config() {
-        let mut cfg = Config::default();
-        cfg.base_url = "https://integrate.api.nvidia.com/v1".to_string();
-        cfg.interval = Duration::from_secs(60);
-        cfg.model_list_refresh_interval = Duration::from_secs(30);
-        cfg.probe_timeout = Duration::from_secs(60);
-        cfg.concurrency = 2;
-        cfg.max_probe_concurrency = 2;
-        cfg.healthy_recheck_interval = Duration::from_secs(60);
-        cfg.media_recheck_interval = Duration::from_secs(60);
-        cfg.config_dir = "/tmp/config".to_string();
-        cfg.state_dir = "/tmp/state".to_string();
+        let cfg = Config {
+            base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+            interval: Duration::from_secs(60),
+            model_list_refresh_interval: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(60),
+            concurrency: 2,
+            max_probe_concurrency: 2,
+            healthy_recheck_interval: Duration::from_secs(60),
+            media_recheck_interval: Duration::from_secs(60),
+            config_dir: "/tmp/config".to_string(),
+            state_dir: "/tmp/state".to_string(),
+            ..Config::default()
+        };
+        let mut cfg = cfg;
         cfg.validate().unwrap();
         assert_eq!(cfg.model_list_refresh_interval, Duration::from_secs(30));
 
@@ -986,23 +989,26 @@ mod tests {
 
     #[test]
     fn provider_signature_tracks_the_account_set() {
-        let mut cfg = Config::default();
-        cfg.providers = vec![
-            Provider {
-                id: "nvidia2".to_string(),
-                key_var: "NVIDIA_AGENT_2".to_string(),
-                base_url: "https://a/v1".to_string(),
-                models_policy: "all".to_string(),
-                ..Provider::default()
-            },
-            Provider {
-                id: "nvidia1".to_string(),
-                key_var: "NVIDIA_AGENT_1".to_string(),
-                base_url: "https://b/v1".to_string(),
-                models_policy: "free_only".to_string(),
-                ..Provider::default()
-            },
-        ];
+        let cfg = Config {
+            providers: vec![
+                Provider {
+                    id: "nvidia2".to_string(),
+                    key_var: "NVIDIA_AGENT_2".to_string(),
+                    base_url: "https://a/v1".to_string(),
+                    models_policy: "all".to_string(),
+                    ..Provider::default()
+                },
+                Provider {
+                    id: "nvidia1".to_string(),
+                    key_var: "NVIDIA_AGENT_1".to_string(),
+                    base_url: "https://b/v1".to_string(),
+                    models_policy: "free_only".to_string(),
+                    ..Provider::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let mut cfg = cfg;
         let signature = cfg.provider_signature();
         // Go sorts the joined ids, so account 1 comes first.
         assert!(
