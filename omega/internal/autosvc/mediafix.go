@@ -216,7 +216,11 @@ type sessionPlan struct {
 // mediaCandidatePredicate matches messages that may carry base64 media. It
 // follows the same structure the detection uses, so ordinary text that
 // happens to mention a base64 prefix is not pulled into the scan.
-const mediaCandidatePredicate = `(parts LIKE '%"MIMEType":"image/%' OR parts LIKE '%"MIMEType":"audio/%' OR parts LIKE '%"MIMEType":"video/%' OR parts LIKE '%"data":"iVBOR%' OR parts LIKE '%"data":"/9j/%' OR parts LIKE '%"data":"R0lGOD%' OR parts LIKE '%"data":"UklGR%' OR parts LIKE '%"Data":"iVBOR%' OR parts LIKE '%"Data":"/9j/%' OR parts LIKE '%"Data":"R0lGOD%' OR parts LIKE '%"Data":"UklGR%')`
+// MP4/MOV begin with a four-byte box size (0x00000018...), so their base64
+// starts "AAAA"; WebM starts with the EBML magic (0x1A45DFA3 -> "GkXf").
+// These prefixes are deliberately loose pre-filters: every row they match is
+// checked by isBase64Media before anything is blanked.
+const mediaCandidatePredicate = `(parts LIKE '%"MIMEType":"image/%' OR parts LIKE '%"MIMEType":"audio/%' OR parts LIKE '%"MIMEType":"video/%' OR parts LIKE '%"data":"iVBOR%' OR parts LIKE '%"data":"/9j/%' OR parts LIKE '%"data":"R0lGOD%' OR parts LIKE '%"data":"UklGR%' OR parts LIKE '%"data":"AAAA%' OR parts LIKE '%"data":"GkXf%' OR parts LIKE '%"Data":"iVBOR%' OR parts LIKE '%"Data":"/9j/%' OR parts LIKE '%"Data":"R0lGOD%' OR parts LIKE '%"Data":"UklGR%' OR parts LIKE '%"Data":"AAAA%' OR parts LIKE '%"Data":"GkXf%')`
 
 // findMediaSlots returns the media blobs inside one message parts array.
 func findMediaSlots(partsJSON string) []mediaSlot {
@@ -236,7 +240,11 @@ func findMediaSlots(partsJSON string) []mediaSlot {
 			if inner, ok := data["data"].(string); ok && len(inner) > 500 && isBase64Media(inner) {
 				slots = append(slots, mediaSlot{partIndex: idx, kind: "tool_result", size: len(inner)})
 			} else if innerMap, ok := data["data"].(map[string]any); ok {
-				if b64, ok := innerMap["Data"].(string); ok && len(b64) > 500 {
+				// The nested payload must prove it is media before it is
+				// blanked: a long text tool result (a log dump, a stack trace)
+				// is payload the operator wants kept, and a size check alone
+				// would destroy it.
+				if b64, ok := innerMap["Data"].(string); ok && len(b64) > 500 && isBase64Media(b64) {
 					slots = append(slots, mediaSlot{partIndex: idx, kind: "tool_result_nested", size: len(b64)})
 				}
 			}
@@ -1100,10 +1108,24 @@ func countMediaBlobs(ctx context.Context, db *sql.DB, sessionID string) (int, er
 				continue
 			}
 			switch kind {
-			case "binary", "tool_result":
+			case "binary":
 				payload, _ := data["Data"].(string)
 				if len(payload) > 500 && isBase64Media(payload) {
 					count++
+				}
+			case "tool_result":
+				// The detector reads the lowercase "data" key for a tool
+				// result (a string) and the nested map's "Data" for the
+				// nested form; the verification must look at exactly the same
+				// places or it counts zero and reports success blindly.
+				if payload, ok := data["data"].(string); ok && len(payload) > 500 && isBase64Media(payload) {
+					count++
+					continue
+				}
+				if inner, ok := data["data"].(map[string]any); ok {
+					if payload, ok := inner["Data"].(string); ok && len(payload) > 500 && isBase64Media(payload) {
+						count++
+					}
 				}
 			case "tool_result_nested":
 				inner, _ := data["data"].(map[string]any)
