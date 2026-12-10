@@ -146,3 +146,13 @@ change that violates a rule below is wrong even if its tests pass.
     this repository is created or edited with the `write`/`edit` tools so the
     content is reviewable and exact; heredocs are not used. (Restated from the
     prompt history as the fleet-wide rule it turned out to be.)
+33. **No stub implementations.** Every module the port lands is complete and
+    ready for the next build: a function either does what its Go counterpart
+    does or it is not written, a binary either runs its commands or it is not
+    claimed ported, and a feature either works end-to-end or it is named in the
+    plan as out of scope with the reason. "Documented seam" is not a
+    completion. Where the Go code's behaviour needs a dependency the workspace
+    does not have yet (a TLS-capable HTTP client, for example), the dependency
+    is added and the path finished rather than left with a doc comment.
+    *Enforced by:* the port's acceptance gate (cargo build, cargo test, cargo
+    clippy at zero) plus the parity harness against the Go binary.
