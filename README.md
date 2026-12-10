@@ -124,6 +124,27 @@ client configs for you (it already does).
 | [Client Support](omega/docs/CLIENT-SUPPORT-RESEARCH.md) | Every supported client's config contract, with sources |
 | [Implementation Log](omega/docs/IMPLEMENTATION-LOG.md) | What changed, phase by phase, and why |
 | [Architecture](omega/README.md) | Package map, data flow, extension points |
+| [Release Playbook](omega/docs/RELEASE-PLAYBOOK.md) | Cut, sign, publish and verify a release |
+| [Platform Parity Audit](omega/docs/PARITY-AUDIT.md) | What Linux/macOS/Windows each carry |
+| [Prompt Coverage](omega/docs/PROMPT-COVERAGE-1.md) | Every prompt vs. the code, 1-3 |
+| [AGENTS.md](AGENTS.md) | The behavioural rules this project runs on |
+
+---
+
+## Releases are signed
+
+Every archive, package and manifest carries a detached Ed25519 signature
+(`.sig` beside it). Verify one before installing:
+
+```bash
+omega-auto-services update verify omega_v1.4.0_linux_amd64.tar.gz omega-public.key
+```
+
+Pin the key so future updates verify automatically:
+
+```bash
+omega-auto-services config set update.public_key <the public half from update keygen>
+```
 
 ---
 
