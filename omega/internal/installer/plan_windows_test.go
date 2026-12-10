@@ -66,3 +66,40 @@ func TestWindowsUninstallPlanRemovesEverything(t *testing.T) {
 		t.Errorf("the uninstall leaves the Add/Remove Programs entry behind: %v", order)
 	}
 }
+
+// F1: a Windows service starts with an almost empty environment (LocalSystem
+// gets no HOME), so the plan must write the operator's home and the probing
+// flag into the service registry key, exactly like the Linux unit's
+// Environment= lines. Without them the daemon finds the SYSTEM profile
+// instead of the operator's settings, keys and client configs.
+func TestWindowsServiceCarriesOperatorEnvironment(t *testing.T) {
+	plan, err := Install(Options{BinaryPath: `C:\omega\omega-auto-services.exe`, WithTimer: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawEnv, sawWrapper bool
+	for _, step := range plan.Steps {
+		if step.WriteFile != "" && strings.HasSuffix(step.WriteFile, "omega-sync.cmd") {
+			sawWrapper = true
+			for _, want := range []string{"HOME=", "USERPROFILE=", "XDG_CONFIG_HOME=", "OMEGA_PROBING_ENABLED=1"} {
+				if !strings.Contains(step.Content, want) {
+					t.Errorf("sync wrapper is missing %q:\n%s", want, step.Content)
+				}
+			}
+		}
+		if strings.Contains(step.Description, "operator's environment") {
+			sawEnv = true
+			for _, want := range []string{"HOME=", "USERPROFILE=", "XDG_CONFIG_HOME=", "OMEGA_PROBING_ENABLED=0"} {
+				if !strings.Contains(strings.Join(step.Command, " "), want) {
+					t.Errorf("service environment is missing %q:\n%s", want, strings.Join(step.Command, " "))
+				}
+			}
+		}
+	}
+	if !sawEnv {
+		t.Error("the plan never sets the service environment")
+	}
+	if !sawWrapper {
+		t.Error("the plan never writes the sync wrapper (schtasks cannot set an environment)")
+	}
+}

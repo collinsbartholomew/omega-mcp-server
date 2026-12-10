@@ -1,0 +1,11 @@
+[package]
+name = "omega-cmd-verify-endpoints"
+description = "Rust port of Go command omega/cmd/verify-endpoints (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "verify-endpoints"
+path = "src/main.rs"

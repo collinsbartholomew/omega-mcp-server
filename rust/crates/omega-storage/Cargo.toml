@@ -1,0 +1,11 @@
+[package]
+name = "omega-storage"
+description = "Rust port of Go package omega/internal/storage (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_storage"
+path = "src/lib.rs"

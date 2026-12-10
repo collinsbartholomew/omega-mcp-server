@@ -27,6 +27,11 @@ type DebOptions struct {
 	Binaries    map[string]string // installed name -> source file
 	Units       map[string]string // unit file name -> source file
 	InstallDir  string            // destination prefix, usually /usr
+	// ServiceUnit and SyncTimer are the units the maintainer scripts enable
+	// and disable. They must be the names the installer actually writes; a
+	// package that hardcodes a unit name it does not ship enables nothing.
+	ServiceUnit string
+	SyncTimer   string
 }
 
 // BuildDeb writes a .deb at dest. The package layout follows the Filesystem
@@ -78,20 +83,6 @@ Description: %s
 			return err
 		}
 	}
-	// The service is enabled and started on install, and stopped and removed
-	// on uninstall, so `apt install` behaves like a normal application.
-	postinst := "#!/bin/sh\nset -e\nsystemctl daemon-reload\nsystemctl enable --now " + opt.Name + ".service\nsystemctl enable --now " + opt.Name + "-sync.timer\n"
-	if err := writeTarEntry(tw, tarEntry{
-		name: "postinst", mode: 0o755, typeflag: tar.TypeReg, body: []byte(postinst),
-	}); err != nil {
-		return err
-	}
-	prerm := "#!/bin/sh\nset -e\nsystemctl disable --now " + opt.Name + "-sync.timer || true\nsystemctl disable --now " + opt.Name + "-config-recovery.service || true\nsystemctl disable --now " + opt.Name + ".service || true\n"
-	if err := writeTarEntry(tw, tarEntry{
-		name: "prerm", mode: 0o755, typeflag: tar.TypeReg, body: []byte(prerm),
-	}); err != nil {
-		return err
-	}
 	if err := tw.Close(); err != nil {
 		return err
 	}
@@ -104,6 +95,30 @@ Description: %s
 	mtw := tar.NewWriter(mgz)
 	if err := writeTarEntry(mtw, tarEntry{
 		name: "./control", mode: 0o644, typeflag: tar.TypeReg, body: []byte(control),
+	}); err != nil {
+		return err
+	}
+	// dpkg reads the maintainer scripts from the control archive, named with
+	// a ./ prefix. Written into the data archive they are extracted to
+	// /postinst and /prerm at the filesystem root and never run, so the
+	// service is never enabled and two stray files are left behind.
+	service := opt.ServiceUnit
+	if service == "" {
+		service = opt.Name
+	}
+	sync := opt.SyncTimer
+	if sync == "" {
+		sync = service + "-sync"
+	}
+	postinst := "#!/bin/sh\nset -e\nsystemctl daemon-reload\nsystemctl enable --now " + service + ".service\nsystemctl enable --now " + sync + ".timer\n"
+	if err := writeTarEntry(mtw, tarEntry{
+		name: "./postinst", mode: 0o755, typeflag: tar.TypeReg, body: []byte(postinst),
+	}); err != nil {
+		return err
+	}
+	prerm := "#!/bin/sh\nset -e\nsystemctl disable --now " + sync + ".timer || true\nsystemctl disable --now " + service + "-config-recovery.service || true\nsystemctl disable --now " + service + ".service || true\n"
+	if err := writeTarEntry(mtw, tarEntry{
+		name: "./prerm", mode: 0o755, typeflag: tar.TypeReg, body: []byte(prerm),
 	}); err != nil {
 		return err
 	}

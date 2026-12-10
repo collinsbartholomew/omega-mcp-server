@@ -247,6 +247,14 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 			// what the upstream endpoint accepts — a client's bare id resolves
 			// to the same entry without being forwarded bare.
 			id := result.account.account.Family + "/" + strings.TrimPrefix(entry.ID, result.account.account.Family+"/")
+			// The free marker is part of the served id, so it is decided
+			// before the entry is built and before dedup: an entry keyed by
+			// the bare id and advertised with the same id would be served
+			// twice (once per mixed-ness) and would never show the :free
+			// suffix the daemon's own allowlist carries.
+			if entry.free() && result.account.account.FreeSuffix && !strings.HasSuffix(id, ":free") && s.accountMixed(result.account.account.ID, entry.ID) {
+				id = id + ":free"
+			}
 			if _, exists := byID[id]; exists {
 				continue
 			}
@@ -269,12 +277,6 @@ func (s *Server) RefreshCatalog(ctx context.Context) error {
 				if catalogEntry.MaxOutput == 0 {
 					catalogEntry.MaxOutput = ms.MaxOutputTokens
 				}
-			}
-			// A mixed catalog marks its free entries with :free so a
-			// client can always tell free from billed, the same way the
-			// allowlist writer does.
-			if entry.free() && result.account.account.FreeSuffix && !strings.HasSuffix(id, ":free") && s.accountMixed(result.account.account.ID, entry.ID) {
-				id = id + ":free"
 			}
 			byID[id] = catalogEntry
 			order = append(order, id)

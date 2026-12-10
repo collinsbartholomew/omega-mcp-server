@@ -1,0 +1,11 @@
+[package]
+name = "omega-provider-nvidia"
+description = "Rust port of Go package omega/internal/providers/nvidia (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_provider_nvidia"
+path = "src/lib.rs"

@@ -206,3 +206,41 @@ func TestVerifyArtifactWithSignature(t *testing.T) {
 		t.Error("a release signed by another key verified")
 	}
 }
+
+// A release token is a credential, and the manifest names hosts the operator
+// never chose, so it must only ever travel to GitHub. A request to any other
+// host goes out without it even when the environment carries the token.
+func TestUpdateTokenOnlyGoesToGitHub(t *testing.T) {
+	t.Setenv("OMEGA_UPDATE_TOKEN", "ghp_test_token")
+	transport := updateTransport()
+	var seen string
+	recorder := &headerRecorder{onRoundTrip: func(req *http.Request) {
+		seen = req.Header.Get("Authorization")
+	}}
+	wrapped := &tokenTransport{base: recorder, token: "ghp_test_token"}
+	_ = transport
+	githubReq, _ := http.NewRequest(http.MethodGet, "https://github.com/owner/repo/releases/latest/download/latest.json", nil)
+	otherReq, _ := http.NewRequest(http.MethodGet, "https://mirror.example.com/latest.json", nil)
+	if _, err := wrapped.RoundTrip(githubReq); err != nil {
+		t.Fatal(err)
+	}
+	if seen != "token ghp_test_token" {
+		t.Errorf("github.com request carried %q, want the token", seen)
+	}
+	seen = ""
+	if _, err := wrapped.RoundTrip(otherReq); err != nil {
+		t.Fatal(err)
+	}
+	if seen != "" {
+		t.Errorf("a non-GitHub request carried the token: %q", seen)
+	}
+}
+
+type headerRecorder struct {
+	onRoundTrip func(*http.Request)
+}
+
+func (h *headerRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	h.onRoundTrip(req)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: http.Header{}, Request: req}, nil
+}

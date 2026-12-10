@@ -24,10 +24,45 @@ func installDir(o Options) string {
 	return filepath.Join(programFiles, "Omega")
 }
 
+// serviceEnvironment is what the service runs with. A Windows service starts
+// with an almost empty environment (LocalSystem gets no HOME), so without
+// these the daemon resolves the SYSTEM profile instead of the installing
+// operator's home and cannot find its settings, its provider keys or the
+// client configs it manages - the same problem the Linux unit solves with
+// Environment= lines. The value is a REG_MULTI_SZ (one entry per line).
+func serviceEnvironment(home string) string {
+	entries := []string{
+		"HOME=" + home,
+		"USERPROFILE=" + home,
+		"XDG_CONFIG_HOME=" + home + "\\.config",
+		// The daemon unit never probes on any platform; the periodic sync
+		// pass is the prober, exactly like the Linux units.
+		"OMEGA_PROBING_ENABLED=0",
+	}
+	return strings.Join(entries, "\\0")
+}
+
+// syncWrapper is the scheduled task's command. schtasks cannot set a task's
+// environment, so the task runs this small wrapper, which sets the same
+// variables the service gets and then runs the probing pass.
+func syncWrapper(home string) string {
+	return "@echo off\r\n" +
+		"set HOME=" + home + "\r\n" +
+		"set USERPROFILE=" + home + "\r\n" +
+		"set XDG_CONFIG_HOME=" + home + "\\.config\r\n" +
+		"set OMEGA_PROBING_ENABLED=1\r\n"
+}
+
 func installPlan(o Options) (Plan, error) {
 	plan := Plan{NeedsRoot: true}
 	dir := installDir(o)
 	exe := filepath.Join(dir, "omega-auto-services.exe")
+
+	_, userHome := invokingOperator()
+	if userHome == "" {
+		return Plan{}, fmt.Errorf("resolve the installing user's home directory")
+	}
+
 	// The setup copies the binaries into Program Files first, so the service
 	// and the scheduled task run from a location the operator did not have to
 	// choose and cannot delete by accident.
@@ -42,15 +77,27 @@ func installPlan(o Options) (Plan, error) {
 			Description: "set restart-on-failure recovery",
 			Command:     []string{"sc.exe", "failure", o.UnitName, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"},
 		},
-		Step{Description: "start the service", Command: []string{"sc.exe", "start", o.UnitName}},
+		Step{
+			Description: "give the service the operator's environment",
+			Command: []string{
+				"reg.exe", "add", `HKLM\SYSTEM\CurrentControlSet\Services\` + o.UnitName,
+				"/v", "Environment", "/t", "REG_MULTI_SZ", "/d", serviceEnvironment(userHome), "/f",
+			},
+		},
 	)
 	if o.WithTimer {
+		wrapperPath := filepath.Join(dir, "omega-sync.cmd")
 		plan.Steps = append(plan.Steps,
+			Step{
+				Description: "model-sync wrapper (schtasks cannot set an environment)",
+				WriteFile:   wrapperPath, Mode: 0o644,
+				Content: syncWrapper(userHome) + "\"" + exe + "\" once\r\n",
+			},
 			Step{
 				Description: "register the model-sync scheduled task",
 				Command: []string{
 					"schtasks.exe", "/create", "/tn", o.UnitName + "-sync",
-					"/tr", fmt.Sprintf("\"%s\" once", exe),
+					"/tr", "\"" + wrapperPath + "\"",
 					"/sc", "minute", "/mo", "30", "/f",
 				},
 			},
@@ -81,6 +128,7 @@ func installPlan(o Options) (Plan, error) {
 			},
 		},
 	)
+	plan.Steps = append(plan.Steps, Step{Description: "start the service", Command: []string{"sc.exe", "start", o.UnitName}})
 	return plan, nil
 }
 

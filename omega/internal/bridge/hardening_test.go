@@ -411,10 +411,16 @@ func TestAuthAcceptsAnyMatchingCredential(t *testing.T) {
 			r.Header.Set("Authorization", "Bearer wrong")
 			r.Header.Set("x-goog-api-key", "tok")
 		}, http.StatusOK},
+		// A URL query credential is only accepted on the Gemini surface: URLs
+		// land in access logs and shell history, so the OpenAI-compatible
+		// surfaces authenticate through headers alone.
 		{"wrong bearer plus matching query key", func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer wrong")
 			r.URL.RawQuery = "key=tok"
-		}, http.StatusOK},
+		}, http.StatusUnauthorized},
+		{"matching query key alone", func(r *http.Request) {
+			r.URL.RawQuery = "key=tok"
+		}, http.StatusUnauthorized},
 		{"wrong x-goog-api-key plus matching bearer", func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer tok")
 			r.Header.Set("x-goog-api-key", "wrong")

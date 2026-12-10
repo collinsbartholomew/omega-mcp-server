@@ -1,0 +1,18 @@
+//! Rust port of Go package `omega/internal/bridge`.
+//!
+//! Skeleton stub only: no behaviour is implemented yet. The Go files
+//! this crate must absorb are listed below; the porting notes live in
+//! RUST-PORT-PLAN.md at the repository root.
+//!
+//! ## Go files to port
+//! - `internal/bridge/bridge.go`
+//! - `internal/bridge/catalog.go`
+//! - `internal/bridge/responses.go`
+//! - `internal/bridge/anthropic.go`
+//! - `internal/bridge/gemini.go`
+//! - `internal/bridge/warmup.go`
+//! - `internal/bridge/mcp.go`
+
+/// Placeholder until the port of this crate lands.
+#[allow(dead_code)]
+pub fn placeholder() {}

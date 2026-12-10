@@ -1,0 +1,11 @@
+[package]
+name = "omega-autosvc"
+description = "Rust port of Go package omega/internal/autosvc (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_autosvc"
+path = "src/lib.rs"

@@ -1,0 +1,11 @@
+[package]
+name = "omega-logging"
+description = "Rust port of Go package omega/internal/logging (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_logging"
+path = "src/lib.rs"

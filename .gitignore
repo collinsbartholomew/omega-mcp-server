@@ -37,3 +37,6 @@ go.work
 Thumbs.db
 # Tool-generated per-project config (machine-local, no secrets but generated)
 .omega/
+
+# Rust workspace (port of the Go tree; see RUST-PORT-PLAN.md)
+rust/target/

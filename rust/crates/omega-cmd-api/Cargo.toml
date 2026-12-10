@@ -1,0 +1,11 @@
+[package]
+name = "omega-cmd-api"
+description = "Rust port of Go command omega/cmd/api (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "api"
+path = "src/main.rs"

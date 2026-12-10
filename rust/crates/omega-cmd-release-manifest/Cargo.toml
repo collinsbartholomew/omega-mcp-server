@@ -1,0 +1,11 @@
+[package]
+name = "omega-cmd-release-manifest"
+description = "Rust port of Go command omega/cmd/release-manifest (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "release-manifest"
+path = "src/main.rs"

@@ -64,6 +64,9 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			Keep:             1,
 			Threshold:        2,
 			Interval:         Duration(60 * time.Second),
+			// Skip databases larger than this (0 = no limit). Set to 256 MiB to
+			// bound sweep cost while still allowing normal-sized databases.
+			MaxDBBytes: Size(268435456),
 			// One sweep of a backlog this size keeps memory flat; a database
 			// with more poisoned messages is finished over the next sweeps.
 			MaxControlRowsPerSweep: 2000,

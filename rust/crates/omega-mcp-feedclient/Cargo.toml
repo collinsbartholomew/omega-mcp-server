@@ -1,0 +1,11 @@
+[package]
+name = "omega-mcp-feedclient"
+description = "Rust port of Go package omega/internal/mcp/feedclient (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_mcp_feedclient"
+path = "src/lib.rs"

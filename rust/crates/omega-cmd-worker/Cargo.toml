@@ -1,0 +1,11 @@
+[package]
+name = "omega-cmd-worker"
+description = "Rust port of Go command omega/cmd/worker (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "worker"
+path = "src/main.rs"

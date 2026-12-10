@@ -1,0 +1,11 @@
+[package]
+name = "omega-cmd-media-mcp"
+description = "Rust port of Go command omega/cmd/media-mcp (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "media-mcp"
+path = "src/main.rs"

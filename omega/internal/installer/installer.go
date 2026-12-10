@@ -89,8 +89,13 @@ func Uninstall(options Options) (Plan, error) {
 	return uninstallPlan(o)
 }
 
-// Apply executes (or, in dry-run mode, prints) a plan.
+// Apply executes (or, in dry-run mode, prints) a plan. A nil logger is
+// replaced by the default rather than panicking: cmd/setup calls Apply with
+// none, and a setup that dies on its first command leaves no service behind.
 func (p Plan) Apply(dryRun bool, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	for _, step := range p.Steps {
 		if dryRun {
 			fmt.Printf("[dry-run] %s\n", step.Description)

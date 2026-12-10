@@ -216,6 +216,11 @@ func shapeDocument(base settings.Settings) (map[string]any, error) {
 	// dropped from the document and the setting could never be written. The
 	// schema therefore materialises the list settings it knows about.
 	const listPaths = `{"clients":{"codex":{"chatgpt_accounts":[]},"mcp":{"models":[]}}}`
+	// A string setting tagged omitempty is empty in the defaults, so it drops
+	// out of the document too and `config set` reports it as unknown - exactly
+	// backwards for a key the operator must set once, like the pinned release
+	// signing key. These paths are materialised empty so they can be written.
+	const emptyStringPaths = `{"update":{"public_key":""}}`
 	doc, err := toDocument(base)
 	if err != nil {
 		return nil, err
@@ -225,6 +230,11 @@ func shapeDocument(base settings.Settings) (map[string]any, error) {
 		return nil, err
 	}
 	mergeShapeLists(doc, lists)
+	var empties map[string]any
+	if err := json.Unmarshal([]byte(emptyStringPaths), &empties); err != nil {
+		return nil, err
+	}
+	mergeShapeLists(doc, empties)
 	// The account map is free-form: its keys are credential variable names.
 	providers, _ := doc["providers"].(map[string]any)
 	if providers == nil {

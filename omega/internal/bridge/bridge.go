@@ -429,10 +429,20 @@ func candidateCredentials(r *http.Request) []string {
 	if key := r.Header.Get("x-api-key"); key != "" {
 		candidates = append(candidates, key)
 	}
-	if key := r.URL.Query().Get("key"); key != "" {
+	// The query-string credential is a URL component, and URLs land in access
+	// logs, shell history and crash reports, so it is only accepted on the
+	// Gemini surface (Google's own API puts the key there). Every other
+	// surface authenticates through headers alone.
+	if key := r.URL.Query().Get("key"); key != "" && isGeminiPath(r.URL.Path) {
 		candidates = append(candidates, key)
 	}
 	return candidates
+}
+
+// isGeminiPath reports whether a path is on the Gemini surface, the one
+// contract that carries its credential in the query string.
+func isGeminiPath(path string) bool {
+	return strings.HasPrefix(path, "/v1beta/")
 }
 
 // requestAuthorized reports whether any credential source carries the token.
@@ -666,6 +676,15 @@ func (s *Server) prepareChat(body []byte) (*chatCall, *chatFailure) {
 			Message: "model is required", Type: "invalid_request_error", Code: "invalid_request",
 		}
 	}
+	// A structurally invalid conversation is rejected here, before any upstream
+	// call: the provider would burn a quota slot before refusing it with its
+	// own wording, and the caller learns the wrong thing from that.
+	if err := validateChatMessages(body); err != nil {
+		return nil, &chatFailure{
+			Status:  http.StatusBadRequest,
+			Message: err.Error(), Type: "invalid_request_error", Code: "invalid_request",
+		}
+	}
 	entry, bare, ok := s.resolve(payload.Model)
 	if !ok {
 		// A model the bridge has served before is not unknown: it is gated
@@ -728,6 +747,86 @@ func writeChatFailure(w http.ResponseWriter, failure *chatFailure) {
 }
 
 // handleChat proxies OpenAI chat completions, rotating accounts per model.
+// maxAnnotateBody bounds the response the non-streaming annotation path
+// buffers in memory; anything larger is relayed untouched.
+const maxAnnotateBody = 32 << 20
+
+// chatMessage is the shape the chat surface requires for each conversation
+// entry. The bridge forwards the body verbatim, so this is the only place a
+// malformed conversation can be caught before a provider call.
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+// validateChatMessages reports whether the body carries a usable
+// conversation. Content is not inspected (a provider may accept shapes the
+// bridge does not model), but a missing or unknown role, a non-array
+// messages field, or an empty conversation are the caller's bug, and each
+// costs a provider call if forwarded.
+func validateChatMessages(body []byte) error {
+	var decoded struct {
+		Messages []chatMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return fmt.Errorf("messages must be a non-empty array of objects")
+	}
+	if len(decoded.Messages) == 0 {
+		return fmt.Errorf("messages must be a non-empty array of {role, content} objects")
+	}
+	for _, message := range decoded.Messages {
+		switch message.Role {
+		case "system", "user", "assistant", "tool", "developer":
+		default:
+			return fmt.Errorf("message role %q is not one of system, user, assistant, tool", message.Role)
+		}
+	}
+	return nil
+}
+
+// annotateUpstreamModel returns body, annotated when the upstream served a
+// different model than requested. The provider's own model field is left
+// alone (a client may match on it); a top-level omega_upstream_model records
+// what was actually served, and the swap is logged. Bodies that are not JSON
+// objects, or that name the requested model, are returned unchanged.
+func annotateUpstreamModel(body []byte, requested, sent string, logger *slog.Logger) []byte {
+	if len(body) == 0 || body[0] != '{' {
+		return body
+	}
+	var envelope struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Model == "" {
+		return body
+	}
+	served := envelope.Model
+	// The provider echoes the id the bridge sent (or its own alias for it);
+	// the client asked for the family-qualified id. Either match is the
+	// requested model, so both are compared before calling it a swap.
+	if strings.EqualFold(served, requested) || strings.EqualFold(served, sent) {
+		return body
+	}
+	if logger != nil {
+		logger.Warn("bridge upstream served a different model than requested",
+			"requested", requested, "served", served)
+	}
+	var generic map[string]json.RawMessage
+	if err := json.Unmarshal(body, &generic); err != nil {
+		return body
+	}
+	encoded, err := json.Marshal(served)
+	if err != nil {
+		return body
+	}
+	generic["omega_upstream_model"] = encoded
+	annotated, err := json.Marshal(generic)
+	if err != nil {
+		return body
+	}
+	return annotated
+}
+
+// handleChat is the OpenAI-compatible chat surface.
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	body, failure := readChatBody(r)
 	if failure != nil {
@@ -763,7 +862,18 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.CopyBuffer(newFlushingWriter(w), resp.Body, make([]byte, 32<<10))
 		return
 	}
-	_, _ = io.Copy(w, resp.Body)
+	// The provider body is relayed verbatim, so a provider that answers with a
+	// different model than the one requested serves it silently. When that
+	// happens the response is annotated (the provider's model field is left
+	// alone) and the swap is logged, because a client that asked for one model
+	// and got another deserves to know it.
+	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAnnotateBody))
+	if readErr != nil {
+		_, _ = w.Write(payload)
+		return
+	}
+	annotated := annotateUpstreamModel(payload, call.Model, call.Entry.Model, s.logger)
+	_, _ = w.Write(annotated)
 }
 
 // flushingWriter flushes after every Write so SSE chunks reach the client as

@@ -99,6 +99,11 @@ func HTTPClient() *http.Client {
 // updateTransport sends a GitHub token when the private repository needs one.
 // The token is read from OMEGA_UPDATE_TOKEN (or the GitHub Actions default);
 // without it a public repository still works, a private one 404s.
+//
+// The token is only ever sent to GitHub. The manifest URL is operator-set but
+// the artifact and signature URLs come from the manifest document, so an
+// unrestricted transport would hand a GitHub token to whatever host a
+// compromised or mistaken manifest named.
 func updateTransport() http.RoundTripper {
 	token := strings.TrimSpace(os.Getenv("OMEGA_UPDATE_TOKEN"))
 	if token == "" {
@@ -110,12 +115,24 @@ func updateTransport() http.RoundTripper {
 	return &tokenTransport{base: http.DefaultTransport, token: token}
 }
 
+// gitHubHosts are the only hosts a release token is ever sent to.
+var gitHubHosts = map[string]bool{
+	"github.com":                           true,
+	"api.github.com":                       true,
+	"raw.githubusercontent.com":            true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+}
+
 type tokenTransport struct {
 	base  http.RoundTripper
 	token string
 }
 
 func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !gitHubHosts[strings.ToLower(req.URL.Hostname())] {
+		return t.base.RoundTrip(req)
+	}
 	clone := req.Clone(req.Context())
 	clone.Header.Set("Authorization", "token "+t.token)
 	return t.base.RoundTrip(clone)

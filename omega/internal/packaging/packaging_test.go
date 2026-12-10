@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,9 +57,19 @@ func TestBuildDebProducesAValidArchive(t *testing.T) {
 	if string(data) != "binary-bytes" {
 		t.Errorf("installed binary = %q", data)
 	}
-	postinst := readTarBytes(t, body, "data.tar.gz", "postinst")
+	// The maintainer scripts belong to the control archive; in the data
+	// archive dpkg would extract them to /postinst and /prerm and never run
+	// them, so the service would never be enabled.
+	postinst := readTarBytes(t, body, "control.tar.gz", "./postinst")
 	if !strings.Contains(string(postinst), "systemctl enable --now omega-auto-services.service") {
 		t.Errorf("postinst does not enable the service:\n%s", postinst)
+	}
+	for _, stray := range []string{"postinst", "prerm"} {
+		for _, name := range archiveNames(t, body, "data.tar.gz") {
+			if name == stray {
+				t.Errorf("%s leaked into the data archive, where dpkg never runs it", stray)
+			}
+		}
 	}
 }
 
@@ -68,6 +80,46 @@ func TestHomebrewFormulaCarriesTheRelease(t *testing.T) {
 			t.Errorf("formula is missing %q:\n%s", want, formula)
 		}
 	}
+}
+
+// archiveNames lists the member names of one tarball inside an ar archive.
+func archiveNames(t *testing.T, body []byte, member string) []string {
+	t.Helper()
+	raw, err := arP(t, body, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	var names []string
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, header.Name)
+	}
+	return names
+}
+
+// arP is exec.Command("ar", "p", ...) output for one member.
+func arP(t *testing.T, body []byte, member string) ([]byte, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), member+".deb")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		return nil, err
+	}
+	out, err := exec.Command("ar", "p", path, member).Output()
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func arMemberNames(t *testing.T, body []byte) []string {
@@ -154,5 +206,101 @@ func TestPackageVersionSanitizes(t *testing.T) {
 		if got := PackageVersion(raw); got != want {
 			t.Errorf("PackageVersion(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+// TestDebMaintainerScriptsLiveInControl catches the packaging bug where the
+// scripts were written into the data archive: dpkg extracts them to /postinst
+// and /prerm at the filesystem root and never runs them, so `apt install`
+// installs the binaries but never enables the service.
+func TestDebMaintainerScriptsLiveInControl(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "omega_1.4.0_amd64.deb")
+	units := map[string]string{
+		"omega-auto-services.service":      writeUnit(t, dir, "omega-auto-services.service"),
+		"omega-auto-services-sync.service": writeUnit(t, dir, "omega-auto-services-sync.service"),
+		"omega-auto-services-sync.timer":   writeUnit(t, dir, "omega-auto-services-sync.timer"),
+		"omega-config-recovery.service":    writeUnit(t, dir, "omega-config-recovery.service"),
+	}
+	if err := BuildDeb(DebOptions{
+		Name: "omega", Version: "1.4.0", Arch: "amd64", Maintainer: "Omega <n@example.com>",
+		Description: "test",
+		Binaries:    map[string]string{"omega-auto-services": writeUnit(t, dir, "bin")},
+		Units:       units,
+		ServiceUnit: serviceUnitName(units),
+		SyncTimer:   syncTimerName(units, serviceUnitName(units)),
+	}, dest); err != nil {
+		t.Fatal(err)
+	}
+	scripts := controlArchiveMembers(t, dest)
+	for _, name := range []string{"./postinst", "./prerm"} {
+		body, ok := scripts[name]
+		if !ok {
+			t.Fatalf("%s is not in the control archive; dpkg will never run it", name)
+		}
+		// The scripts must enable the units that ship, not a guessed name.
+		if !strings.Contains(string(body), "omega-auto-services.service") {
+			t.Errorf("%s does not enable the shipped unit: %s", name, body)
+		}
+		if !strings.Contains(string(body), "omega-auto-services-sync.timer") {
+			t.Errorf("%s does not enable the shipped timer: %s", name, body)
+		}
+	}
+	if _, ok := scripts["./control"]; !ok {
+		t.Error("./control missing from the control archive")
+	}
+}
+
+func writeUnit(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// controlArchiveMembers expands control.tar.gz the way dpkg-deb -e does and
+// returns every member's body by name.
+func controlArchiveMembers(t *testing.T, deb string) map[string][]byte {
+	t.Helper()
+	out, err := exec.Command("ar", "p", deb, "control.tar.gz").Output()
+	if err != nil {
+		t.Skipf("ar is unavailable: %v", err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := map[string][]byte{}
+	tr := tar.NewReader(gz)
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		members[header.Name] = body
+	}
+	return members
+}
+
+func TestUnitNamesComeFromTheUnitSet(t *testing.T) {
+	units := map[string]string{
+		"omega-auto-services.service":    "x",
+		"omega-auto-services-sync.timer": "x",
+		"omega-config-recovery.service":  "x",
+	}
+	if got := serviceUnitName(units); got != "omega-auto-services" {
+		t.Errorf("service unit = %q", got)
+	}
+	if got := syncTimerName(units, "omega-auto-services"); got != "omega-auto-services-sync" {
+		t.Errorf("sync timer = %q", got)
 	}
 }

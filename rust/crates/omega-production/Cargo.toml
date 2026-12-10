@@ -1,0 +1,11 @@
+[package]
+name = "omega-production"
+description = "Rust port of Go package omega/internal/production (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_production"
+path = "src/lib.rs"

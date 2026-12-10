@@ -73,6 +73,7 @@ func Build(opt Options) error {
 			Name: "omega", Version: clean, Arch: target.DebArch, Maintainer: opt.Maintainer,
 			Description: "Omega bridge (auto-services, media-mcp, api, worker)",
 			Binaries:    target.Binaries, Units: opt.Units,
+			ServiceUnit: serviceUnitName(opt.Units), SyncTimer: syncTimerName(opt.Units, serviceUnitName(opt.Units)),
 		}, filepath.Join(opt.Output, depsName)); err != nil {
 			return fmt.Errorf("deb (%s): %w", target.DebArch, err)
 		}
@@ -80,9 +81,11 @@ func Build(opt Options) error {
 		built++
 
 		rpmName := fmt.Sprintf("omega-%s-1.%s.rpm", clean, target.RpmArch)
+		unit := serviceUnitName(opt.Units)
 		if err := BuildRpm(RpmOptions{
 			Name: "omega", Version: clean, Arch: target.RpmArch,
 			Summary: "Omega bridge", Binaries: target.Binaries, Units: opt.Units,
+			ServiceUnit: unit, SyncTimer: syncTimerName(opt.Units, unit),
 		}, filepath.Join(opt.Output, rpmName)); err != nil {
 			// A host without rpmbuild reports it and continues: the deb and the
 			// formula are still valid release artifacts.
@@ -102,6 +105,33 @@ func Build(opt Options) error {
 	}
 	fmt.Println("built omega.rb (Homebrew formula)")
 	return nil
+}
+
+// serviceUnitName is the daemon unit base name in a unit set: the *.service
+// file that is neither the periodic sync pass nor the crash-recovery hook.
+// The package scripts must name the units that ship, not a guess.
+func serviceUnitName(units map[string]string) string {
+	for name := range units {
+		if !strings.HasSuffix(name, ".service") {
+			continue
+		}
+		if strings.Contains(name, "-sync") || strings.Contains(name, "-config-recovery") {
+			continue
+		}
+		return strings.TrimSuffix(name, ".service")
+	}
+	return "omega"
+}
+
+// syncTimerName is the timer that runs the periodic sync pass, or the
+// daemon's derived name when the unit set ships none.
+func syncTimerName(units map[string]string, service string) string {
+	for name := range units {
+		if strings.HasSuffix(name, ".timer") && strings.Contains(name, service) {
+			return strings.TrimSuffix(name, ".timer")
+		}
+	}
+	return service + "-sync"
 }
 
 // WriteChecksums writes a sha256 manifest over every artifact in the directory,

@@ -60,6 +60,9 @@ func defaultMediaFixConfig() MediaFixConfig {
 		Keep:      1,
 		Threshold: 2, // strip when a session has 2+ images in history (422 triggers ~10-15)
 		Interval:  60 * time.Second,
+		// Skip databases larger than this (0 = no limit). Set to 256 MiB to
+		// bound sweep cost while still allowing normal-sized databases.
+		MaxDBBytes: 268435456,
 		// The control-byte scan holds one message in memory at a time; the cap
 		// is what stops a database with tens of thousands of poisoned messages
 		// from being scanned (and rewritten) inside a single sweep.
@@ -251,9 +254,9 @@ func findMediaSlots(partsJSON string) []mediaSlot {
 // planSessionImages streams the messages of one session and records where the
 // media blobs live. Only one message is held in memory at a time, so the peak
 // memory is bound by the largest single message, not by the session size.
-func planSessionImages(db *sql.DB, sessionID string) (sessionPlan, error) {
+func planSessionImages(ctx context.Context, db *sql.DB, sessionID string) (sessionPlan, error) {
 	plan := sessionPlan{sessionID: sessionID}
-	rows, err := db.Query(
+	rows, err := db.QueryContext(ctx,
 		"SELECT id, parts FROM messages WHERE session_id = ? AND "+mediaCandidatePredicate+
 			" ORDER BY created_at ASC, id ASC", sessionID)
 	if err != nil {
@@ -281,7 +284,7 @@ func planSessionImages(db *sql.DB, sessionID string) (sessionPlan, error) {
 
 // applySessionPlan blanks every media blob except the most recent `keep` ones.
 // Messages are read and rewritten one at a time.
-func applySessionPlan(db *sql.DB, plan sessionPlan, keep int) (int, int, error) {
+func applySessionPlan(ctx context.Context, db *sql.DB, plan sessionPlan, keep int) (int, int, error) {
 	if len(plan.images) == 0 {
 		return 0, 0, nil
 	}
@@ -317,7 +320,7 @@ func applySessionPlan(db *sql.DB, plan sessionPlan, keep int) (int, int, error) 
 	skipped := 0
 	for _, item := range work {
 		var partsJSON string
-		if err := db.QueryRow("SELECT parts FROM messages WHERE id = ?", item.id).Scan(&partsJSON); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT parts FROM messages WHERE id = ?", item.id).Scan(&partsJSON); err != nil {
 			return updated, removed, err
 		}
 		item.rawParts = partsJSON
@@ -368,7 +371,7 @@ func applySessionPlan(db *sql.DB, plan sessionPlan, keep int) (int, int, error) 
 		// rewrite it. A session streaming an assistant message between the
 		// SELECT above and this UPDATE keeps its content instead of being
 		// silently reverted.
-		result, err := db.Exec("UPDATE messages SET parts = ? WHERE id = ? AND parts = ?",
+		result, err := db.ExecContext(ctx, "UPDATE messages SET parts = ? WHERE id = ? AND parts = ?",
 			string(out), item.id, item.rawParts)
 		if err != nil {
 			return updated, removed, err
@@ -386,7 +389,7 @@ func applySessionPlan(db *sql.DB, plan sessionPlan, keep int) (int, int, error) 
 		// Verify the strip actually landed: a sweep that claims success while
 		// the blobs are still on disk is the failure mode that made the
 		// earlier tool look healthy.
-		left, err := countMediaBlobs(db, plan.sessionID)
+		left, err := countMediaBlobs(ctx, db, plan.sessionID)
 		if err != nil {
 			return updated, removed, err
 		}
@@ -406,18 +409,18 @@ const thresholdKept = 1
 // stripping all older images. Messages are streamed one at a time, so memory
 // stays bounded by the largest single message. Returns messages updated and
 // bytes removed.
-func fixSession(dbPath, sessionID string, keep int) (int, int) {
+func fixSession(ctx context.Context, dbPath, sessionID string, keep int) (int, int) {
 	db, err := sql.Open("sqlite", sqliteDSN(dbPath, 10000))
 	if err != nil {
 		return 0, 0
 	}
 	defer db.Close()
 
-	plan, err := planSessionImages(db, sessionID)
+	plan, err := planSessionImages(ctx, db, sessionID)
 	if err != nil {
 		return 0, 0
 	}
-	updated, removed, err := applySessionPlan(db, plan, keep)
+	updated, removed, err := applySessionPlan(ctx, db, plan, keep)
 	if err != nil {
 		return updated, removed
 	}
@@ -572,9 +575,9 @@ type sessionInfo struct {
 	Count int
 }
 
-func listSessions(db *sql.DB) ([]sessionInfo, error) {
+func listSessions(ctx context.Context, db *sql.DB) ([]sessionInfo, error) {
 	// Include subagent sessions ($$) too — they also accumulate images.
-	rows, err := db.Query("SELECT id, title, message_count FROM sessions ORDER BY created_at DESC")
+	rows, err := db.QueryContext(ctx, "SELECT id, title, message_count FROM sessions ORDER BY created_at DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -644,9 +647,9 @@ func (c *sessionScanCache) set(key string, state sessionScanState) {
 
 // sessionState returns the message count and the highest row id of a session.
 // Both come from the session index, so no message payload is read.
-func sessionState(db *sql.DB, sessionID string) (sessionScanState, error) {
+func sessionState(ctx context.Context, db *sql.DB, sessionID string) (sessionScanState, error) {
 	var state sessionScanState
-	err := db.QueryRow("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM messages WHERE session_id = ?", sessionID).
+	err := db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM messages WHERE session_id = ?", sessionID).
 		Scan(&state.messages, &state.maxRowID)
 	return state, err
 }
@@ -852,7 +855,7 @@ func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 		if err != nil {
 			continue
 		}
-		sessions, err := listSessions(db)
+		sessions, err := listSessions(ctx, db)
 		if err != nil {
 			db.Close()
 			continue
@@ -864,7 +867,7 @@ func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 				return fixed, ctx.Err()
 			default:
 			}
-			state, stateErr := sessionState(db, sess.ID)
+			state, stateErr := sessionState(ctx, db, sess.ID)
 			if stateErr != nil {
 				continue
 			}
@@ -872,7 +875,7 @@ func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 			if cached, ok := sessionScans.get(key); ok && cached == state {
 				continue
 			}
-			plan, planErr := planSessionImages(db, sess.ID)
+			plan, planErr := planSessionImages(ctx, db, sess.ID)
 			if planErr != nil {
 				continue
 			}
@@ -880,7 +883,7 @@ func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig) (int, err
 				sessionScans.set(key, state)
 				continue
 			}
-			updated, removed, applyErr := applySessionPlan(db, plan, cfg.Keep)
+			updated, removed, applyErr := applySessionPlan(ctx, db, plan, cfg.Keep)
 			if applyErr != nil {
 				s.logger.Warn("media-fix update failed",
 					"db", filepath.Base(filepath.Dir(dbPath)),
@@ -1062,7 +1065,7 @@ func (s *Service) FixSessionByID(ctx context.Context, uuid string, keep int) (in
 		return 0, err
 	}
 	for _, db := range dbs {
-		updated, removed := fixSession(db, uuid, keep)
+		updated, removed := fixSession(context.Background(), db, uuid, keep)
 		if updated > 0 {
 			s.logger.Info("media-fix session", "db", db, "session", sessionLabel(uuid), "bytes_removed", removed)
 			return 1, nil
@@ -1074,8 +1077,8 @@ func (s *Service) FixSessionByID(ctx context.Context, uuid string, keep int) (in
 // countMediaBlobs counts the base64 media blobs still present in a session, so
 // a sweep can prove it worked. It mirrors the planner's signature check instead
 // of a substring count.
-func countMediaBlobs(db *sql.DB, sessionID string) (int, error) {
-	rows, err := db.Query("SELECT parts FROM messages WHERE session_id = ?", sessionID)
+func countMediaBlobs(ctx context.Context, db *sql.DB, sessionID string) (int, error) {
+	rows, err := db.QueryContext(ctx, "SELECT parts FROM messages WHERE session_id = ?", sessionID)
 	if err != nil {
 		return 0, err
 	}

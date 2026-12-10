@@ -77,6 +77,53 @@ func isWarm(accountID, model string, now time.Time) bool {
 	return age < warmupTTL
 }
 
+// warmupSpendEntry tallies what warming one account and model has cost the
+// provider quota: the number of warmup calls and the prompt tokens billed for
+// them (when the response includes usage). The mutex guards concurrent sweeps
+// for the same account and model.
+type warmupSpendEntry struct {
+	mu           sync.Mutex
+	calls        int
+	promptTokens int
+}
+
+// WarmupSpendEntry is a snapshot of one account and model's warmup spend: the
+// number of warmup calls and the prompt tokens billed for them.
+type WarmupSpendEntry struct {
+	Calls        int
+	PromptTokens int
+}
+
+// warmupSpend records every warmup call, keyed by "account|model", for the
+// life of the process. Warmup is free to the client but not to the provider:
+// each one is a real completion billed against quota.
+var warmupSpend sync.Map
+
+// recordWarmupSpend adds one warmup call to the package-level counter.
+func recordWarmupSpend(accountID, model string, promptTokens int) {
+	key := warmupKey(accountID, model)
+	entry, _ := warmupSpend.LoadOrStore(key, &warmupSpendEntry{})
+	e := entry.(*warmupSpendEntry)
+	e.mu.Lock()
+	e.calls++
+	e.promptTokens += promptTokens
+	e.mu.Unlock()
+}
+
+// WarmupSpend returns a snapshot of the package-level warmup counter, keyed by
+// "account|model", with the call count and billed prompt tokens per entry.
+func WarmupSpend() map[string]WarmupSpendEntry {
+	out := make(map[string]WarmupSpendEntry)
+	warmupSpend.Range(func(key, value any) bool {
+		e := value.(*warmupSpendEntry)
+		e.mu.Lock()
+		out[key.(string)] = WarmupSpendEntry{Calls: e.calls, PromptTokens: e.promptTokens}
+		e.mu.Unlock()
+		return true
+	})
+	return out
+}
+
 // warmAccounts sends one minimal request to every account in parallel and
 // returns as soon as the first connection is established. Each request uses
 // the account's chat-completions route, which is the connection the real turn
@@ -193,7 +240,19 @@ func (s *Server) warmOne(ctx context.Context, account *accountState, model strin
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false
 	}
+	// The response may include usage: the prompt tokens the provider billed for
+	// this connection-establishment request. Read the body before it is drained
+	// for the connection pool; a missing or unreadable usage field is zero.
+	var payload struct {
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
+	}
+	if data, err := io.ReadAll(resp.Body); err == nil {
+		_ = json.Unmarshal(data, &payload)
+	}
 	markWarm(account.account.ID, model)
+	recordWarmupSpend(account.account.ID, model, payload.Usage.PromptTokens)
 	s.logger.Debug("bridge connection warmed", "provider", account.account.ID, "model", model)
 	return true
 }

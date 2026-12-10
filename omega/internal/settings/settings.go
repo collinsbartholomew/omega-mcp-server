@@ -423,6 +423,7 @@ type MediaFix struct {
 	Threshold        int      `json:"threshold"`
 	Interval         Duration `json:"interval"`
 	MaxDBBytes       Size     `json:"max_db_bytes"`
+	// MaxDBBytes = 0 means no limit; the oversized-DB guard is disabled.
 	// MaxControlRowsPerSweep caps the control-byte scan at this many messages
 	// per database per sweep. A cleaned message stops matching the scan
 	// predicate, so successive sweeps walk forward through the backlog instead

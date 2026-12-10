@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+# One Rust crate per Go internal package (omega/internal/*) and one per Go
+# command (omega/cmd/*). See ../RUST-PORT-PLAN.md §3 for the mapping table.
+members = [
+    # shared primitives
+    "crates/omega-version",          # internal/version
+    "crates/omega-runtime",          # internal/omega
+    "crates/omega-fsx",              # internal/fsx
+    "crates/omega-fslock",           # internal/fslock
+    "crates/omega-logging",          # internal/logging
+    "crates/omega-settings",         # internal/settings
+    # configuration & server plumbing
+    "crates/omega-config",           # internal/config
+    "crates/omega-auth",             # internal/auth
+    "crates/omega-metrics",          # internal/metrics
+    "crates/omega-middleware",       # internal/middleware
+    "crates/omega-health",           # internal/health
+    "crates/omega-circuit",          # internal/circuit
+    # persistence & media generation
+    "crates/omega-database",         # internal/database
+    "crates/omega-storage",          # internal/storage
+    "crates/omega-continuity",       # internal/continuity
+    "crates/omega-jobs",             # internal/jobs
+    "crates/omega-quality",          # internal/quality
+    "crates/omega-production",       # internal/production
+    "crates/omega-providers-registry",   # internal/providers/registry
+    "crates/omega-providers-adapters",   # internal/providers/adapters
+    "crates/omega-provider-nvidia",      # internal/providers/nvidia
+    # daemon and its surfaces
+    "crates/omega-memory",           # internal/memory
+    "crates/omega-mcp-feedclient",   # internal/mcp/feedclient
+    "crates/omega-mcp",              # internal/mcp
+    "crates/omega-feed",             # internal/feed
+    "crates/omega-bridge",           # internal/bridge
+    "crates/omega-autosvc",          # internal/autosvc
+    "crates/omega-updater",          # internal/updater
+    "crates/omega-installer",        # internal/installer
+    "crates/omega-packaging",        # internal/packaging
+    "crates/omega-setup",            # internal/setup
+    # binaries
+    "crates/omega-cmd-api",               # cmd/api
+    "crates/omega-cmd-auto-services",     # cmd/auto-services
+    "crates/omega-cmd-media-mcp",         # cmd/media-mcp
+    "crates/omega-cmd-worker",            # cmd/worker
+    "crates/omega-cmd-verify-endpoints",  # cmd/verify-endpoints
+    "crates/omega-cmd-release-manifest",  # cmd/release-manifest
+    "crates/omega-cmd-packager",          # cmd/packager
+    "crates/omega-cmd-setup",             # cmd/setup
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"      # lowest installed toolchain supporting edition 2024
+license = "MIT"
+
+# Shared profile for the release binaries: the Go release used
+# -trimpath -s -w; LTO + opt-level "s" is the Rust equivalent of that.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# panic strategy is left at the default "unwind" on purpose: the daemon's
+# per-provider panic isolation (Go autosvc/service.go RunCycle recover()) needs
+# catch_unwind to keep working once M4 lands.

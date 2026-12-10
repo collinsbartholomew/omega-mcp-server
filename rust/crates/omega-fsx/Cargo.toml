@@ -1,0 +1,11 @@
+[package]
+name = "omega-fsx"
+description = "Rust port of Go package omega/internal/fsx (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_fsx"
+path = "src/lib.rs"

@@ -284,6 +284,11 @@ func (s Settings) Validate() error {
 		if s.Bridge.AllowAnonymous && !isLoopbackBind(s.Bridge.Bind) {
 			add("bridge.allow_anonymous", "only permitted with a loopback bind address")
 		}
+		// allow_anonymous with a pinned token is contradictory: the operator
+		// either opens the bridge or pins a token, not both.
+		if s.Bridge.AllowAnonymous && strings.TrimSpace(s.Bridge.AuthToken) != "" {
+			add("bridge.allow_anonymous", "must not be set together with bridge.auth_token; either pin a token or open the bridge, not both")
+		}
 		switch strings.ToLower(strings.TrimSpace(s.Bridge.Rotation)) {
 		case "least_used", "round_robin", "sticky":
 		default:

@@ -1,0 +1,11 @@
+[package]
+name = "omega-quality"
+description = "Rust port of Go package omega/internal/quality (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_quality"
+path = "src/lib.rs"

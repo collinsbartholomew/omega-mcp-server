@@ -1,0 +1,11 @@
+[package]
+name = "omega-jobs"
+description = "Rust port of Go package omega/internal/jobs (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_jobs"
+path = "src/lib.rs"

@@ -443,7 +443,11 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	// lastProviders detects a provider-set change so every client config is
 	// rewritten, not only the ones a cycle happens to touch.
 	lastProviders := providerSignature(currentCfg)
-	defer stopBridge()
+	// The deferred call must read the variable, not the func value captured
+	// here: a settings reload replaces stopBridge with the new bridge's, and
+	// deferring the value would stop the first bridge ever started and leak
+	// every one after it.
+	defer func() { stopBridge() }()
 
 	refreshTicker := time.NewTicker(currentCfg.ModelListRefreshInterval)
 	defer refreshTicker.Stop()
@@ -523,7 +527,12 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 			return
 		}
 		defer sweepLock.Unlock()
-		if fixed, err := svc.runMediaFix(ctx, cfg.MediaFix); err != nil {
+		// A sweep is bounded work: it holds the daemon lock while it runs, so
+		// a deadline is what keeps a large home (or a locked database) from
+		// holding the lock indefinitely and starving the sync pass.
+		sweepCtx, stopSweep := context.WithTimeout(ctx, cfg.MediaFix.Interval)
+		defer stopSweep()
+		if fixed, err := svc.runMediaFix(sweepCtx, cfg.MediaFix); err != nil {
 			logger.Warn("media-fix failed", "error", err)
 		} else if fixed > 0 {
 			logger.Info("media-fix: stripped images from sessions", "sessions", fixed)

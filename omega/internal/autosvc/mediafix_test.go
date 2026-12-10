@@ -106,7 +106,7 @@ func TestFixSessionKeepsMostRecentImage(t *testing.T) {
 	addMessage(t, db, "m2", "session-a", toolResultParts(second), 200)
 	addMessage(t, db, "m3", "session-a", binaryParts(third), 300)
 
-	updated, removed := fixSession(path, "session-a", 1)
+	updated, removed := fixSession(context.Background(), path, "session-a", 1)
 	if updated != 2 {
 		t.Errorf("updated = %d, want 2", updated)
 	}
@@ -139,7 +139,7 @@ func TestFixSessionLeavesNonMediaToolResultsAlone(t *testing.T) {
 	text := "AAAA" + strings.Repeat("not an image ", 80)
 	addMessage(t, db, "t1", "session-text", toolResultParts(text), 100)
 
-	updated, removed := fixSession(path, "session-text", 0)
+	updated, removed := fixSession(context.Background(), path, "session-text", 0)
 	if updated != 0 || removed != 0 {
 		t.Errorf("non-media tool result was modified: updated=%d removed=%d", updated, removed)
 	}
@@ -161,7 +161,7 @@ func TestFixSessionKeepZeroStripsEveryImage(t *testing.T) {
 	addMessage(t, db, "m1", "session-b", binaryParts(payload), 100)
 	addMessage(t, db, "m2", "session-b", binaryParts(payload), 200)
 
-	updated, removed := fixSession(path, "session-b", 0)
+	updated, removed := fixSession(context.Background(), path, "session-b", 0)
 	if updated != 2 {
 		t.Errorf("updated = %d, want 2", updated)
 	}
@@ -186,7 +186,7 @@ func TestPlanSessionImagesCountsMediaMessages(t *testing.T) {
 	addMessage(t, db, "m2", "session-c", binaryParts(mediaPayload("F")), 200)
 	addMessage(t, db, "m3", "session-c", `[{"type":"text","data":{"text":"plain"}}]`, 300)
 
-	plan, err := planSessionImages(db, "session-c")
+	plan, err := planSessionImages(context.Background(), db, "session-c")
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestPlanSessionImagesKeepsNonMediaBinaries(t *testing.T) {
 	}
 	addMessage(t, db, "m1", "session-f", string(raw), 100)
 
-	plan, err := planSessionImages(db, "session-f")
+	plan, err := planSessionImages(context.Background(), db, "session-f")
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
@@ -323,21 +323,21 @@ func TestApplySessionPlanVerifiesStrip(t *testing.T) {
 	addMessage(t, db, "m1", "session-a", binaryParts(first), 100)
 	addMessage(t, db, "m2", "session-a", binaryParts(second), 200)
 
-	plan, err := planSessionImages(db, "session-a")
+	plan, err := planSessionImages(context.Background(), db, "session-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(plan.images) != 2 {
 		t.Fatalf("plan found %d images, want 2", len(plan.images))
 	}
-	updated, removed, err := applySessionPlan(db, plan, 1)
+	updated, removed, err := applySessionPlan(context.Background(), db, plan, 1)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	if updated != 1 || removed == 0 {
 		t.Errorf("updated = %d removed = %d, want 1/>0", updated, removed)
 	}
-	left, err := countMediaBlobs(db, "session-a")
+	left, err := countMediaBlobs(context.Background(), db, "session-a")
 	if err != nil {
 		t.Fatal(err)
 	}
