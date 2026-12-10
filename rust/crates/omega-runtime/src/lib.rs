@@ -1,14 +1,13 @@
 //! Rust port of Go package `omega/internal/omega`.
 //! Ported from `internal/omega/limits.go` and `internal/omega/limits_test.go`.
 
-use std::time::Duration;
 
 // ApplyMemoryLimit sets Go's soft memory limit so the GC starts working before
 // the systemd unit's MemoryMax kills the daemon. The value comes from
 // OMEGA_MEMORY_LIMIT_MIB (default 512, the unit's MemoryHigh+MemoryMax budget
 // gives the daemon headroom); zero or a nonsense value leaves Go's default.
-pub fn apply_memory_limit(raw_miB: &str) -> u64 {
-    let mib = raw_miB.trim().parse::<i64>().unwrap_or(512);
+pub fn apply_memory_limit(raw_mib: &str) -> u64 {
+    let mib = raw_mib.trim().parse::<i64>().unwrap_or(512);
     if mib <= 0 {
         return 512;
     }

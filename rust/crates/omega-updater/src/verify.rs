@@ -107,6 +107,19 @@ pub async fn verify_artifact_signature(
     verify_signature(public_key, payload, &signature)
 }
 
+// hex_decode decodes a hex digest, which the checksum path needs.
+#[cfg(test)]
+fn hex_decode(encoded: &str) -> [u8; 32] {
+    let bytes = encoded.as_bytes();
+    let mut out = [0u8; 32];
+    for index in 0..32 {
+        let hi = (bytes[index * 2] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (bytes[index * 2 + 1] as char).to_digit(16).unwrap_or(0) as u8;
+        out[index] = hi * 16 + lo;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,8 +135,7 @@ mod tests {
         let encoded = hex_encode(&hash);
         assert_eq!(encoded.len(), 64);
 
-        let decoded = hex_decode(&encoded).unwrap();
-        let decoded_hash = decoded.as_slice();
+        let decoded_hash = hex_decode(&encoded);
 
         // Compare bytes
         for i in 0..32 {

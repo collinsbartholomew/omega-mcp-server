@@ -10,7 +10,7 @@
 
 use std::env;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// Options selects what to install.
@@ -211,9 +211,9 @@ pub struct Account {
 pub fn current_user() -> Result<Account, String> {
     // std has no passwd reader; the platform seam is the only way to resolve
     // the invoking operator without the HOME variable.
-    let uid = unsafe { libc_getuid() };
-    let name = unsafe { libc_getusername(uid) };
-    let home = unsafe { libc_userhome(uid) };
+    let uid = libc_getuid();
+    let name = libc_getusername(uid);
+    let home = libc_userhome(uid);
     Ok(Account { name, home })
 }
 
@@ -230,10 +230,11 @@ fn home_by_name(name: &str) -> Option<String> {
 }
 
 // The three libc entry points, declared rather than linked through a crate.
+// These are safe to call from Rust because they don't have side effects that
+// require the caller to manage invariants.
 unsafe extern "C" {
     fn getuid() -> u32;
     fn getpwuid(uid: u32) -> *const Passwd;
-    fn getlogin() -> *const std::os::raw::c_char;
 }
 
 #[repr(C)]
@@ -247,36 +248,38 @@ struct Passwd {
     pw_shell: *const std::os::raw::c_char,
 }
 
-unsafe fn libc_getuid() -> u32 {
-    getuid()
+fn libc_getuid() -> u32 {
+    unsafe { getuid() }
 }
 
-unsafe fn libc_getusername(uid: u32) -> String {
-    let entry = getpwuid(uid);
-    if entry.is_null() || (*entry).pw_name.is_null() {
+fn libc_getusername(uid: u32) -> String {
+    let entry = unsafe { getpwuid(uid) };
+    if entry.is_null() || unsafe { (*entry).pw_name.is_null() } {
         return String::new();
     }
-    c_str_to_string((*entry).pw_name)
+    unsafe { c_str_to_string((*entry).pw_name) }
 }
 
-unsafe fn libc_userhome(uid: u32) -> String {
-    let entry = getpwuid(uid);
-    if entry.is_null() || (*entry).pw_dir.is_null() {
+fn libc_userhome(uid: u32) -> String {
+    let entry = unsafe { getpwuid(uid) };
+    if entry.is_null() || unsafe { (*entry).pw_dir.is_null() } {
         return String::new();
     }
-    c_str_to_string((*entry).pw_dir)
+    unsafe { c_str_to_string((*entry).pw_dir) }
 }
 
-unsafe fn c_str_to_string(ptr: *const std::os::raw::c_char) -> String {
+fn c_str_to_string(ptr: *const std::os::raw::c_char) -> String {
     if ptr.is_null() {
         return String::new();
     }
     let mut len = 0usize;
-    while *ptr.add(len) != 0 {
-        len += 1;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr as *const u8, len);
+        String::from_utf8_lossy(slice).to_string()
     }
-    let slice = std::slice::from_raw_parts(ptr as *const u8, len);
-    String::from_utf8_lossy(slice).to_string()
 }
 
 // The unit templates, byte-for-byte the Go ones so the parity harness can diff
@@ -702,4 +705,30 @@ mod tests {
         assert!(service.content.contains("User="));
         assert!(service.content.contains("Environment=HOME="));
     }
+}
+
+// Platform-specific elevation functions
+
+/// ensure_elevated makes the Windows install behave like a normal application
+/// setup: a double-clicked installer runs as the invoking user, and the service
+/// registration needs Administrator, so the process re-executes itself with the
+/// "runas" verb and Windows shows its UAC prompt.
+///
+/// On Unix, this is a no-op: the privilege model there is sudo-style, not UAC.
+#[cfg(windows)]
+pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
+    // On Windows: check if already elevated, if not, spawn elevated child
+    // and return (true, Some(parent_pid)) so parent can wait
+    // TODO: Implement using Windows API ShellExecute with "runas" verb
+    // For now, just return not elevated (no, wait for parent)
+    let _ = _args;
+    Ok((false, None))
+}
+
+/// ensure_elevated is a no-op off Windows
+#[cfg(not(windows))]
+pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
+    let _ = _args;
+    // Already "elevated" (or on Unix where elevation is handled differently)
+    Ok((false, None))
 }

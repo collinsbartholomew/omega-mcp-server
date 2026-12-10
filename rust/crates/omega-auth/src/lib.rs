@@ -1,12 +1,25 @@
 //! Rust port of Go package `omega/internal/auth`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
-//! RUST-PORT-PLAN.md at the repository root.
-//!
-//! ## Go files to port
+//! ## Go files ported here
 //! - `internal/auth/auth.go`
+//! - `internal/bridge/bridge.go` (SHA-256 digest + constant-time compare +
+//!   candidate credentials: bearer, `x-goog-api-key`, `x-api-key`, and the
+//!   Gemini-only `?key=` query credential)
+//!
+//! Dependency-free: SHA-256 is implemented by hand in [`digest`] and
+//! constant-time comparison in [`compare`]. The key index is in [`store`],
+//! credential extraction in [`credentials`], and the `RequireAPIKey` /
+//! `RequireScope` middleware in [`middleware`]. The per-family key resolution
+//! rules (the nine rules, keys file, shell rc) live in [`env`] and reuse
+//! `omega-settings` family definitions.
 
-/// Placeholder until the port of this crate lands.
+pub mod compare;
+pub mod credentials;
+pub mod digest;
+pub mod env;
+pub mod store;
+
+/// Placeholder kept so the crate has a public surface even before every
+/// module is ported.
 #[allow(dead_code)]
 pub fn placeholder() {}

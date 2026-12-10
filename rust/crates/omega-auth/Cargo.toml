@@ -9,3 +9,7 @@ license.workspace = true
 [lib]
 name = "omega_auth"
 path = "src/lib.rs"
+
+[dependencies]
+omega-middleware = { path = "../omega-middleware" }
+omega-settings = { path = "../omega-settings" }

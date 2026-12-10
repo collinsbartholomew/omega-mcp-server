@@ -9,3 +9,5 @@ license.workspace = true
 [lib]
 name = "omega_circuit"
 path = "src/lib.rs"
+
+[dependencies]

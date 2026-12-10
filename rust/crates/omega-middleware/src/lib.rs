@@ -1,12 +1,21 @@
 //! Rust port of Go package `omega/internal/middleware`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
-//! RUST-PORT-PLAN.md at the repository root.
-//!
-//! ## Go files to port
+//! ## Go files ported here
 //! - `internal/middleware/middleware.go`
+//!
+//! The crate is dependency-free: it provides the HTTP handler stand-in
+//! ([`http`]) plus the request-middleware chain (request ID, logger, client
+//! IP / trusted proxies, rate limiter with its client cap, token bucket,
+//! timeout, CORS).
 
-/// Placeholder until the port of this crate lands.
+pub mod cors;
+pub mod http;
+pub mod logger;
+pub mod rate;
+pub mod requestid;
+pub mod timeout;
+
+/// Placeholder kept so the crate has a public surface even before every
+/// middleware is ported.
 #[allow(dead_code)]
 pub fn placeholder() {}
