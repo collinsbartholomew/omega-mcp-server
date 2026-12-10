@@ -306,7 +306,6 @@ mod tests {
             status_file: path.to_string_lossy().into_owned(),
             ..Config::default()
         };
-        let mut cfg = cfg;
         write_status(&cfg, &report(), None, 1_700_000_000, 3.0).unwrap();
         #[cfg(unix)]
         {

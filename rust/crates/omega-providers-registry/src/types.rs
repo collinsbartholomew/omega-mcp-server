@@ -7,7 +7,6 @@ use std::sync::RwLock;
 
 // --- Json value used by the YAML parser below ---
 // Mirrors omega_settings::json::Json (dependency-free, serde-free).
-#[derive(Clone, Debug, PartialEq)]
 #[derive(Clone)]
 pub enum Json {
     Null,

@@ -1008,7 +1008,6 @@ mod tests {
             ],
             ..Config::default()
         };
-        let mut cfg = cfg;
         let signature = cfg.provider_signature();
         // Go sorts the joined ids, so account 1 comes first.
         assert!(
