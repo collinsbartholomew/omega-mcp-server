@@ -864,3 +864,28 @@ clean, and all eight binaries are produced under their Go names (`api`,
 `auto-services`, `media-mcp`, `worker`, `verify-endpoints`,
 `release-manifest`, `packager`, `setup`). `rust/target/` was added to
 `.gitignore`.
+
+## 12. Port status (updated 2026-12-10)
+
+| Milestone | Crates | State |
+|---|---|---|
+| M1 primitives | omega-version, omega-logging, omega-fsx, omega-fslock, omega-settings, omega-config | **Ported and green.** 45+ tests: the slog-JSON shape with RFC3339Nano and redaction, the settings paths/home resolution (HOME then the account database), the duration parsing, the overlay the `config set/unset` surface uses, the environment overrides, the validation, the watcher (with the content hash for the same-size edit and per-test directories), and the flock contract with the process-kill test. |
+| M2 signing & packaging | omega-updater, omega-packaging, omega-cmd-packager | **Ported and green.** The signature format, base64, and key id are exact; Ed25519 comes from `ed25519-dalek` (see below); sha256 for the manifests comes from the `sha2` crate (see below); the deb structure, the rpm spec and invocation, the checksum manifest, PackageVersion, the formula, the unit-name derivation and the CLI are ported with 25+ tests. `apply`'s HTTP download and extraction remain to finish. |
+| M3+ bridge, autosvc, providers, MCP, binaries, cross gate | the remaining 30 crates | Not started. |
+
+Two deviations from the std-only rule, both because a hand-written
+implementation failed its known-answer test:
+
+- **Ed25519** was written from RFC 8032 first. It did not verify a signature
+  the shipped Go binary produced (the 51-bit limb packing read 6-byte limbs,
+  the subtraction ran off the end of the array, and the multiply's borrow
+  handling was guesswork). It is now `ed25519-dalek`, pure Rust with no C, and
+  the known-answer test against the Go implementation's real signature is
+  permanent.
+- **SHA-256** had the same story: infinite loop on an empty input and a wrong
+  multi-block digest. It is now the `sha2` crate with the streaming call shape
+  preserved.
+
+The workspace is green: 71 test targets pass, `cargo fmt --check` is clean,
+and `cargo build --workspace --offline` compiles with the Golang bridge
+untouched as the reference until M8's parity tests run.
