@@ -43,10 +43,10 @@ pub fn app_data() -> String {
     if !cfg!(windows) {
         return String::new();
     }
-    if let Ok(dir) = env::var("APPDATA") {
-        if !dir.is_empty() {
-            return dir;
-        }
+    if let Ok(dir) = env::var("APPDATA")
+        && !dir.is_empty()
+    {
+        return dir;
     }
     let home = user_home();
     if !home.is_empty() {
@@ -62,10 +62,10 @@ pub fn local_app_data() -> String {
     if !cfg!(windows) {
         return String::new();
     }
-    if let Ok(dir) = env::var("LOCALAPPDATA") {
-        if !dir.is_empty() {
-            return dir;
-        }
+    if let Ok(dir) = env::var("LOCALAPPDATA")
+        && !dir.is_empty()
+    {
+        return dir;
     }
     let home = user_home();
     if !home.is_empty() {
@@ -148,11 +148,11 @@ fn env_or_empty(key: &str) -> String {
 ///
 /// Ported from `omega/internal/settings/paths.go` (`CrushRcPath`).
 pub fn crush_rc_path(home: &str) -> String {
-    if let Ok(override_dir) = env::var("CRUSH_GLOBAL_CONFIG") {
-        if !override_dir.is_empty() {
-            // The override points at a config file the operator chose.
-            return override_dir;
-        }
+    if let Ok(override_dir) = env::var("CRUSH_GLOBAL_CONFIG")
+        && !override_dir.is_empty()
+    {
+        // The override points at a config file the operator chose.
+        return override_dir;
     }
     if cfg!(windows) {
         let profile = first_non_empty(&[&env_or_empty("USERPROFILE"), home]);
@@ -167,10 +167,10 @@ pub fn crush_rc_path(home: &str) -> String {
 ///
 /// Ported from `omega/internal/settings/paths.go` (`CodexPath`).
 pub fn codex_path(home: &str) -> String {
-    if let Ok(home_dir) = env::var("CODEX_HOME") {
-        if !home_dir.is_empty() {
-            return join(&[&home_dir, "config.toml"]);
-        }
+    if let Ok(home_dir) = env::var("CODEX_HOME")
+        && !home_dir.is_empty()
+    {
+        return join(&[&home_dir, "config.toml"]);
     }
     let base = first_non_empty(&[home, &user_home()]);
     join(&[&base, ".codex", "config.toml"])
@@ -180,10 +180,10 @@ pub fn codex_path(home: &str) -> String {
 ///
 /// Ported from `omega/internal/settings/paths.go` (`ClaudePath`).
 pub fn claude_path(home: &str) -> String {
-    if let Ok(dir) = env::var("CLAUDE_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return join(&[&dir, "settings.json"]);
-        }
+    if let Ok(dir) = env::var("CLAUDE_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return join(&[&dir, "settings.json"]);
     }
     let base = first_non_empty(&[home, &user_home()]);
     join(&[&base, ".claude", "settings.json"])
@@ -207,10 +207,10 @@ pub fn zed_settings_path(home: &str, _lookup: &dyn Fn(&str) -> String) -> String
 ///
 /// Ported from `omega/internal/settings/paths.go` (`GooseProvidersDir`).
 pub fn goose_providers_dir(home: &str) -> String {
-    if let Ok(root) = env::var("GOOSE_CONFIG_ROOT") {
-        if !root.is_empty() {
-            return join(&[&root, "custom_providers"]);
-        }
+    if let Ok(root) = env::var("GOOSE_CONFIG_ROOT")
+        && !root.is_empty()
+    {
+        return join(&[&root, "custom_providers"]);
     }
     let dir = app_data();
     if !dir.is_empty() {
@@ -287,8 +287,6 @@ pub fn settings_path(lookup: &dyn Fn(&str) -> String) -> String {
     };
     join(&[&base, "omega", "settings.json"])
 }
-
-/// The passwd-derived home, used by the platform helpers that need it.
 
 #[cfg(test)]
 mod tests {

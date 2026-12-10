@@ -100,7 +100,7 @@ pub fn mask_dsn(s: &str) -> String {
     while let Some(found) = find_dsn(rest) {
         out.push_str(&rest[..found.start]);
         out.push_str(found.spelling);
-        out.push_str("=");
+        out.push('=');
         out.push_str(REDACTED);
         rest = &rest[found.end..];
     }

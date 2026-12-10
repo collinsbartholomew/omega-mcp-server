@@ -7,14 +7,16 @@
 //! carries exactly one family prefix while `Model` keeps the id the provider
 //! accepts.
 
+#[allow(dead_code)] // the rotation surface: account cooldown lands with the transport.
+use crate::catalog::{
+    CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, parse_json_value,
+};
+use crate::http::{self, Request, Response};
+use crate::sanitize::sanitize_tool_call_arguments;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
-
-use crate::catalog::{CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, parse_json_value};
-use crate::sanitize::sanitize_tool_call_arguments;
-use crate::http::{self, Request, Response};
 
 /// The bridge's configuration.
 #[derive(Clone, Debug)]
@@ -68,6 +70,7 @@ impl AccountState {
         }
     }
 
+    #[allow(dead_code)] // the rotation surface: account cooldown lands with the transport.
     fn cooldown_lifts(&self, now: u64) -> bool {
         let until = self.cooldown_until.load(Ordering::Relaxed);
         until != 0 && until > now
@@ -182,9 +185,7 @@ impl Server {
                         || entry.model == stripped
                         || entry.model.strip_suffix(":free") == Some(bare)
                         || entry.model.strip_suffix(":free") == Some(stripped)
-                        || entry.id == id
-                            .strip_prefix(&format!("{}/", entry.family))
-                            .unwrap_or(id)
+                        || entry.id == id.strip_prefix(&format!("{}/", entry.family)).unwrap_or(id)
                         || entry.id.strip_suffix(":free") == Some(bare)
                         || entry.id.strip_suffix(":free") == Some(stripped)
                 })
@@ -209,43 +210,71 @@ impl Server {
         Some((entry, since))
     }
 
-    /// Handle serves one connection to the end of its life.
+    /// Handle serves one connection to the end of its life. A request whose
+    /// body exceeds the cap answers 413; anything else unreadable is answered
+    /// with a 400 or closed silently, as the client is not waiting on a body.
     pub fn handle(&self, stream: &mut TcpStream) {
         let request = match http::read_request(stream) {
             Ok(request) => request,
+            Err(http::ReadError::TooLarge) => {
+                let mut response = Response::json(
+                    413,
+                    r#"{"error":"request body too large"}"#,
+                );
+                let _ = response.write_to(stream);
+                return;
+            }
             Err(_) => return,
         };
-        let response = self.route(&request);
+        let mut response = self.route(&request);
         let _ = response.write_to(stream);
     }
 
     /// route maps a request to its handler. Unknown paths and wrong methods
-    /// answer the way the bridge promises.
+    /// answer the way the bridge promises. Health probes and the not-found
+    /// envelope are served before auth, the way the Go mux is mounted.
     pub fn route(&self, request: &Request) -> Response {
+        let path = request.route.as_str();
+        if path == "/healthz" || path == "/health" {
+            let models = self.catalog().len();
+            return Response::json(200, &format!(r#"{{"status":"ok","models":{models}}}"#));
+        }
+        let gemini_model = path.starts_with("/v1beta/models/");
+        let known = matches!(
+            path,
+            "/v1/models"
+                | "/v1/chat/completions"
+                | "/v1/responses"
+                | "/responses"
+                | "/v1/messages"
+                | "/v1beta/models"
+        ) || gemini_model;
+        if !known {
+            return Response::json(
+                404,
+                &format!(
+                    "{{\"error\":\"unknown path {}\",\"routes\":{}}}",
+                    json_string(&request.path),
+                    routes_json()
+                ),
+            );
+        }
         if !self.authorized(request) {
+            if path == "/v1/responses" || path == "/responses" {
+                return responses_error(401, "unauthorized", "invalid_request_error", "invalid_api_key", 0);
+            }
             return Response::json(401, r#"{"error":"unauthorized"}"#);
         }
-        match request.route.as_str() {
-            "/healthz" | "/health" => Response::json(200, r#"{"status":"ok"}"#),
+        match path {
             "/v1/models" => self.handle_models(request),
-            "/v1/chat/completions" => post_only(request, || self.handle_chat(request)),
-            "/v1/messages" => post_only(request, || self.handle_chat(request)),
-            "/" => Response::json(
-                404,
-                &format!(
-                    "{{\"error\":\"unknown path {}\",\"routes\":{}}}",
-                    json_string(&request.path),
-                    routes_json()
-                ),
-            ),
-            _ => Response::json(
-                404,
-                &format!(
-                    "{{\"error\":\"unknown path {}\",\"routes\":{}}}",
-                    json_string(&request.path),
-                    routes_json()
-                ),
-            ),
+            "/v1/chat/completions" | "/v1/messages" => {
+                post_only(request, || self.handle_chat(request), false)
+            }
+            "/v1/responses" | "/responses" => {
+                post_only(request, || self.handle_responses(request), true)
+            }
+            "/v1beta/models" => self.handle_gemini_models(request),
+            _ => self.handle_gemini_model(request),
         }
     }
 
@@ -346,13 +375,23 @@ impl Server {
         for (name, value) in &request.headers {
             if name.eq_ignore_ascii_case("Authorization") {
                 if let Some(token) = value.strip_prefix("Bearer ") {
-                    return constant_time_eq(token, &self.config.auth_token) || self.anonymous_allowed();
+                    return constant_time_eq(token, &self.config.auth_token)
+                        || self.anonymous_allowed();
                 }
             }
         }
         for name in ["x-goog-api-key", "x-api-key"] {
             if let Some(value) = request.header(name) {
                 if constant_time_eq(value, &self.config.auth_token) || self.anonymous_allowed() {
+                    return true;
+                }
+            }
+        }
+        // The query credential is accepted only on the Gemini surface; every
+        // other surface authenticates through headers alone.
+        if request.route.starts_with("/v1beta/") {
+            if let Some(key) = request.query_value("key") {
+                if constant_time_eq(key, &self.config.auth_token) || self.anonymous_allowed() {
                     return true;
                 }
             }
@@ -388,23 +427,27 @@ impl Server {
     /// loadAccountState reads (through the cache) the daemon's persisted state
     /// for one account.
     pub fn load_account_state(&self, account_id: &str) -> Option<PersistedAccount> {
-        let path = std::path::Path::new(&self.config.state_dir)
-            .join(format!("{account_id}.account.json"));
+        let path =
+            std::path::Path::new(&self.config.state_dir).join(format!("{account_id}.account.json"));
         self.state.lock().unwrap().account(&path)
     }
 
     /// loadModelState reads (through the cache) the daemon's persisted state
     /// for one model of one account.
     pub fn load_model_state(&self, account_id: &str, model: &str) -> Option<PersistedModel> {
-        let path = std::path::Path::new(&self.config.state_dir)
-            .join(format!("{account_id}.state.json"));
-        self.state.lock().unwrap().provider(&path).and_then(|provider| {
-            provider
-                .models
-                .get(model)
-                .or_else(|| provider.models.get(&format!("{model}:free")))
-                .cloned()
-        })
+        let path =
+            std::path::Path::new(&self.config.state_dir).join(format!("{account_id}.state.json"));
+        self.state
+            .lock()
+            .unwrap()
+            .provider(&path)
+            .and_then(|provider| {
+                provider
+                    .models
+                    .get(model)
+                    .or_else(|| provider.models.get(&format!("{model}:free")))
+                    .cloned()
+            })
     }
 
     /// Run serves until the listener closes. The listener binds before the
@@ -434,15 +477,19 @@ impl Server {
     }
 }
 
-/// post_only answers 405 with Allow for a non-POST request, the way the
-/// Gemini surface already did.
-fn post_only(request: &Request, next: impl FnOnce() -> Response) -> Response {
+/// post_only answers 405 with Allow for a non-POST request. Chat and Messages
+/// answer the plain envelope; the Responses surface answers its own.
+fn post_only(request: &Request, next: impl FnOnce() -> Response, responses: bool) -> Response {
     if request.method != "POST" {
-        return Response {
-            status: 405,
-            headers: vec![("Allow".to_string(), "POST".to_string())],
-            body: r#"{"error":"method not allowed"}"#.as_bytes().to_vec(),
+        let mut response = if responses {
+            responses_error(405, "POST required", "invalid_request_error", "method_not_allowed", 0)
+        } else {
+            Response::json(405, r#"{"error":"POST required"}"#)
         };
+        response
+            .headers
+            .push(("Allow".to_string(), "POST".to_string()));
+        return response;
     }
     next()
 }
@@ -451,8 +498,13 @@ fn routes_json() -> String {
     let routes = [
         "/v1/models",
         "/v1/chat/completions",
+        "/v1/responses",
+        "/responses",
         "/v1/messages",
-        "/v1/healthz",
+        "/v1beta/models",
+        "/v1beta/models/{model}:generateContent",
+        "/healthz",
+        "/health",
     ];
     let mut out = String::from("[");
     for (index, route) in routes.iter().enumerate() {
@@ -476,7 +528,7 @@ fn invalid_conversation(payload: &JsonValue) -> Option<String> {
         Some(_) => {
             return Some(
                 "messages must be a non-empty array of {role, content} objects".to_string(),
-            )
+            );
         }
         None => &Vec::new(),
     };
@@ -486,7 +538,8 @@ fn invalid_conversation(payload: &JsonValue) -> Option<String> {
     for message in messages {
         let role = message.get("role").and_then(|value| value.as_string());
         match role {
-            Some("system") | Some("user") | Some("assistant") | Some("tool") | Some("developer") => {}
+            Some("system") | Some("user") | Some("assistant") | Some("tool")
+            | Some("developer") => {}
             Some(other) => {
                 return Some(format!(
                     "message role {other} is not one of system, user, assistant, tool"
@@ -651,7 +704,10 @@ mod tests {
         // credential check itself is what this asserts: the request reaches
         // the router authorized.
         let authorized = server().authorized(&request);
-        assert!(!authorized, "a query credential must not authorise the OpenAI surface");
+        assert!(
+            !authorized,
+            "a query credential must not authorise the OpenAI surface"
+        );
     }
 
     #[test]
@@ -685,7 +741,10 @@ mod tests {
         ));
         assert_eq!(response.status, 404);
         let body = String::from_utf8_lossy(&response.body).to_string();
-        assert!(body.contains("unknown model nvidia/does-not-exist"), "{body}");
+        assert!(
+            body.contains("unknown model nvidia/does-not-exist"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -696,7 +755,13 @@ mod tests {
         // An unknown account is a no-op, not a panic.
         s.note_success("nope");
         s.note_failure("nope");
-        let account = s.account_index.read().unwrap().get("nvidia1").unwrap().clone();
+        let account = s
+            .account_index
+            .read()
+            .unwrap()
+            .get("nvidia1")
+            .unwrap()
+            .clone();
         assert_eq!(account.usage.load(Ordering::Relaxed), 1);
         assert!(account.cooldown_until.load(Ordering::Relaxed) > 0);
     }
@@ -753,7 +818,9 @@ mod tests {
             "nemotron-3.5-bolt-e4b",
             "nvidia/nemotron-3.5-bolt-e4b:free",
         ] {
-            let (entry, upstream) = s.resolve(id).unwrap_or_else(|| panic!("{id} did not resolve"));
+            let (entry, upstream) = s
+                .resolve(id)
+                .unwrap_or_else(|| panic!("{id} did not resolve"));
             assert_eq!(entry.id, "nvidia/nemotron-3.5-bolt-e4b");
             assert_eq!(upstream, "nemotron-3.5-bolt-e4b");
         }
@@ -786,7 +853,10 @@ mod tests {
         ));
         assert_eq!(response.status, 503);
         let body = String::from_utf8_lossy(&response.body).to_string();
-        assert!(body.contains("known but not being served right now"), "{body}");
+        assert!(
+            body.contains("known but not being served right now"),
+            "{body}"
+        );
     }
 
     #[test]

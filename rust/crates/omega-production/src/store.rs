@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::{Clip, Timeline};
 
@@ -122,11 +122,12 @@ impl StoreBackend for InMemoryStore {
         if asset.id.is_empty() {
             asset.id = new_id("asset");
         }
-        self.assets.lock().unwrap().insert(asset.id.clone(), asset);
-        Ok(asset.id)
+        let id = asset.id.clone();
+        self.assets.lock().unwrap().insert(id.clone(), asset);
+        Ok(id)
     }
 
-    fn set_asset_approved(&self, asset_id: &str, approved: bool) -> Result<(), StoreError> {
+    fn set_asset_approved(&self, asset_id: &str, _approved: bool) -> Result<(), StoreError> {
         let assets = self.assets.lock().unwrap();
         if !assets.contains_key(asset_id) {
             return Err(StoreError::new(format!("asset {} not found", asset_id)));
@@ -142,12 +143,15 @@ impl StoreBackend for InMemoryStore {
 
         let assets = self.assets.lock().unwrap();
         let mut clips = Vec::with_capacity(asset_ids.len());
-        
+
         for (i, id) in asset_ids.iter().enumerate() {
             let asset = assets.get(id).ok_or_else(|| {
-                StoreError::new(format!("clip {} not found: no registered asset with that id", id))
+                StoreError::new(format!(
+                    "clip {} not found: no registered asset with that id",
+                    id
+                ))
             })?;
-            
+
             if asset.r#type != "video" {
                 return Err(StoreError::new(format!(
                     "clip {} is a {} asset, expected a video",
@@ -160,7 +164,7 @@ impl StoreBackend for InMemoryStore {
                 asset_ref: asset.uri.clone(),
                 start_time: 0.0,
                 duration_sec: asset.duration_sec,
-                order_index: i,
+                order_index: i as i32,
             });
         }
 
@@ -174,23 +178,30 @@ impl StoreBackend for InMemoryStore {
         if timeline.id.is_empty() {
             timeline.id = new_id("tl");
         }
-        self.timelines.lock().unwrap().insert(timeline.id.clone(), timeline.clone());
+        self.timelines
+            .lock()
+            .unwrap()
+            .insert(timeline.id.clone(), timeline.clone());
         Ok(())
     }
 
-    fn set_timeline_status(&self, timeline_id: &str, status: &str) -> Result<(), StoreError> {
+    fn set_timeline_status(&self, timeline_id: &str, _status: &str) -> Result<(), StoreError> {
         let timelines = self.timelines.lock().unwrap();
         if !timelines.contains_key(timeline_id) {
-            return Err(StoreError::new(format!("timeline {} not found", timeline_id)));
+            return Err(StoreError::new(format!(
+                "timeline {} not found",
+                timeline_id
+            )));
         }
         Ok(())
     }
 
     fn get_timeline(&self, timeline_id: &str) -> Result<Timeline, StoreError> {
         let timelines = self.timelines.lock().unwrap();
-        timelines.get(timeline_id).cloned().ok_or_else(|| {
-            StoreError::new(format!("timeline {} not found", timeline_id))
-        })
+        timelines
+            .get(timeline_id)
+            .cloned()
+            .ok_or_else(|| StoreError::new(format!("timeline {} not found", timeline_id)))
     }
 
     fn record_export(&self, export: &Export) -> Result<(), StoreError> {

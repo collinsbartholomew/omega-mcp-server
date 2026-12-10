@@ -284,8 +284,10 @@ func TestWriteZedSettingsBridgeByDefault(t *testing.T) {
 	cfg.ZedSettingsPath = filepath.Join(t.TempDir(), "zed", "settings.json")
 	cfg.BridgeToken = "bridge-secret-token"
 	cfg.Providers = []Provider{
-		{ID: "nvidia1", Name: "NVIDIA 1", KeyVar: "NVIDIA_AGENT_1", KeyPrefix: "nvapi-",
-			BaseURL: "https://integrate.api.nvidia.com/v1", ClientBaseURL: "https://integrate.api.nvidia.com/v1"},
+		{
+			ID: "nvidia1", Name: "NVIDIA 1", KeyVar: "NVIDIA_AGENT_1", KeyPrefix: "nvapi-",
+			BaseURL: "https://integrate.api.nvidia.com/v1", ClientBaseURL: "https://integrate.api.nvidia.com/v1",
+		},
 	}
 	if err := os.MkdirAll(cfg.ConfigDir, 0o700); err != nil {
 		t.Fatal(err)

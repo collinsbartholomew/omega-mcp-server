@@ -9,3 +9,11 @@ license.workspace = true
 [lib]
 name = "omega_production"
 path = "src/lib.rs"
+
+[dependencies]
+# The shared JSON reader/writer: omega-production parses the ffprobe documents
+# and hands the tool layer a JSON value, the same shapes the Go package moved
+# through `encoding/json`.
+omega-settings = { path = "../omega-settings" }
+# The production quality rules the exporter runs against a finished file.
+omega-quality = { path = "../omega-quality" }

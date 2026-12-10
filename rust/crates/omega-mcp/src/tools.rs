@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::types::{Value, KNOWN_ASSET_TYPES};
+use super::types::{KNOWN_ASSET_TYPES, Value};
 
 /// Validates generation input parameters against limits.
 pub fn validate_generation_input(
@@ -25,7 +25,10 @@ pub fn validate_generation_input(
         return Err("prompt is required".to_string());
     }
     if prompt.len() > max_prompt {
-        return Err(format!("prompt exceeds maximum length of {} characters", max_prompt));
+        return Err(format!(
+            "prompt exceeds maximum length of {} characters",
+            max_prompt
+        ));
     }
     let max_dim = super::types::MAX_DIMENSION;
     if width < 0 || width > max_dim {
@@ -36,14 +39,17 @@ pub fn validate_generation_input(
     }
     let max_dur = super::types::MAX_DURATION_SECS;
     if duration < 0 || duration > max_dur {
-        return Err(format!("duration must be between 0 and {} seconds", max_dur));
+        return Err(format!(
+            "duration must be between 0 and {} seconds",
+            max_dur
+        ));
     }
     Ok(())
 }
 
 /// Checks if an asset type is known/supported.
 pub fn is_known_asset_type(asset_type: &str) -> bool {
-    KNOWN_ASSET_TYPES.iter().any(|&t| t == asset_type)
+    KNOWN_ASSET_TYPES.contains(&asset_type)
 }
 
 /// A tool definition with name, description, and input schema.
@@ -112,12 +118,13 @@ impl ToolRegistry {
 
     /// Register a tool with the registry.
     pub fn register<T: ToolHandler + 'static>(&mut self, handler: T) {
-        self.tools.insert(handler.name().to_string(), Box::new(handler));
+        self.tools
+            .insert(handler.name().to_string(), Box::new(handler));
     }
 
     /// Get a tool by name.
-    pub fn get(&self, name: &str) -> Option<&Box<dyn ToolHandler>> {
-        self.tools.get(name)
+    pub fn get(&self, name: &str) -> Option<&dyn ToolHandler> {
+        self.tools.get(name).map(AsRef::as_ref)
     }
 
     /// List all registered tool names.
@@ -189,7 +196,7 @@ mod tests {
 
     #[test]
     fn test_tool_registry_works() {
-        let mut registry: ToolRegistry = ToolRegistry::new();
+        let registry: ToolRegistry = ToolRegistry::new();
         assert!(registry.list_tools().is_empty());
     }
 

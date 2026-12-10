@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,8 +97,8 @@ func (m *Middleware) RequireAPIKey(next http.Handler) http.Handler {
 func extractAPIKey(r *http.Request) string {
 	// Check Authorization header (Bearer token)
 	auth := r.Header.Get("Authorization")
-	if strings.HasPrefix(auth, "Bearer ") {
-		return strings.TrimPrefix(auth, "Bearer ")
+	if auth, ok := strings.CutPrefix(auth, "Bearer "); ok {
+		return auth
 	}
 
 	// Check X-API-Key header
@@ -129,11 +130,9 @@ func RequireScope(scope string) func(http.Handler) http.Handler {
 				return
 			}
 
-			for _, s := range apiKey.Scopes {
-				if s == scope {
-					next.ServeHTTP(w, r)
-					return
-				}
+			if slices.Contains(apiKey.Scopes, scope) {
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			http.Error(w, `{"error":"insufficient scope"}`, http.StatusForbidden)

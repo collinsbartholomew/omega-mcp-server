@@ -8,6 +8,11 @@
 //! - `internal/providers/registry/types.go`
 //! - `internal/providers/registry/loader.go`
 
+mod types;
+
 /// Placeholder until the port of this crate lands.
 #[allow(dead_code)]
 pub fn placeholder() {}
+
+/// Re-exported type aliases and the Registry struct.
+pub use types::{ModelCategory, AccessType, Capability, ModelEntry, AccessInfo, EndpointInfo, ModelLimits, OutputInfo, ProductionInfo, HealthInfo, Registry, GLOBAL_REGISTRY};

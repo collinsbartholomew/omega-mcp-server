@@ -9,3 +9,7 @@ license.workspace = true
 [lib]
 name = "omega_mcp"
 path = "src/lib.rs"
+
+[dependencies]
+# The shared JSON reader/writer the JSON-RPC frames and tool results travel in.
+omega-settings = { path = "../omega-settings" }

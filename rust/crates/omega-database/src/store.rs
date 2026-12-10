@@ -13,6 +13,7 @@
 //! (blanking base64 blobs only shrinks `parts`, compare-and-swap UPDATEs,
 //! occasional DELETEs).
 
+#![allow(dead_code)] // the storage subset: the predicate and row APIs land with the store work.
 use crate::format::Value;
 use crate::pager::{PageNo, Pager, Table};
 use std::collections::BTreeMap;
@@ -150,11 +151,11 @@ pub(crate) struct OrderBy {
 
 /// Metadata for one table: schema, root page, in-memory rows.
 pub(crate) struct TableInfo {
-    pub(crate) columns: Vec<String>,       // column names in declaration order
-    pub(crate) key_col: String,            // primary key column name
-    pub(crate) key_col_idx: usize,         // index of key column in columns
-    pub(crate) root_page: PageNo,          // b-tree root page number
-    pub(crate) rows: Table,                // in-memory rows
+    pub(crate) columns: Vec<String>, // column names in declaration order
+    pub(crate) key_col: String,      // primary key column name
+    pub(crate) key_col_idx: usize,   // index of key column in columns
+    pub(crate) root_page: PageNo,    // b-tree root page number
+    pub(crate) rows: Table,          // in-memory rows
 }
 
 impl TableInfo {
@@ -165,7 +166,8 @@ impl TableInfo {
     /// Build a DataRow from a stored row (key + positional values).
     pub(crate) fn to_data_row(&self, key: &str, values: &[Value]) -> DataRow {
         let mut row = DataRow::new();
-        row.values.insert(self.key_col.clone(), Value::Text(key.to_string()));
+        row.values
+            .insert(self.key_col.clone(), Value::Text(key.to_string()));
         for (i, col) in self.columns.iter().enumerate() {
             if let Some(v) = values.get(i) {
                 row.values.insert(col.clone(), v.clone());
@@ -207,18 +209,15 @@ impl Database {
         key_col: &str,
         root_page: PageNo,
     ) -> io::Result<()> {
-        let key_col_idx = columns
-            .iter()
-            .position(|c| c == key_col)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("key column {key_col} not in schema"),
-                )
-            })?;
+        let key_col_idx = columns.iter().position(|c| c == key_col).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("key column {key_col} not in schema"),
+            )
+        })?;
 
         let mut rows = Table::new();
-        rows.from_root(&mut self.pager, root_page, key_col_idx)?;
+        rows.read_from_root(&mut self.pager, root_page, key_col_idx)?;
 
         let info = TableInfo {
             columns,
@@ -239,15 +238,12 @@ impl Database {
         key_col: &str,
     ) -> io::Result<PageNo> {
         let root_page = self.pager.create_empty_table()?;
-        let key_col_idx = columns
-            .iter()
-            .position(|c| c == key_col)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("key column {key_col} not in schema"),
-                )
-            })?;
+        let key_col_idx = columns.iter().position(|c| c == key_col).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("key column {key_col} not in schema"),
+            )
+        })?;
 
         let info = TableInfo {
             columns,
@@ -288,7 +284,7 @@ impl Database {
             .values()
             .filter_map(|(key, values)| {
                 let row = info.to_data_row(key, values);
-                predicate.map_or(true, |p| p.eval(&row)).then_some(row)
+                predicate.is_none_or(|p| p.eval(&row)).then_some(row)
             })
             .collect();
 
@@ -362,7 +358,8 @@ impl Database {
         info.rows.key_to_rowid.insert(key.to_string(), rowid);
 
         // Persist
-        info.rows.write_root(&mut self.pager, info.root_page, info.key_col_idx)?;
+        info.rows
+            .write_root(&mut self.pager, info.root_page, info.key_col_idx)?;
         Ok(rowid)
     }
 
@@ -394,10 +391,10 @@ impl Database {
             .map(|(_, v)| v.clone())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "row missing"))?;
         let old_row = info.to_data_row(key, &old_values);
-        if let Some(pred) = predicate {
-            if !pred.eval(&old_row) {
-                return Ok(false);
-            }
+        if let Some(pred) = predicate
+            && !pred.eval(&old_row)
+        {
+            return Ok(false);
         }
 
         let assignment_idxs: Vec<(usize, Value)> = assignments
@@ -413,7 +410,8 @@ impl Database {
         }
 
         // Persist
-        info.rows.write_root(&mut self.pager, info.root_page, info.key_col_idx)?;
+        info.rows
+            .write_root(&mut self.pager, info.root_page, info.key_col_idx)?;
         Ok(true)
     }
 
@@ -434,35 +432,28 @@ impl Database {
             return Ok(false);
         };
 
-        let old_values = info
-            .rows
-            .rows
-            .get(&rowid)
-            .map(|(_, v)| v.clone());
+        let old_values = info.rows.rows.get(&rowid).map(|(_, v)| v.clone());
         let Some(values) = old_values else {
             return Ok(false);
         };
         let old_row = info.to_data_row(key, &values);
-        if let Some(pred) = predicate {
-            if !pred.eval(&old_row) {
-                return Ok(false);
-            }
+        if let Some(pred) = predicate
+            && !pred.eval(&old_row)
+        {
+            return Ok(false);
         }
 
         info.rows.rows.remove(&rowid);
         info.rows.key_to_rowid.remove(key);
 
         // Persist
-        info.rows.write_root(&mut self.pager, info.root_page, info.key_col_idx)?;
+        info.rows
+            .write_root(&mut self.pager, info.root_page, info.key_col_idx)?;
         Ok(true)
     }
 
     /// `SELECT COUNT(*) FROM table WHERE predicate`
-    pub(crate) fn count_rows(
-        &self,
-        table: &str,
-        predicate: Option<&Predicate>,
-    ) -> io::Result<i64> {
+    pub(crate) fn count_rows(&self, table: &str, predicate: Option<&Predicate>) -> io::Result<i64> {
         let info = self
             .tables
             .get(table)
@@ -474,17 +465,13 @@ impl Database {
             .values()
             .filter_map(|(key, values)| {
                 let row = info.to_data_row(key, values);
-                predicate.map_or(true, |p| p.eval(&row)).then_some(())
+                predicate.is_none_or(|p| p.eval(&row)).then_some(())
             })
             .count() as i64)
     }
 
     /// `SELECT MAX(rowid) FROM table WHERE predicate`
-    pub(crate) fn max_rowid(
-        &self,
-        table: &str,
-        predicate: Option<&Predicate>,
-    ) -> io::Result<i64> {
+    pub(crate) fn max_rowid(&self, table: &str, predicate: Option<&Predicate>) -> io::Result<i64> {
         let info = self
             .tables
             .get(table)
@@ -497,7 +484,7 @@ impl Database {
             .filter(|rowid| {
                 if let Some((_key, values)) = info.rows.rows.get(rowid) {
                     let row = info.to_data_row("", values);
-                    predicate.map_or(true, |p| p.eval(&row))
+                    predicate.is_none_or(|p| p.eval(&row))
                 } else {
                     false
                 }
@@ -520,17 +507,17 @@ impl Database {
             .get(table)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("table {table}")))?;
 
-        let col_idx = info
-            .col_idx(column)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("column {column}")))?;
+        let col_idx = info.col_idx(column).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("column {column}"))
+        })?;
 
         let mut total: i64 = 0;
-        for (_rowid, (_key, values)) in &info.rows.rows {
+        for (_key, values) in info.rows.rows.values() {
             let row = info.to_data_row("", values);
-            if predicate.map_or(true, |p| p.eval(&row)) {
-                if let Some(Value::Text(s)) = values.get(col_idx) {
-                    total += s.len() as i64;
-                }
+            if predicate.is_none_or(|p| p.eval(&row))
+                && let Some(Value::Text(s)) = values.get(col_idx)
+            {
+                total += s.len() as i64;
             }
         }
         Ok(total)

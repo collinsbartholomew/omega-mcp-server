@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,8 +94,8 @@ func runCapture(ctx context.Context, bin string, timeout time.Duration, args []s
 // lastLine reduces multi-line tool output to the line that carries the reason.
 func lastLine(msg string) string {
 	lines := strings.Split(strings.TrimSpace(msg), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if trimmed := strings.TrimSpace(lines[i]); trimmed != "" {
+	for _, line := range slices.Backward(lines) {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
 			return trimmed
 		}
 	}

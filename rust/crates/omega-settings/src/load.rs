@@ -329,12 +329,12 @@ pub fn write_file_atomic(path: &str, data: &[u8]) -> Result<(), String> {
     let temporary = temporary_path(&parent);
     if let Err(error) = fs::write(&temporary, data) {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("{}: {}", temporary, error.to_string()));
+        return Err(format!("{temporary}: {error}"));
     }
     set_mode(&temporary, 0o600)?;
     if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("{}: {}", path, error.to_string()));
+        return Err(format!("{path}: {error}"));
     }
     let _ = fs::remove_file(&temporary);
     Ok(())
@@ -363,5 +363,187 @@ fn set_mode(path: &str, mode: u32) -> Result<(), String> {
     {
         let _ = (path, mode);
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::duration::{Duration, Size};
+    use crate::testutil::{lookup_from, temp_dir};
+
+    fn home_lookup(home: &std::path::Path) -> impl Fn(&str) -> String {
+        let home = home.to_str().expect("utf8 home").to_string();
+        lookup_from(&[("HOME", home.as_str())])
+    }
+
+    fn write_file(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write settings file");
+        path.to_str().expect("utf8 path").to_string()
+    }
+
+    fn load_with_file(dir: &std::path::Path, body: &str) -> Result<Settings, String> {
+        let path = write_file(dir, "settings.json", body);
+        load(&path, &home_lookup(dir))
+    }
+
+    #[test]
+    fn load_uses_defaults_when_file_missing() {
+        let dir = temp_dir("load-defaults");
+        let lookup = home_lookup(&dir);
+        let path = dir.join("does-not-exist.json").to_str().expect("path").to_string();
+        let loaded = load(&path, &lookup).expect("load");
+        assert_eq!(loaded.auto_services.interval, Duration(10 * 60 * 1_000_000_000));
+        assert_eq!(loaded.auto_services.concurrency, 3);
+        assert!(loaded.auto_services.probing_enabled);
+        assert_eq!(loaded.providers.families.len(), 4);
+        assert_eq!(loaded.media_fix.threshold, 2);
+        assert!(loaded.media_fix.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_overrides_defaults_and_rejects_unknown_fields() {
+        let dir = temp_dir("load-override");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"autoservices":{"interval":"5m","concurrency":8},"media_fix":{"threshold":5}}"#,
+        )
+        .expect("load");
+        assert_eq!(loaded.auto_services.interval, Duration(5 * 60 * 1_000_000_000));
+        assert_eq!(loaded.auto_services.concurrency, 8);
+        assert_eq!(loaded.media_fix.threshold, 5);
+        assert_eq!(loaded.media_fix.keep, 1);
+
+        let path = write_file(&dir, "settings.json", r#"{"autoservices":{"intervall":"5m"}}"#);
+        let error = load(&path, &home_lookup(&dir)).expect_err("typo must be rejected");
+        assert!(error.contains("unknown field"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_and_size_json() {
+        let dir = temp_dir("load-duration-json");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"nvidia":{"timeout":"1h30m"},"media_fix":{"max_db_bytes":"512M"}}"#,
+        )
+        .expect("load");
+        assert_eq!(loaded.nvidia.timeout, Duration(90 * 60 * 1_000_000_000));
+        assert_eq!(loaded.media_fix.max_db_bytes, Size(512 << 20));
+
+        // A bare number means seconds for a duration...
+        let loaded = load_with_file(&dir, r#"{"nvidia":{"timeout":600}}"#).expect("load");
+        assert_eq!(loaded.nvidia.timeout, Duration(10 * 60 * 1_000_000_000));
+        // ...and bytes for a size, pinned so the asymmetry stays intentional.
+        let loaded = load_with_file(&dir, r#"{"media_fix":{"max_db_bytes":30}}"#).expect("load");
+        assert_eq!(loaded.media_fix.max_db_bytes, Size(30));
+
+        // The Go duration string round-trips through the writer unchanged.
+        let mut settings = crate::defaults::defaults("/home/test");
+        settings.job.retry_delay = Duration(45 * 60 * 1_000_000_000);
+        let text = crate::json::marshal_indent(&settings.to_json());
+        assert!(text.contains("\"retry_delay\": \"45m0s\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_number_is_seconds_for_duration_bytes_for_size() {
+        let dir = temp_dir("load-bare-number");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"nvidia":{"timeout":30},"media_fix":{"max_db_bytes":30}}"#,
+        )
+        .expect("load");
+        assert_eq!(loaded.nvidia.timeout, Duration(30 * 1_000_000_000));
+        assert_eq!(loaded.media_fix.max_db_bytes, Size(30));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_backfills_family_capabilities() {
+        let dir = temp_dir("load-backfill");
+        // A file written before the capability fields existed.
+        let legacy = r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","base_url":"https://integrate.api.nvidia.com/v1"},
+        {"prefix":"TOKENHARBOR","display_name":"Token Harbor","key_prefix":"thk_","base_url":"https://tokenharbor.ai/v1"}]}}"#;
+        let loaded = load_with_file(&dir, legacy).expect("load");
+        let family = |prefix: &str| {
+            loaded
+                .providers
+                .families
+                .iter()
+                .find(|family| family.prefix == prefix)
+                .unwrap_or_else(|| panic!("{prefix} family present"))
+        };
+        let nvidia = family("NVIDIA");
+        assert_eq!(nvidia.wire_api, "chat");
+        assert!(!nvidia.has_pricing);
+        let tokenharbor = family("TOKENHARBOR");
+        assert_eq!(tokenharbor.wire_api, "responses");
+        assert!(tokenharbor.has_pricing);
+        assert!(!tokenharbor.tier_url.is_empty());
+        assert!(tokenharbor.free_suffix);
+        assert!(tokenharbor.free_models_field);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A settings file written before the DeepAI removal still loads: the
+    // deprecated key is dropped, not rejected.
+    #[test]
+    fn load_drops_deprecated_deepai_sections() {
+        let dir = temp_dir("load-deepai");
+        let file = r#"{"autoservices":{"deepai":{"enabled":true,"path":"/tmp/pi"}},"clients":{"deepai":{"enabled":true,"path":"/tmp/pi2"}},"logging":{"level":"info"}}"#;
+        let loaded = load_with_file(&dir, file).expect("load");
+        assert!(loaded.auto_services.zed.enabled);
+        assert_eq!(loaded.logging.level, "info");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A settings file that reorders or lists a subset of the families must
+    // resolve each entry against its own prefix, not the position it lands
+    // on in the defaults array: otherwise a family inherits another family's
+    // base_url and the daemon sends that family's API key to a host it was
+    // never configured for.
+    #[test]
+    fn families_resolve_by_identity_not_index() {
+        let dir = temp_dir("load-identity");
+        // Token Harbor first, NVIDIA second: the reverse of the defaults order.
+        let reordered = r#"{"providers":{"families":[{"prefix":"TOKENHARBOR","display_name":"Token Harbor","key_prefix":"thk_"},{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-"}]}}"#;
+        let loaded = load_with_file(&dir, reordered).expect("load reordered");
+        assert_eq!(loaded.providers.families.len(), 2);
+        assert_eq!(
+            loaded.providers.families[0].base_url,
+            "https://tokenharbor.ai/v1"
+        );
+        assert_eq!(
+            loaded.providers.families[1].base_url,
+            "https://integrate.api.nvidia.com/v1"
+        );
+        assert!(loaded.providers.families[0].has_pricing);
+        assert!(!loaded.providers.families[1].has_pricing);
+        assert_eq!(loaded.providers.families[0].wire_api, "responses");
+        assert_eq!(loaded.providers.families[1].wire_api, "chat");
+
+        // A single-entry file keeps only that family, with its own defaults.
+        let single = r#"{"providers":{"families":[{"prefix":"TOKENHARBOR","key_prefix":"thk_"}]}}"#;
+        let loaded = load_with_file(&dir, single).expect("load single");
+        assert_eq!(loaded.providers.families.len(), 1);
+        assert_eq!(
+            loaded.providers.families[0].base_url,
+            "https://tokenharbor.ai/v1"
+        );
+
+        // An unknown family keeps exactly what the file said.
+        let custom = r#"{"providers":{"families":[{"prefix":"MYLAB","display_name":"My Lab","key_prefix":"ml_","base_url":"https://api.mylab.example/v1"}]}}"#;
+        let loaded = load_with_file(&dir, custom).expect("load custom");
+        assert_eq!(loaded.providers.families.len(), 1);
+        assert_eq!(
+            loaded.providers.families[0].base_url,
+            "https://api.mylab.example/v1"
+        );
+        assert_eq!(loaded.providers.families[0].key_prefix, "ml_");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,38 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 
+/// The largest body the bridge reads off the wire: 32 MiB, mirroring the Go
+/// maxRequestBodyBytes. A larger declared body is refused before a byte of it
+/// is read.
+pub const MAX_REQUEST_BODY: u64 = 32 << 20;
+
+/// Why reading a request failed: an I/O error, or a body over the cap. The
+/// two map to different answers (400 and 413), so they cannot share one
+/// io::Error kind blindly.
+#[derive(Debug)]
+pub enum ReadError {
+    Io(io::Error),
+    /// The declared Content-Length exceeds MAX_REQUEST_BODY.
+    TooLarge,
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Io(err) => write!(f, "{err}"),
+            ReadError::TooLarge => write!(f, "request body exceeds the 32 MiB cap"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<io::Error> for ReadError {
+    fn from(err: io::Error) -> Self {
+        ReadError::Io(err)
+    }
+}
+
 /// A request the bridge read off the wire.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -39,11 +71,14 @@ impl Request {
 /// read_request reads one request from a connection. Content-Length bodies are
 /// read in full; a chunked body is not accepted (no client the bridge serves
 /// sends one).
-pub fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
+pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+        return Err(ReadError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed",
+        )));
     }
     let mut parts = request_line.trim_end().split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -67,7 +102,9 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
 
     let mut body = Vec::new();
     if let Some(length) = content_length(&headers) {
-        let length = length.min(64 << 20);
+        if length as u64 > MAX_REQUEST_BODY {
+            return Err(ReadError::TooLarge);
+        }
         body.resize(length, 0);
         reader.read_exact(&mut body)?;
     }
@@ -144,12 +181,36 @@ pub fn url_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// A streaming body: bytes are pulled from the reader as they arrive and the
+/// body is delimited with chunked transfer encoding, because no Content-Length
+/// is known until the stream ends.
+pub struct StreamBody(pub Box<dyn Read + Send>);
+
+impl std::fmt::Debug for StreamBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamBody(..)")
+    }
+}
+
 /// A response the bridge writes back.
-#[derive(Clone, Debug, Default)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// When set, the body is streamed chunk-encoded instead of buffered and
+    /// Content-Length'd; `body` is ignored.
+    pub stream: Option<StreamBody>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.len())
+            .field("stream", &self.stream.is_some())
+            .finish()
+    }
 }
 
 impl Response {
@@ -158,6 +219,7 @@ impl Response {
             status,
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             body: body.as_bytes().to_vec(),
+            stream: None,
         }
     }
 
@@ -166,19 +228,54 @@ impl Response {
             status,
             headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
             body: body.as_bytes().to_vec(),
+            stream: None,
         }
     }
 
-    pub fn write_to(&self, stream: &mut TcpStream) -> io::Result<()> {
+    /// A streaming response: headers are written, then the reader's bytes are
+    /// relayed as HTTP chunks as they arrive.
+    pub fn streaming(status: u16, headers: Vec<(String, String)>, stream: Box<dyn Read + Send>) -> Self {
+        Response {
+            status,
+            headers,
+            body: Vec::new(),
+            stream: Some(StreamBody(stream)),
+        }
+    }
+
+    pub fn write_to(&mut self, stream: &mut TcpStream) -> io::Result<()> {
         let reason = reason_phrase(self.status);
         let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, reason);
-        for (name, value) in &self.headers {
+        let mut headers = self.headers.clone();
+        if self.stream.is_some() {
+            headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+        } else {
+            headers.push(("Content-Length".to_string(), self.body.len().to_string()));
+        }
+        for (name, value) in &headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
-        head.push_str(&format!("Content-Length: {}\r\n", self.body.len()));
         head.push_str("Connection: close\r\n\r\n");
         stream.write_all(head.as_bytes())?;
-        stream.write_all(&self.body)?;
+        if self.stream.is_none() {
+            stream.write_all(&self.body)?;
+            return stream.flush();
+        }
+        let mut taken = self.stream.take().expect("stream present");
+        let reader = taken.0.as_mut();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            let frame = format!("{read:x}\r\n");
+            stream.write_all(frame.as_bytes())?;
+            stream.write_all(&chunk[..read])?;
+            stream.write_all(b"\r\n")?;
+            stream.flush()?;
+        }
+        stream.write_all(b"0\r\n\r\n")?;
         stream.flush()
     }
 }
@@ -234,15 +331,34 @@ mod tests {
     }
 
     #[test]
+    fn a_too_large_body_is_refused_before_it_is_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream)
+        });
+        let mut client = TcpStream::connect(address).expect("connect");
+        client
+            .write_all(
+                format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n", super::MAX_REQUEST_BODY + 1)
+                    .as_bytes(),
+            )
+            .expect("send");
+        let result = server.join().expect("server");
+        assert!(matches!(result, Err(super::ReadError::TooLarge)));
+    }
+
+    #[test]
     fn a_loopback_round_trip_reads_a_request_and_writes_a_response() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let request = read_request(&mut stream).expect("read");
-            Response::json(200, &format!("{{\"path\":\"{}\"}}", request.route))
-                .write_to(&mut stream)
-                .expect("write");
+            let mut response =
+                Response::json(200, &format!("{{\"path\":\"{}\"}}", request.route));
+            response.write_to(&mut stream).expect("write");
             request
         });
         let mut client = TcpStream::connect(address).expect("connect");

@@ -90,7 +90,9 @@ impl Event {
     pub fn message(&self) -> String {
         match self {
             Event::HalfOpen => "circuit breaker half-open".to_string(),
-            Event::OpenedByHalfOpenFailure => "circuit breaker opened (half-open failure)".to_string(),
+            Event::OpenedByHalfOpenFailure => {
+                "circuit breaker opened (half-open failure)".to_string()
+            }
             Event::OpenedByFailureRatio { failures, total } => {
                 format!("circuit breaker opened (failure ratio): failures={failures} total={total}")
             }
@@ -137,7 +139,10 @@ impl Breaker {
             // An open circuit whose timeout has passed becomes half-open, with
             // the counters reset exactly as the Go code does.
             if inner.state == State::Open
-                && inner.next_attempt.map(|at| Instant::now() >= at).unwrap_or(false)
+                && inner
+                    .next_attempt
+                    .map(|at| Instant::now() >= at)
+                    .unwrap_or(false)
             {
                 inner.state = State::HalfOpen;
                 inner.total_requests = 0;
@@ -171,10 +176,9 @@ impl Breaker {
                     if ratio >= self.config.failure_threshold {
                         let (failures, total) = (inner.failures, inner.total_requests);
                         Self::open(&mut inner, self.config.reset_timeout);
-                        inner.events.push(Event::OpenedByFailureRatio {
-                            failures,
-                            total,
-                        });
+                        inner
+                            .events
+                            .push(Event::OpenedByFailureRatio { failures, total });
                     }
                 }
             }
@@ -257,7 +261,10 @@ mod tests {
         let _ = b.execute(|| Err("nope".to_string()));
         assert_eq!(b.state(), State::Open, "4 of 5 failed");
         let events = b.take_events();
-        assert!(events.contains(&Event::OpenedByFailureRatio { failures: 4, total: 5 }));
+        assert!(events.contains(&Event::OpenedByFailureRatio {
+            failures: 4,
+            total: 5
+        }));
     }
 
     #[test]
@@ -277,7 +284,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         // The first call after the timeout transitions to half-open and runs.
         let _ = b.execute(|| Err("nope".to_string()));
-        assert_eq!(b.state(), State::Open, "a half-open failure reopens immediately");
+        assert_eq!(
+            b.state(),
+            State::Open,
+            "a half-open failure reopens immediately"
+        );
         let events = b.take_events();
         assert!(events.contains(&Event::HalfOpen));
         assert!(events.contains(&Event::OpenedByHalfOpenFailure));

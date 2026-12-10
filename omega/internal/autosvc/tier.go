@@ -40,13 +40,13 @@ type AccountState struct {
 	UsedPct            int       `json:"used_pct"`
 	PlanUsedPct        int       `json:"plan_used_pct"`
 	FreeModels         []string  `json:"free_models,omitempty"`
-	ResetAt            time.Time `json:"reset_at,omitempty"`
+	ResetAt            time.Time `json:"reset_at,omitzero"`
 	CheckedAt          time.Time `json:"checked_at"`
 	Error              string    `json:"error,omitempty"`
 	// Account-level limit derived from the allowance: quota exhaustion with a
 	// reset time, so the daemon and the bridge can avoid the key until lifted.
 	LimitKind   string    `json:"limit_kind,omitempty"`
-	LimitUntil  time.Time `json:"limit_until,omitempty"`
+	LimitUntil  time.Time `json:"limit_until,omitzero"`
 	LimitReason string    `json:"limit_reason,omitempty"`
 	// Failures counts consecutive failed tier lookups; the ageing policy uses
 	// it to stop honouring a stale pro tier.

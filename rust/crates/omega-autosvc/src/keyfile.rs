@@ -11,6 +11,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::config::Provider;
 use crate::files::read_limited;
 
 /// Reads the value of `var_name` from a legacy key file.
@@ -133,6 +134,39 @@ pub fn check_key_permissions(path: &str, logger: &omega_logging::Logger) {
 #[cfg(not(unix))]
 pub fn check_key_permissions(_path: &str, _logger: &omega_logging::Logger) {}
 
+/// Resolves the credential of one provider: its inline key when it has one,
+/// otherwise the value of its key file.
+///
+/// Go: `func loadProviderKey(provider Provider, logger *slog.Logger) (string,
+/// error)`. Key files name their variable after the account
+/// (`NVIDIA_NIM_API_KEY`, `NVIDIA_NIM_API_KEY_2`, ... and
+/// `TOKEN_HARBOR_API_KEY[_N]` for Token Harbor); the historical default keeps
+/// providers without an explicit `KeyVar` working.
+///
+/// # Errors
+///
+/// The error text Go produces: `"no API key configured for provider <id> (no
+/// env key, no key file)"`, or `"provider <id>: <read error>"`.
+pub fn load_provider_key(provider: &Provider, logger: &omega_logging::Logger) -> Result<String, String> {
+    if !provider.key.is_empty() {
+        return Ok(provider.key.clone());
+    }
+    if provider.key_file.is_empty() {
+        return Err(format!(
+            "no API key configured for provider {} (no env key, no key file)",
+            provider.id
+        ));
+    }
+    let var_name = if provider.key_var.is_empty() {
+        "NVIDIA_NIM_API_KEY".to_string()
+    } else {
+        provider.key_var.clone()
+    };
+    check_key_permissions(&provider.key_file, logger);
+    read_key_file(&provider.key_file, &var_name)
+        .map_err(|error| format!("provider {}: {}", provider.id, error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,21 +182,73 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cases = [
             ("plain", "NVIDIA_NIM_API_KEY=nvapi-one\n", Ok("nvapi-one")),
-            ("export double quotes", "export NVIDIA_NIM_API_KEY=\"nvapi-two\"\n", Ok("nvapi-two")),
-            ("export single quotes", "export NVIDIA_NIM_API_KEY='nvapi-three'\n", Ok("nvapi-three")),
-            ("crlf and spaces", "  NVIDIA_NIM_API_KEY = nvapi-four  \r\n", Ok("nvapi-four")),
-            ("comments and other vars", "# comment\nOTHER=x\nNVIDIA_NIM_API_KEY=nvapi-five\n", Ok("nvapi-five")),
-            ("last wins", "NVIDIA_NIM_API_KEY=nvapi-first\nNVIDIA_NIM_API_KEY=nvapi-last\n", Ok("nvapi-last")),
-            ("inline comment", "NVIDIA_NIM_API_KEY=nvapi-six # rotate soon\n", Ok("nvapi-six")),
-            ("tab inline comment", "NVIDIA_NIM_API_KEY=nvapi-seven\t# rotate soon\n", Ok("nvapi-seven")),
-            ("quoted spaces", "NVIDIA_NIM_API_KEY='nvapi with spaces'\n", Ok("nvapi with spaces")),
-            ("no trailing newline", "NVIDIA_NIM_API_KEY=nvapi-eight", Ok("nvapi-eight")),
-            ("double export spacing", "export   NVIDIA_NIM_API_KEY=nvapi-nine\n", Ok("nvapi-nine")),
+            (
+                "export double quotes",
+                "export NVIDIA_NIM_API_KEY=\"nvapi-two\"\n",
+                Ok("nvapi-two"),
+            ),
+            (
+                "export single quotes",
+                "export NVIDIA_NIM_API_KEY='nvapi-three'\n",
+                Ok("nvapi-three"),
+            ),
+            (
+                "crlf and spaces",
+                "  NVIDIA_NIM_API_KEY = nvapi-four  \r\n",
+                Ok("nvapi-four"),
+            ),
+            (
+                "comments and other vars",
+                "# comment\nOTHER=x\nNVIDIA_NIM_API_KEY=nvapi-five\n",
+                Ok("nvapi-five"),
+            ),
+            (
+                "last wins",
+                "NVIDIA_NIM_API_KEY=nvapi-first\nNVIDIA_NIM_API_KEY=nvapi-last\n",
+                Ok("nvapi-last"),
+            ),
+            (
+                "inline comment",
+                "NVIDIA_NIM_API_KEY=nvapi-six # rotate soon\n",
+                Ok("nvapi-six"),
+            ),
+            (
+                "tab inline comment",
+                "NVIDIA_NIM_API_KEY=nvapi-seven\t# rotate soon\n",
+                Ok("nvapi-seven"),
+            ),
+            (
+                "quoted spaces",
+                "NVIDIA_NIM_API_KEY='nvapi with spaces'\n",
+                Ok("nvapi with spaces"),
+            ),
+            (
+                "no trailing newline",
+                "NVIDIA_NIM_API_KEY=nvapi-eight",
+                Ok("nvapi-eight"),
+            ),
+            (
+                "double export spacing",
+                "export   NVIDIA_NIM_API_KEY=nvapi-nine\n",
+                Ok("nvapi-nine"),
+            ),
             ("empty value", "NVIDIA_NIM_API_KEY=\n", Err("empty")),
             ("missing", "OTHER=value\n", Err("missing")),
-            ("wrong var", "NVIDIA_NIM_API_KEY_2=nvapi-other\n", Err("wrong")),
-            ("not exported correctly", "exportNVIDIA_NIM_API_KEY=nvapi-ten\n", Err("glued")),
-            ("only empty quotes", "NVIDIA_NIM_API_KEY=''\n", Err("quotes")),
+            (
+                "wrong var",
+                "NVIDIA_NIM_API_KEY_2=nvapi-other\n",
+                Err("wrong"),
+            ),
+            (
+                "not exported correctly",
+                "exportNVIDIA_NIM_API_KEY=nvapi-ten\n",
+                Err("glued"),
+            ),
+            (
+                "only empty quotes",
+                "NVIDIA_NIM_API_KEY=''\n",
+                Err("quotes"),
+            ),
         ];
         for (name, content, want) in cases {
             let path = write(dir.path(), "nim.env", content);
@@ -177,8 +263,15 @@ mod tests {
     #[test]
     fn first_exported_var_name_ignores_comments() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write(dir.path(), "k.env", "# a comment\n\nexport TOKEN_HARBOR_API_KEY=thk_one\n");
-        assert_eq!(first_exported_var_name(&path).unwrap(), "TOKEN_HARBOR_API_KEY");
+        let path = write(
+            dir.path(),
+            "k.env",
+            "# a comment\n\nexport TOKEN_HARBOR_API_KEY=thk_one\n",
+        );
+        assert_eq!(
+            first_exported_var_name(&path).unwrap(),
+            "TOKEN_HARBOR_API_KEY"
+        );
         let path = write(dir.path(), "none.env", "# only a comment\nplain text\n");
         assert!(first_exported_var_name(&path).is_err());
     }

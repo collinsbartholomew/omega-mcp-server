@@ -5,8 +5,8 @@
 //! ## Go files to port
 //! - `internal/health/health.go`
 
-use std::sync::RwLock;
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 
 /// Status represents the health status of a dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +27,11 @@ impl Status {
     }
 
     /// Parse from a Go-style status string.
-    pub fn from_str(s: &str) -> Option<Self> {
+    ///
+    /// Named `parse` rather than `from_str` so it cannot be confused with
+    /// [`std::str::FromStr::from_str`], which this type does not implement
+    /// (the Go translation keeps `Option`, not `Result`).
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "healthy" => Some(Status::Healthy),
             "degraded" => Some(Status::Degraded),
@@ -67,7 +71,7 @@ pub fn register(reg: &Registry, name: String, checker: fn() -> Dependency) {
 /// Runs all health checkers and returns the aggregated result.
 pub fn check_all(reg: &Registry) -> HealthResult {
     let checkers = reg.checkers.read().unwrap();
-    let checkers_map = checkers.clone();  // No need for mut since we clone
+    let checkers_map = checkers.clone(); // No need for mut since we clone
 
     let mut dependencies = Vec::new();
     let mut overall = Status::Healthy;
@@ -118,7 +122,11 @@ impl HealthResult {
             .dependencies
             .iter()
             .map(|d| {
-                let error_str = d.error.as_ref().map(|e| format!(r#""{e}"#)).unwrap_or_else(|| "".to_string());
+                let error_str = d
+                    .error
+                    .as_ref()
+                    .map(|e| format!(r#""{e}"#))
+                    .unwrap_or_else(|| "".to_string());
                 format!(
                     r#"{{"name":"{}","status":"{}","latency_ms":{},"error":{}}}"#,
                     d.name,
@@ -146,11 +154,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_status_from_str() {
-        assert_eq!(Status::from_str("healthy"), Some(Status::Healthy));
-        assert_eq!(Status::from_str("degraded"), Some(Status::Degraded));
-        assert_eq!(Status::from_str("unhealthy"), Some(Status::Unhealthy));
-        assert_eq!(Status::from_str("unknown"), None);
+    fn test_status_parse() {
+        assert_eq!(Status::parse("healthy"), Some(Status::Healthy));
+        assert_eq!(Status::parse("degraded"), Some(Status::Degraded));
+        assert_eq!(Status::parse("unhealthy"), Some(Status::Unhealthy));
+        assert_eq!(Status::parse("unknown"), None);
     }
 
     #[test]
@@ -229,21 +237,22 @@ mod tests {
 
     #[test]
     fn test_to_json() {
-        let mut deps = Vec::new();
-        deps.push(Dependency {
-            name: "db".to_string(),
-            status: Status::Healthy,
-            latency_ms: 15,
-            error: None,
-            checked_at: std::time::Instant::now(),
-        });
-        deps.push(Dependency {
-            name: "cache".to_string(),
-            status: Status::Degraded,
-            latency_ms: 5,
-            error: Some("slow".to_string()),
-            checked_at: std::time::Instant::now(),
-        });
+        let deps = vec![
+            Dependency {
+                name: "db".to_string(),
+                status: Status::Healthy,
+                latency_ms: 15,
+                error: None,
+                checked_at: std::time::Instant::now(),
+            },
+            Dependency {
+                name: "cache".to_string(),
+                status: Status::Degraded,
+                latency_ms: 5,
+                error: Some("slow".to_string()),
+                checked_at: std::time::Instant::now(),
+            },
+        ];
 
         let result = HealthResult {
             status: Status::Degraded,

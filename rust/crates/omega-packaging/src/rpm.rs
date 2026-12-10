@@ -14,6 +14,7 @@ use std::io;
 use std::path::Path;
 
 /// Options for building an RPM package.
+#[derive(Default)]
 pub struct RpmOptions {
     pub name: String,
     pub version: String,
@@ -26,24 +27,6 @@ pub struct RpmOptions {
     pub service_unit: Option<String>,
     pub sync_timer: Option<String>,
     pub requires: Vec<String>,
-}
-
-impl Default for RpmOptions {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            version: String::new(),
-            release: String::new(),
-            arch: String::new(),
-            summary: String::new(),
-            license: String::new(),
-            binaries: HashMap::new(),
-            units: HashMap::new(),
-            service_unit: None,
-            sync_timer: None,
-            requires: Vec::new(),
-        }
-    }
 }
 
 /// rpmbuild path lookup - find the executable in PATH.
@@ -88,26 +71,24 @@ fn simple_glob(pattern: &str) -> Vec<String> {
     };
 
     if let Ok(entries) = fs::read_dir(&parent_str) {
-        for entry in entries {
-            if let Ok(entry) = entry {
-                let file_name = entry.file_name().to_string_lossy().to_string();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().to_string();
 
-                let pattern_check = if file_pattern == "*" {
-                    file_name.ends_with(".rpm")
-                } else if file_pattern.contains('*') {
-                    let parts: Vec<&str> = file_pattern.split('*').collect();
-                    if parts.len() == 2 {
-                        file_name.starts_with(parts[0]) && file_name.ends_with(parts[1])
-                    } else {
-                        file_name.contains(parts.get(1).copied().unwrap_or(""))
-                    }
+            let pattern_check = if file_pattern == "*" {
+                file_name.ends_with(".rpm")
+            } else if file_pattern.contains('*') {
+                let parts: Vec<&str> = file_pattern.split('*').collect();
+                if parts.len() == 2 {
+                    file_name.starts_with(parts[0]) && file_name.ends_with(parts[1])
                 } else {
-                    file_name == file_pattern
-                };
-
-                if pattern_check {
-                    matches.push(entry.path().to_string_lossy().to_string());
+                    file_name.contains(parts.get(1).copied().unwrap_or(""))
                 }
+            } else {
+                file_name == file_pattern
+            };
+
+            if pattern_check {
+                matches.push(entry.path().to_string_lossy().to_string());
             }
         }
     }
@@ -185,7 +166,7 @@ pub fn build_rpm(opt: RpmOptions, dest: &str) -> io::Result<()> {
     if !status.success() {
         // Clean up
         let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(io::Error::new(io::ErrorKind::Other, "rpmbuild failed"));
+        return Err(io::Error::other("rpmbuild failed"));
     }
 
     // Find the output .rpm file
@@ -203,10 +184,7 @@ pub fn build_rpm(opt: RpmOptions, dest: &str) -> io::Result<()> {
 
         if rpm_matches2.is_empty() {
             let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "rpmbuild produced no rpm",
-            ));
+            return Err(io::Error::other("rpmbuild produced no rpm"));
         }
 
         fs::copy(&rpm_matches2[0], dest)?;
@@ -348,7 +326,6 @@ mod tests {
             service_unit: Some("testsvc".to_string()),
             sync_timer: Some("testsvc-sync".to_string()),
             requires: vec!["python3".to_string()],
-            ..Default::default()
         };
 
         let spec = generate_rpm_spec(&opt, &opt.binaries, &opt.units, "testsvc", "testsvc-sync");

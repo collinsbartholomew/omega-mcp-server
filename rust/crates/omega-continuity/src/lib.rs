@@ -30,7 +30,9 @@ mod manager;
 mod store;
 
 pub use manager::{ContinuityCheckResult, Manager};
-pub use store::{CharacterRef, ContinuityCheck, InMemoryStore, SceneSpec, StoreBackend, StoreError};
+pub use store::{
+    CharacterRef, ContinuityCheck, InMemoryStore, SceneSpec, StoreBackend, StoreError,
+};
 
 /// Error returned by every fallible operation in this crate.
 ///
@@ -40,6 +42,7 @@ pub use store::{CharacterRef, ContinuityCheck, InMemoryStore, SceneSpec, StoreBa
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(String);
 
+#[allow(dead_code)] // the store seam: the driver-backed store lands with the database work.
 impl Error {
     pub(crate) fn new(msg: impl Into<String>) -> Self {
         Error(msg.into())

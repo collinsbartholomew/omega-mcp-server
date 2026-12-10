@@ -66,9 +66,7 @@ func (rp *ReverseProxy) ProxyRequest(ctx context.Context, agentID, method, path 
 	rp.setProxyHeaders(req, keyEntry.Key, headers)
 
 	maxAttempts := rp.keyPool.GetTotalCount()
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
+	maxAttempts = max(maxAttempts, 1)
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {

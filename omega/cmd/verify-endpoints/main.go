@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -481,9 +482,7 @@ func defaultProbe(m *ModelEntry) *Probe {
 
 func buildProbePayload(p *Probe) map[string]any {
 	payload := map[string]any{"prompt": p.SamplePrompt}
-	for k, v := range p.Params {
-		payload[k] = v
-	}
+	maps.Copy(payload, p.Params)
 	if p.SampleImageB64 != "" {
 		payload["image"] = p.SampleImageB64
 	}

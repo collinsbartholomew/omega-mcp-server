@@ -10,7 +10,7 @@ use std::path::Path;
 
 use super::{AcquireError, Lock};
 
-/// Go: `type osFile = os.File` — the lock only needs the plain descriptor on Unix.
+// Go: `type osFile = os.File` — the lock only needs the plain descriptor on Unix.
 
 // flock(2) flags. The values are identical on every Unix Go targets (linux,
 // darwin, the BSDs, solaris/illumos, aix) and flock lives in libc, which std
@@ -41,6 +41,9 @@ pub(super) fn acquire(path: &Path) -> Result<Lock, AcquireError> {
         .read(true)
         .write(true)
         .create(true)
+        // Go's `O_CREATE|O_RDWR` never truncates an existing lock file, so the
+        // truncate behaviour is spelled out rather than left to the default.
+        .truncate(false)
         .mode(0o600)
         .open(path)
         .map_err(AcquireError::Io)?;

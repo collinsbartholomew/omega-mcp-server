@@ -28,14 +28,14 @@
 //!   payloads, occasional DELETE) is the target.
 
 pub(crate) mod format;
+pub(crate) mod migration;
 pub(crate) mod pager;
 pub(crate) mod store;
-pub(crate) mod migration;
 
 #[cfg(test)]
 mod tests {
-    use super::store::*;
     use super::format::Value;
+    use super::store::*;
     use std::path::Path;
     use std::process::Command;
 
@@ -66,8 +66,16 @@ mod tests {
         sqlite3_cli(&path_str, schema).expect("create schema");
 
         // Insert seed data matching media fixer patterns
-        sqlite3_cli(&path_str, "INSERT INTO sessions VALUES ('sess1', 'Session 1', 3, 1000);").unwrap();
-        sqlite3_cli(&path_str, "INSERT INTO sessions VALUES ('sess2', 'Session 2', 1, 2000);").unwrap();
+        sqlite3_cli(
+            &path_str,
+            "INSERT INTO sessions VALUES ('sess1', 'Session 1', 3, 1000);",
+        )
+        .unwrap();
+        sqlite3_cli(
+            &path_str,
+            "INSERT INTO sessions VALUES ('sess2', 'Session 2', 1, 2000);",
+        )
+        .unwrap();
         sqlite3_cli(&path_str, "INSERT INTO messages VALUES ('m1', 'sess1', 'assistant', '{\"parts\":\"hello\"}', 100, 100);").unwrap();
         sqlite3_cli(&path_str, "INSERT INTO messages VALUES ('m2', 'sess1', 'assistant', '{\"parts\":\"world\"}', 200, 200);").unwrap();
         sqlite3_cli(&path_str, "INSERT INTO messages VALUES ('m3', 'sess2', 'assistant', '{\"parts\":\"foo\"}', 300, 300);").unwrap();
@@ -139,10 +147,7 @@ mod tests {
                 "messages",
                 "msg1",
                 &[("parts".to_string(), Value::Text("updated".to_string()))],
-                Some(&Predicate::eq(
-                    "parts",
-                    Value::Text("hello".to_string()),
-                )),
+                Some(&Predicate::eq("parts", Value::Text("hello".to_string()))),
             )
             .unwrap();
         assert!(updated);
@@ -159,9 +164,7 @@ mod tests {
         assert_eq!(rows[0].as_text("parts"), Some("updated"));
 
         // Delete
-        let deleted = db
-            .delete_row("messages", "msg2", None)
-            .unwrap();
+        let deleted = db.delete_row("messages", "msg2", None).unwrap();
         assert!(deleted);
 
         let count = db.count_rows("messages", None).unwrap();
@@ -265,7 +268,11 @@ mod tests {
         let sess1_rows = db
             .select_rows(
                 "messages",
-                &["id".to_string(), "parts".to_string(), "created_at".to_string()],
+                &[
+                    "id".to_string(),
+                    "parts".to_string(),
+                    "created_at".to_string(),
+                ],
                 Some(&pred),
                 Some(&OrderBy {
                     column: "created_at".to_string(),
@@ -296,7 +303,11 @@ mod tests {
         let sess_rows = db
             .select_rows(
                 "sessions",
-                &["id".to_string(), "title".to_string(), "message_count".to_string()],
+                &[
+                    "id".to_string(),
+                    "title".to_string(),
+                    "message_count".to_string(),
+                ],
                 None,
                 Some(&OrderBy {
                     column: "created_at".to_string(),
@@ -339,8 +350,15 @@ mod tests {
         // because the messages table was created with `id TEXT PRIMARY KEY`,
         // which gives sqlite3 CLI an auto-index that our Rust writer does not
         // maintain, so CLI reads of `WHERE id=...` would return stale data).
-        let rust_rows = db.select_rows("messages", &["parts".to_string()],
-            Some(&Predicate::eq("id", Value::Text("m1".to_string()))), None, None).unwrap();
+        let rust_rows = db
+            .select_rows(
+                "messages",
+                &["parts".to_string()],
+                Some(&Predicate::eq("id", Value::Text("m1".to_string()))),
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(rust_rows.first().and_then(|r| r.as_text("parts")), Some(""));
 
         // DELETE: remove m2
@@ -411,7 +429,11 @@ mod tests {
         db.sync().unwrap();
 
         // Read via sqlite3 CLI
-        let out = sqlite3_cli(&path_str, "SELECT id, parts FROM messages WHERE session_id='sess1' ORDER BY created_at;").unwrap();
+        let out = sqlite3_cli(
+            &path_str,
+            "SELECT id, parts FROM messages WHERE session_id='sess1' ORDER BY created_at;",
+        )
+        .unwrap();
         let lines: Vec<&str> = out.trim().lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("rt1"));
@@ -423,7 +445,10 @@ mod tests {
         assert_eq!(out.trim(), "2");
 
         // Verify update via sqlite3 CLI after our CAS update
-        let pred = Predicate::eq("parts", Value::Text("{\"media\":\"base64image\"}".to_string()));
+        let pred = Predicate::eq(
+            "parts",
+            Value::Text("{\"media\":\"base64image\"}".to_string()),
+        );
         let updated = db
             .update_row(
                 "messages",

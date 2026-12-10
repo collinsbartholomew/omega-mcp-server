@@ -15,8 +15,9 @@ pub const MAX_DIMENSION: i32 = 8192;
 pub const MAX_DURATION_SECS: i32 = 300;
 
 /// A JSON value representation (std-only, no serde dependency).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
+    #[default]
     Null,
     Bool(bool),
     Number(i64),
@@ -79,11 +80,5 @@ impl Value {
             Value::String(s) => Some(s),
             _ => None,
         }
-    }
-}
-
-impl Default for Value {
-    fn default() -> Self {
-        Value::Null
     }
 }

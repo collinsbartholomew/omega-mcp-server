@@ -9,7 +9,7 @@
 use std::env;
 use std::process;
 
-use omega_installer::{ensure_elevated, install, uninstall, Options};
+use omega_installer::{Options, ensure_elevated, install, uninstall};
 use omega_setup::{install_dir, plan, write_binaries};
 
 fn main() {

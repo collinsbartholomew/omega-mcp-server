@@ -94,7 +94,7 @@ fn main() {
             continue;
         }
 
-        let arch_entry = binaries.entry(arch).or_insert_with(HashMap::new);
+        let arch_entry = binaries.entry(arch).or_default();
         arch_entry.insert(name.to_string(), path);
     }
 

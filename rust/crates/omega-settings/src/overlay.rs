@@ -98,13 +98,13 @@ fn restore_family_identity(settings: &mut Settings, incoming: &[Family]) {
             family.clone(),
         );
     }
-    let count = settings.providers.families.len();
-    for index in 0..count {
-        let key = crate::load::normalized_prefix(&settings.providers.families[index].prefix);
+    let mut merged_all = std::mem::take(&mut settings.providers.families);
+    for family in &mut merged_all {
+        let key = crate::load::normalized_prefix(&family.prefix);
         let Some(anchor) = by_prefix.get(&key).cloned() else {
             continue;
         };
-        let mut merged = settings.providers.families[index].clone();
+        let mut merged = family.clone();
         if merged.display_name.is_empty() {
             merged.display_name = anchor.display_name.clone();
         }
@@ -159,8 +159,9 @@ fn restore_family_identity(settings: &mut Settings, incoming: &[Family]) {
         if merged.default_max_tokens == 0 {
             merged.default_max_tokens = anchor.default_max_tokens;
         }
-        settings.providers.families[index] = merged;
+        *family = merged;
     }
+    settings.providers.families = merged_all;
     let _ = Duration(0);
 }
 
@@ -245,6 +246,128 @@ mod tests {
         assert!(
             text.find("\"a\"").unwrap() < text.find("\"b\"").unwrap(),
             "{text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Removes a dotted key from a nested document, modelling `config unset`.
+    /// Missing keys are a no-op: unsetting something that was never set must
+    /// not be an error.
+    fn delete_dotted(doc: &mut Json, dotted: &str) {
+        let parts: Vec<&str> = dotted.split('.').collect();
+        let mut current = doc;
+        for (i, part) in parts.iter().enumerate() {
+            let Json::Object(entries) = current else {
+                return;
+            };
+            if i == parts.len() - 1 {
+                entries.retain(|(key, _)| key != part);
+                return;
+            }
+            let Some((_, value)) = entries.iter_mut().find(|(key, _)| key == part) else {
+                return;
+            };
+            current = value;
+        }
+    }
+
+    fn json_doc(text: &str) -> Json {
+        json::parse(text.as_bytes()).expect("parse")
+    }
+
+    /// The set/unset matrix from `overlay_test.go`: the whole surface of
+    /// `config set` and `config unset` in one table.
+    #[test]
+    fn overlay_set_unset_table() {
+        let base = defaults_for("/home/test", &|_: &str| String::new());
+        let default_interval = base.auto_services.interval;
+
+        let overlaid = |doc: Json| base.merge_overlay(&doc).expect("merge");
+
+        // set a known path
+        let merged = overlaid(json_doc(r#"{"autoservices":{"interval":"5m"}}"#));
+        assert_eq!(merged.auto_services.interval, Duration(5 * 60 * 1_000_000_000));
+
+        // set a list element path
+        let merged = overlaid(json_doc(
+            r#"{"media_fix":{"db_roots":["/sessions/one","/sessions/two"]}}"#,
+        ));
+        assert_eq!(merged.media_fix.db_roots, vec!["/sessions/one", "/sessions/two"]);
+
+        // set a free-form providers.accounts key
+        let merged = overlaid(json_doc(
+            r#"{"providers":{"accounts":{"NVIDIA_AGENT_1":"nvapi-1=sk-live"}}}"#,
+        ));
+        assert_eq!(
+            merged.providers.accounts.get("NVIDIA_AGENT_1").map(String::as_str),
+            Some("nvapi-1=sk-live")
+        );
+
+        // unset an existing key: the default applies again
+        let mut doc = json_doc(r#"{"autoservices":{"interval":"5m"}}"#);
+        delete_dotted(&mut doc, "autoservices.interval");
+        let merged = overlaid(doc);
+        assert_eq!(merged.auto_services.interval, default_interval);
+
+        // unset a missing key is a no-op
+        let mut doc = json_doc(r#"{"autoservices":{"interval":"5m"}}"#);
+        delete_dotted(&mut doc, "media_fix.threshold");
+        let merged = overlaid(doc);
+        assert_eq!(merged.auto_services.interval, Duration(5 * 60 * 1_000_000_000));
+        assert_eq!(merged.media_fix.threshold, 2);
+
+        // restoreFamilyIdentity keeps the overlaid identity fields and anchors
+        // the rest on the default family with the same prefix.
+        let merged = overlaid(json_doc(
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","primary":"nvidia/custom-model","display_name":"Overlaid"}]}}"#,
+        ));
+        let nvidia = merged
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "NVIDIA")
+            .expect("NVIDIA family");
+        let anchor = &base.providers.families[0];
+        assert_eq!(nvidia.primary, "nvidia/custom-model");
+        assert_eq!(nvidia.display_name, "Overlaid");
+        assert_eq!(nvidia.base_url, anchor.base_url);
+        assert_eq!(nvidia.key_prefix, anchor.key_prefix);
+        assert!(nvidia.enabled, "enabled should remain anchored true");
+    }
+
+    #[test]
+    fn read_overlay_reports_malformed_and_empty() {
+        let dir = crate::testutil::temp_dir("overlay-read");
+        let malformed = dir.join("malformed.json");
+        std::fs::write(&malformed, b"{not valid json").expect("write malformed");
+        assert!(read_overlay(malformed.to_str().expect("path")).is_err());
+
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, b"   \n").expect("write empty");
+        let doc = read_overlay(empty.to_str().expect("path")).expect("whitespace file is empty");
+        assert_eq!(doc, Json::Object(Vec::new()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_overlay_then_read_round_trip() {
+        let dir = crate::testutil::temp_dir("overlay-roundtrip");
+        let path = dir.join("settings.json");
+        let doc = json::parse(
+            br#"{"autoservices":{"interval":"5m","concurrency":4},"media_fix":{"threshold":3},"providers":{"accounts":{"NVIDIA_AGENT_1":"nvapi-1=sk-live"}}}"#,
+        )
+        .expect("parse");
+        write_overlay(path.to_str().expect("path"), &doc).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o077, 0, "overlay file is readable by group/others");
+        }
+        let got = read_overlay(path.to_str().expect("path")).expect("read back");
+        assert_eq!(
+            json::marshal_indent_sorted(&got),
+            json::marshal_indent_sorted(&doc)
         );
         let _ = fs::remove_dir_all(&dir);
     }

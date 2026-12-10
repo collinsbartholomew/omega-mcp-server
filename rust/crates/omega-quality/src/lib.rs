@@ -63,7 +63,11 @@ pub struct Rule {
 }
 
 impl Rule {
-    pub fn new(id: impl Into<String>, category: impl Into<String>, check: fn(&MediaSpec) -> (bool, String)) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        category: impl Into<String>,
+        check: fn(&MediaSpec) -> (bool, String),
+    ) -> Self {
         Self {
             id: id.into(),
             category: category.into(),
@@ -116,21 +120,31 @@ pub fn default_image_rules() -> Vec<Rule> {
     vec![
         Rule::new("img_resolution", "image", |spec| {
             if spec.width < MIN_IMAGE_WIDTH || spec.height < MIN_IMAGE_HEIGHT {
-                (false, format!(
-                    "resolution {}x{} is below the {}x{} minimum",
-                    spec.width, spec.height, MIN_IMAGE_WIDTH, MIN_IMAGE_HEIGHT
-                ))
+                (
+                    false,
+                    format!(
+                        "resolution {}x{} is below the {}x{} minimum",
+                        spec.width, spec.height, MIN_IMAGE_WIDTH, MIN_IMAGE_HEIGHT
+                    ),
+                )
             } else {
-                (true, format!(
-                    "resolution {}x{} meets the {}x{} minimum",
-                    spec.width, spec.height, MIN_IMAGE_WIDTH, MIN_IMAGE_HEIGHT
-                ))
+                (
+                    true,
+                    format!(
+                        "resolution {}x{} meets the {}x{} minimum",
+                        spec.width, spec.height, MIN_IMAGE_WIDTH, MIN_IMAGE_HEIGHT
+                    ),
+                )
             }
         }),
         Rule::new("img_no_blur", "image", |_spec| {
             // Sharpness needs decoded pixels, which this controller does not
             // load; it is a manual check, not something to fake here.
-            (true, "blur not evaluated: pixel analysis is out of scope for metadata checks".to_string())
+            (
+                true,
+                "blur not evaluated: pixel analysis is out of scope for metadata checks"
+                    .to_string(),
+            )
         }),
     ]
 }
@@ -140,55 +154,82 @@ pub fn default_video_rules() -> Vec<Rule> {
     vec![
         Rule::new("vid_resolution", "video", |spec| {
             if spec.width < MIN_VIDEO_WIDTH || spec.height < MIN_VIDEO_HEIGHT {
-                (false, format!(
-                    "resolution {}x{} is below the {}x{} minimum",
-                    spec.width, spec.height, MIN_VIDEO_WIDTH, MIN_VIDEO_HEIGHT
-                ))
+                (
+                    false,
+                    format!(
+                        "resolution {}x{} is below the {}x{} minimum",
+                        spec.width, spec.height, MIN_VIDEO_WIDTH, MIN_VIDEO_HEIGHT
+                    ),
+                )
             } else {
-                (true, format!(
-                    "resolution {}x{} meets the {}x{} minimum",
-                    spec.width, spec.height, MIN_VIDEO_WIDTH, MIN_VIDEO_HEIGHT
-                ))
+                (
+                    true,
+                    format!(
+                        "resolution {}x{} meets the {}x{} minimum",
+                        spec.width, spec.height, MIN_VIDEO_WIDTH, MIN_VIDEO_HEIGHT
+                    ),
+                )
             }
         }),
         Rule::new("vid_duration", "video", |spec| {
             if spec.duration_sec <= 0.0 {
-                (false, "duration is unknown: the container reports none".to_string())
+                (
+                    false,
+                    "duration is unknown: the container reports none".to_string(),
+                )
             } else if spec.duration_sec < MIN_VIDEO_DURATION {
-                (false, format!(
-                    "duration {:.3}s is below the {:.3}s minimum",
-                    spec.duration_sec, MIN_VIDEO_DURATION
-                ))
+                (
+                    false,
+                    format!(
+                        "duration {:.3}s is below the {:.3}s minimum",
+                        spec.duration_sec, MIN_VIDEO_DURATION
+                    ),
+                )
             } else {
-                (true, format!(
-                    "duration {:.3}s is at least {:.3}s",
-                    spec.duration_sec, MIN_VIDEO_DURATION
-                ))
+                (
+                    true,
+                    format!(
+                        "duration {:.3}s is at least {:.3}s",
+                        spec.duration_sec, MIN_VIDEO_DURATION
+                    ),
+                )
             }
         }),
         Rule::new("vid_frame_rate", "video", |spec| {
             if spec.fps <= 0.0 {
-                (false, "frame rate is unknown: the container reports none".to_string())
+                (
+                    false,
+                    "frame rate is unknown: the container reports none".to_string(),
+                )
             } else if spec.fps < MIN_VIDEO_FPS {
-                (false, format!(
-                    "frame rate {:.2}fps is below the {}fps minimum",
-                    spec.fps, MIN_VIDEO_FPS as i32
-                ))
+                (
+                    false,
+                    format!(
+                        "frame rate {:.2}fps is below the {}fps minimum",
+                        spec.fps, MIN_VIDEO_FPS as i32
+                    ),
+                )
             } else {
-                (true, format!(
-                    "frame rate {:.2}fps meets the {}fps minimum",
-                    spec.fps, MIN_VIDEO_FPS as i32
-                ))
+                (
+                    true,
+                    format!(
+                        "frame rate {:.2}fps meets the {}fps minimum",
+                        spec.fps, MIN_VIDEO_FPS as i32
+                    ),
+                )
             }
         }),
         Rule::new("vid_audio_presence", "video", |spec| {
             if !spec.has_audio {
                 (false, "video has no audio stream".to_string())
             } else {
-                (true, format!(
-                    "video carries an audio stream ({} channel(s) at {}Hz)",
-                    spec.audio_channels, spec.sample_rate
-                ))
+                (
+                    true,
+                    format!(
+                        "video carries an audio stream ({} channel(s) at {}Hz)",
+                        spec.audio_channels, spec.sample_rate
+                    ),
+                )
             }
         }),
     ]
@@ -201,34 +242,54 @@ pub fn default_audio_rules() -> Vec<Rule> {
             if !spec.has_audio {
                 (false, "asset has no audio stream".to_string())
             } else {
-                (true, format!(
-                    "asset carries an audio stream ({} channel(s) at {}Hz)",
-                    spec.audio_channels, spec.sample_rate
-                ))
+                (
+                    true,
+                    format!(
+                        "asset carries an audio stream ({} channel(s) at {}Hz)",
+                        spec.audio_channels, spec.sample_rate
+                    ),
+                )
             }
         }),
         Rule::new("audio_sample_rate", "audio", |spec| {
             if spec.sample_rate == 0 {
-                (false, "sample rate is unknown: the container reports none".to_string())
+                (
+                    false,
+                    "sample rate is unknown: the container reports none".to_string(),
+                )
             } else if spec.sample_rate < MIN_AUDIO_SAMPLE_RATE {
-                (false, format!(
-                    "sample rate {}Hz is below the {}Hz minimum",
-                    spec.sample_rate, MIN_AUDIO_SAMPLE_RATE
-                ))
+                (
+                    false,
+                    format!(
+                        "sample rate {}Hz is below the {}Hz minimum",
+                        spec.sample_rate, MIN_AUDIO_SAMPLE_RATE
+                    ),
+                )
             } else {
-                (true, format!(
-                    "sample rate {}Hz meets the {}Hz minimum",
-                    spec.sample_rate, MIN_AUDIO_SAMPLE_RATE
-                ))
+                (
+                    true,
+                    format!(
+                        "sample rate {}Hz meets the {}Hz minimum",
+                        spec.sample_rate, MIN_AUDIO_SAMPLE_RATE
+                    ),
+                )
             }
         }),
         Rule::new("audio_no_clipping", "audio", |_spec| {
             // Clipping needs decoded samples; this controller reads metadata.
-            (true, "clipping not evaluated: sample analysis is out of scope for metadata checks".to_string())
+            (
+                true,
+                "clipping not evaluated: sample analysis is out of scope for metadata checks"
+                    .to_string(),
+            )
         }),
         Rule::new("audio_loudness", "audio", |_spec| {
             // Loudness needs decoded samples; run ffmpeg's loudnorm measurement.
-            (true, "loudness not evaluated: sample analysis is out of scope for metadata checks".to_string())
+            (
+                true,
+                "loudness not evaluated: sample analysis is out of scope for metadata checks"
+                    .to_string(),
+            )
         }),
     ]
 }
@@ -362,7 +423,6 @@ mod tests {
             has_audio: true,
             audio_channels: 2,
             sample_rate: 48000,
-            ..Default::default()
         };
         let rules = default_video_rules();
         for rule in rules {
@@ -496,11 +556,11 @@ mod tests {
     #[test]
     fn audio_clipping_and_loudness_rules_pass_with_note() {
         let spec = MediaSpec::new();
-        
+
         let result = default_audio_rules()[2].run(&spec); // audio_no_clipping
         assert!(result.passed);
         assert!(result.message.contains("not evaluated"));
-        
+
         let result = default_audio_rules()[3].run(&spec); // audio_loudness
         assert!(result.passed);
         assert!(result.message.contains("not evaluated"));
@@ -509,7 +569,7 @@ mod tests {
     #[test]
     fn image_blur_rule_passes_with_note() {
         let spec = MediaSpec::new();
-        
+
         let result = default_image_rules()[1].run(&spec); // img_no_blur
         assert!(result.passed);
         assert!(result.message.contains("blur"));
@@ -518,8 +578,12 @@ mod tests {
     #[test]
     fn controller_runs_all_applicable_rules() {
         let mut controller = Controller::new();
-        controller.add_rule(Rule::new("test1", "image", |_spec| (true, "ok".to_string())));
-        controller.add_rule(Rule::new("test2", "video", |_spec| (true, "ok".to_string())));
+        controller.add_rule(Rule::new("test1", "image", |_spec| {
+            (true, "ok".to_string())
+        }));
+        controller.add_rule(Rule::new("test2", "video", |_spec| {
+            (true, "ok".to_string())
+        }));
         controller.add_rule(Rule::new("test3", "", |_spec| (true, "ok".to_string()))); // default rule
 
         let spec = MediaSpec::new();
@@ -535,7 +599,7 @@ mod tests {
 
         let spec = MediaSpec::new();
         let results = controller.run("", &spec);
-        
+
         assert!(!controller.all_passed(&results));
 
         // All pass case

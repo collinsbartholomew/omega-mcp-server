@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -232,8 +231,7 @@ func TestWatcherReloadsOnChange(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"autoservices":{"interval":"5m"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	updates := make(chan time.Duration, 4)
 	watcher := NewWatcher(path, 20*time.Millisecond, lookupFrom(home, nil), testLogger())
@@ -263,8 +261,7 @@ func TestWatcherKeepsRunningSettingsOnInvalidEdit(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"autoservices":{"interval":"5m"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	reloads := make(chan struct{}, 4)
 	watcher := NewWatcher(path, 20*time.Millisecond, lookupFrom(home, nil), testLogger())
@@ -291,8 +288,7 @@ func TestWatcherDetectsSameSizeEditWithinMtimeWindow(t *testing.T) {
 	if err := os.WriteFile(path, v1, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	updates := make(chan time.Duration, 4)
 	watcher := NewWatcher(path, 10*time.Millisecond, lookupFrom(home, nil), testLogger())

@@ -170,10 +170,7 @@ func (s *Service) RunCycle(ctx context.Context) CycleReport {
 	var workers sync.WaitGroup
 
 	for index, provider := range s.cfg.Providers {
-		index, provider := index, provider
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					s.logger.Error("provider cycle panicked",
@@ -211,14 +208,12 @@ func (s *Service) RunCycle(ctx context.Context) CycleReport {
 			report := s.runProvider(ctx, providerCtx, provider, start, fullRerun)
 
 			reports[index] = report
-		}()
+		})
 	}
 
 	workers.Wait()
 	duration := s.now().Sub(start)
-	if duration < 0 {
-		duration = 0
-	}
+	duration = max(duration, 0)
 
 	if fullRerun {
 		s.lastFullRerun = start

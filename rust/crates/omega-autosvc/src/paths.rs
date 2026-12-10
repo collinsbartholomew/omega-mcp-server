@@ -23,9 +23,11 @@ pub const LIST_SEPARATOR: char = ':';
 /// Joins path elements the way `filepath.Join` does: the elements are joined
 /// with the separator and the result is `Clean`ed. An empty list yields "".
 pub fn join(parts: &[&str]) -> String {
+    // Go's filepath.Join ignores empty elements entirely, so Join("", "a",
+    // "", "b") is "a/b" and not "/a//b" (which would clean to a rooted path).
     let mut joined = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        if !joined.is_empty() {
             joined.push(SEPARATOR);
         }
         joined.push_str(part);
@@ -151,6 +153,9 @@ pub fn digits_suffix(id: &str) -> String {
 /// The family name of a provider id: the id lowercased with its trailing
 /// digits removed ("nvidia3" -> "nvidia").
 pub fn family_of(id: &str) -> String {
+    // Go: `strings.ToLower(strings.TrimSuffix(p.ID, digitsSuffix(p.ID)))`.
+    // The id is not trimmed first: a padded id keeps its digits, and a
+    // provider id never carries padding anyway.
     let trimmed = id.trim_end_matches(|ch: char| ch.is_ascii_digit());
     trimmed.to_lowercase()
 }
@@ -161,7 +166,10 @@ mod tests {
 
     #[test]
     fn joins_like_go() {
-        assert_eq!(join(&["/home/omega", ".config", "crush"]), "/home/omega/.config/crush");
+        assert_eq!(
+            join(&["/home/omega", ".config", "crush"]),
+            "/home/omega/.config/crush"
+        );
         assert_eq!(join(&["/tmp", "custom", "crushrc"]), "/tmp/custom/crushrc");
         assert_eq!(join(&["", "a", "", "b"]), "a/b");
         assert_eq!(join(&["/a", "b", "c"]), "/a/b/c");
@@ -202,6 +210,9 @@ mod tests {
         assert_eq!(digits_suffix("nvidia"), "");
         assert_eq!(family_of("nvidia3"), "nvidia");
         assert_eq!(family_of("tokenharbor"), "tokenharbor");
-        assert_eq!(family_of(" HMS2 "), "hms");
+        // Go does not trim the id: a trailing space stops the digit scan, so
+        // digitsSuffix(" HMS2 ") is empty and the family keeps its digits.
+        assert_eq!(family_of(" HMS2 "), " hms2 ");
+        assert_eq!(family_of("hms2"), "hms");
     }
 }

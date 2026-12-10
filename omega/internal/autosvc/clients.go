@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -425,10 +426,8 @@ func codexPrimaryAccount(cfg Config, providers []Provider, chatGPT []string) (st
 				return want, codexAccountModel(cfg, want)
 			}
 		}
-		for _, id := range chatGPT {
-			if id == want {
-				return want, codexAccountModel(cfg, want)
-			}
+		if slices.Contains(chatGPT, want) {
+			return want, codexAccountModel(cfg, want)
 		}
 	}
 	if len(providers) > 0 {

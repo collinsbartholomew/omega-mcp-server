@@ -16,7 +16,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 // ---------------------------------------------------------------------------
 // Storage trait
@@ -86,12 +86,7 @@ pub trait Storage {
     fn exists(&self, bucket: &str, object_key: &str) -> StorageResult<bool>;
 
     /// List objects under a prefix.
-    fn list(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        recursive: bool,
-    ) -> StorageResult<Vec<ObjectInfo>>;
+    fn list(&self, bucket: &str, prefix: &str, recursive: bool) -> StorageResult<Vec<ObjectInfo>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -188,52 +183,37 @@ impl Storage for LocalStorage {
         Ok(self.object_path(bucket, object_key).exists())
     }
 
-    fn list(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        recursive: bool,
-    ) -> StorageResult<Vec<ObjectInfo>> {
+    fn list(&self, bucket: &str, prefix: &str, recursive: bool) -> StorageResult<Vec<ObjectInfo>> {
         let bucket_dir = self.bucket_path(bucket);
         if !bucket_dir.is_dir() {
             return Ok(Vec::new());
         }
 
-    let mut results = Vec::new();
-    let prefix_path = bucket_dir.join(prefix);
+        let mut results = Vec::new();
+        let prefix_path = bucket_dir.join(prefix);
 
-    if prefix_path.is_file() {
-        // Exact object match
-        if let Some(meta) = fs::metadata(&prefix_path).ok() {
-            results.push(object_info_from_metadata(
-                prefix,
-                &prefix_path,
-                &meta,
-            ));
+        if prefix_path.is_file() {
+            // Exact object match
+            if let Ok(meta) = fs::metadata(&prefix_path) {
+                results.push(object_info_from_metadata(prefix, &prefix_path, &meta));
+            }
+            return Ok(results);
         }
-        return Ok(results);
-    }
 
-    if !prefix_path.is_dir() && !prefix.is_empty() {
-        return Ok(Vec::new());
-    }
+        if !prefix_path.is_dir() && !prefix.is_empty() {
+            return Ok(Vec::new());
+        }
 
-    let walk_dir = if prefix.is_empty() {
-        bucket_dir.clone()
-    } else {
-        prefix_path.clone()
-    };
+        let walk_dir = if prefix.is_empty() {
+            bucket_dir.clone()
+        } else {
+            prefix_path.clone()
+        };
 
-    collect_objects(
-        &walk_dir,
-        bucket,
-        prefix,
-        recursive,
-        &mut results,
-    )?;
+        collect_objects(&walk_dir, bucket, prefix, recursive, &mut results)?;
 
-    results.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(results)
+        results.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(results)
     }
 }
 
@@ -260,7 +240,7 @@ fn collect_objects(
         // Compute the object key relative to the bucket root.
         let key = path
             .strip_prefix(Path::new(bucket))
-            .or_else(|_| path.strip_prefix(&format!("{bucket}/")))
+            .or_else(|_| path.strip_prefix(format!("{bucket}/")))
             .ok()
             .and_then(|p| p.to_str().map(|s| s.to_string()))
             .unwrap_or_else(|| {
@@ -282,14 +262,9 @@ fn collect_objects(
 
 fn object_info_from_metadata(key: &str, path: &Path, meta: &fs::Metadata) -> ObjectInfo {
     let size = meta.len() as i64;
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let content_type = content_type_for_extension(&format!(".{ext}"));
-    let last_modified = meta
-        .modified()
-        .unwrap_or(SystemTime::now());
+    let last_modified = meta.modified().unwrap_or(SystemTime::now());
     let etag = format!("{:x}", size);
     ObjectInfo {
         key: key.to_string(),
@@ -331,14 +306,11 @@ impl<S: Storage> AssetStorage<S> {
         content_type: &str,
     ) -> StorageResult<String> {
         let key = self.asset_path(asset_type, asset_id);
-        self.storage.upload(&self.bucket, &key, reader, size, content_type)
+        self.storage
+            .upload(&self.bucket, &key, reader, size, content_type)
     }
 
-    pub fn download_asset(
-        &self,
-        asset_type: &str,
-        asset_id: &str,
-    ) -> StorageResult<Box<dyn Read>> {
+    pub fn download_asset(&self, asset_type: &str, asset_id: &str) -> StorageResult<Box<dyn Read>> {
         let key = self.asset_path(asset_type, asset_id);
         self.storage.download(&self.bucket, &key)
     }
@@ -437,7 +409,10 @@ mod tests {
         // Content type
         assert_eq!(content_type_for_extension(".png"), "image/png");
         assert_eq!(content_type_for_extension(".JPG"), "image/jpeg");
-        assert_eq!(content_type_for_extension(".xyz"), "application/octet-stream");
+        assert_eq!(
+            content_type_for_extension(".xyz"),
+            "application/octet-stream"
+        );
 
         // Delete
         storage.delete("mybucket", "myobject.txt").unwrap();
@@ -454,14 +429,17 @@ mod tests {
         let storage = LocalStorage::new(LocalConfig::new(&root));
         let assets = AssetStorage::new(storage, "assets-bucket");
 
-        assert_eq!(
-            assets.asset_path("image", "abc123"),
-            "assets/image/abc123"
-        );
+        assert_eq!(assets.asset_path("image", "abc123"), "assets/image/abc123");
 
         let data = b"image-data";
         assets
-            .upload_asset("image", "abc123", &mut Cursor::new(&data[..]), 10, "image/png")
+            .upload_asset(
+                "image",
+                "abc123",
+                &mut Cursor::new(&data[..]),
+                10,
+                "image/png",
+            )
             .unwrap();
 
         assert!(assets.asset_exists("image", "abc123").unwrap());

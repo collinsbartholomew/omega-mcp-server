@@ -160,7 +160,6 @@ impl StateFileCache {
 // files it reads from disk, and the shapes are fixed enough that a typed
 // reader is clearer than a generic one.
 
-
 /// object_get reads one key from a parsed object entry list.
 fn object_get<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
     entries
@@ -177,7 +176,11 @@ fn parse_account(value: &JsonValue) -> Option<PersistedAccount> {
             .map(|s| s.to_string())
             .unwrap_or_default()
     };
-    let bool_field = |key: &str| object_get(map, key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let bool_field = |key: &str| {
+        object_get(map, key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
     let int_field = |key: &str| object_get(map, key).and_then(|v| v.as_i64()).unwrap_or(0);
     Some(PersistedAccount {
         tier: str_field("tier"),
@@ -370,7 +373,10 @@ mod tests {
         );
         let mut cache = StateFileCache::default();
         let provider = cache.provider(&path).expect("parses");
-        let free = provider.models.get("free-model:free").expect("the free model");
+        let free = provider
+            .models
+            .get("free-model:free")
+            .expect("the free model");
         assert!(free.free);
         assert_eq!(free.image_support, "yes");
         assert_eq!(free.context_window, 128_000);
@@ -406,7 +412,10 @@ mod tests {
         assert_eq!(secs, 1_796_879_674);
         let stamp = parse_rfc3339("2026-12-10T06:14:34+01:00").expect("offset");
         assert_eq!(
-            stamp.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default(),
+            stamp
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or_default(),
             1_796_879_674
         );
     }
@@ -437,6 +446,26 @@ mod tests {
 /// A minimal JSON value, enough for the daemon's state files and the request
 /// bodies the bridge reads. It lives here because the crate has no JSON
 /// dependency and the shapes it parses are fixed.
+impl JsonValue {
+    /// Builds an object from (key, value) pairs, preserving order.
+    pub(crate) fn obj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
+        JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn str(value: impl Into<String>) -> JsonValue {
+        JsonValue::String(value.into())
+    }
+
+    pub(crate) fn num(value: i64) -> JsonValue {
+        JsonValue::Number(value as f64)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
     Null,
@@ -493,6 +522,13 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Number(value) => Some(*value as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonValue::Number(value) => Some(*value),
             _ => None,
         }
     }
@@ -643,9 +679,7 @@ impl<'a> JsonParser<'a> {
                         'b' => out.push('\u{8}'),
                         'f' => out.push('\u{c}'),
                         'u' => {
-                            let hex: String = (0..4)
-                                .map(|_| self.bump().unwrap_or('\0'))
-                                .collect();
+                            let hex: String = (0..4).map(|_| self.bump().unwrap_or('\0')).collect();
                             let code = u32::from_str_radix(&hex, 16).ok()?;
                             out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
                         }
@@ -664,12 +698,16 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
         }
         while let Some(ch) = self.peek() {
-            if ch.is_ascii_digit() || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-' {
+            if ch.is_ascii_digit() || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-'
+            {
                 self.pos += ch.len_utf8();
             } else {
                 break;
             }
         }
-        self.text[start..self.pos].parse::<f64>().ok().map(JsonValue::Number)
+        self.text[start..self.pos]
+            .parse::<f64>()
+            .ok()
+            .map(JsonValue::Number)
     }
 }

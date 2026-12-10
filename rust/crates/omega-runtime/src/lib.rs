@@ -1,7 +1,6 @@
 //! Rust port of Go package `omega/internal/omega`.
 //! Ported from `internal/omega/limits.go` and `internal/omega/limits_test.go`.
 
-
 // ApplyMemoryLimit sets Go's soft memory limit so the GC starts working before
 // the systemd unit's MemoryMax kills the daemon. The value comes from
 // OMEGA_MEMORY_LIMIT_MIB (default 512, the unit's MemoryHigh+MemoryMax budget
@@ -34,7 +33,11 @@ pub fn test_apply_memory_limit() {
 
     // Test with negative - should fall back to default 512
     let got = apply_memory_limit("-5");
-    assert_eq!(got, 512, "negative must fall back to the default, got {}", got);
+    assert_eq!(
+        got, 512,
+        "negative must fall back to the default, got {}",
+        got
+    );
 }
 
 // ApplyCPUSet sets CPU affinity for the current process.

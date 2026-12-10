@@ -8,24 +8,24 @@ import (
 )
 
 type GenerationRequest struct {
-	ModelID        string                 `json:"model_id"`
-	Prompt         string                 `json:"prompt"`
-	Input          io.Reader              `json:"-"` // Optional reference input (image, audio, etc.)
-	Params         map[string]interface{} `json:"params"`
-	Assets         []AssetReference       `json:"assets"`
-	IdempotencyKey string                 `json:"idempotency_key,omitempty"`
+	ModelID        string           `json:"model_id"`
+	Prompt         string           `json:"prompt"`
+	Input          io.Reader        `json:"-"` // Optional reference input (image, audio, etc.)
+	Params         map[string]any   `json:"params"`
+	Assets         []AssetReference `json:"assets"`
+	IdempotencyKey string           `json:"idempotency_key,omitempty"`
 }
 
 type GenerationResult struct {
-	JobID       string                 `json:"job_id"`
-	Status      string                 `json:"status"`
-	ModelID     string                 `json:"model_id"`
-	AssetRef    string                 `json:"asset_ref"`
-	MediaType   string                 `json:"media_type"`
-	SizeBytes   int64                  `json:"size_bytes"`
-	DurationSec float64                `json:"duration_sec"`
-	Metadata    map[string]interface{} `json:"metadata"`
-	Error       string                 `json:"error,omitempty"`
+	JobID       string         `json:"job_id"`
+	Status      string         `json:"status"`
+	ModelID     string         `json:"model_id"`
+	AssetRef    string         `json:"asset_ref"`
+	MediaType   string         `json:"media_type"`
+	SizeBytes   int64          `json:"size_bytes"`
+	DurationSec float64        `json:"duration_sec"`
+	Metadata    map[string]any `json:"metadata"`
+	Error       string         `json:"error,omitempty"`
 }
 
 type AssetReference struct {
@@ -45,7 +45,7 @@ type Provider interface {
 	GetResult(ctx context.Context, jobID string) (io.ReadCloser, error)
 }
 
-type ProviderFactory func(config map[string]interface{}) (Provider, error)
+type ProviderFactory func(config map[string]any) (Provider, error)
 
 var Providers = make(map[string]ProviderFactory)
 

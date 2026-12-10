@@ -7,6 +7,9 @@
 use std::io::{self, BufRead, Write};
 
 /// Default tool output cap (30,000 characters), matching Go's DefaultToolOutputCap.
+// DEFAULT_TOOL_OUTPUT_CAP is the tool-result cap the sanitising middleware
+// enforces; the middleware wiring lands with the tool handlers.
+#[allow(dead_code)]
 const DEFAULT_TOOL_OUTPUT_CAP: usize = 30_000;
 
 /// Reads a line-delimited message from stdin.
@@ -30,8 +33,9 @@ fn write_message(msg: &str) -> io::Result<()> {
 /// Initializes the MCP client with a handshake.
 fn do_handshake() -> bool {
     // Write the initialize response
-    let init_response = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
-    
+    let init_response =
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
+
     if let Err(e) = write_message(init_response) {
         eprintln!("Failed to write init response: {}", e);
         return false;
@@ -41,14 +45,14 @@ fn do_handshake() -> bool {
 
 fn main() {
     eprintln!("Omega Media MCP server (Rust port)");
-    
+
     // Perform the MCP handshake
     if !do_handshake() {
         std::process::exit(1);
     }
-    
+
     eprintln!("Server initialized. Ready to receive messages.");
-    
+
     // Simple message loop - in production this would handle full JSON-RPC
     loop {
         match read_message() {
@@ -67,7 +71,7 @@ fn main() {
             }
         }
     }
-    
+
     eprintln!("Server shutting down");
 }
 

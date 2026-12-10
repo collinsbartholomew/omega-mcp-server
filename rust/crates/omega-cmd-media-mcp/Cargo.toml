@@ -9,3 +9,21 @@ license.workspace = true
 [[bin]]
 name = "media-mcp"
 path = "src/main.rs"
+
+[dependencies]
+# Configuration: the MCP server name, version, transport and the tool-output
+# cap the sanitising middleware enforces.
+omega-config = { path = "../omega-config" }
+# The MCP protocol surface: the JSON value model, the tool types, the input
+# validators and the control-byte stripper.
+omega-mcp = { path = "../omega-mcp" }
+# The production engine and the store trait the production tools answer from.
+omega-production = { path = "../omega-production" }
+# The JSON reader the document shapes travel in.
+omega-settings = { path = "../omega-settings" }
+# The character-reference and scene-specification store.
+omega-continuity = { path = "../omega-continuity" }
+# The in-memory job orchestrator the generation tools queue on.
+omega-jobs = { path = "../omega-jobs" }
+# The std HTTP layer the streamable-HTTP transport serves on.
+omega-bridge = { path = "../omega-bridge" }

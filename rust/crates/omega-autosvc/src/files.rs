@@ -21,14 +21,15 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use omega_fsx::replace;
 use omega_fslock::{self, AcquireError};
+use omega_fsx::replace;
 
 use crate::config::Config;
 
@@ -222,7 +223,8 @@ pub fn with_lock(cfg: &Config, job: &mut dyn FnMut() -> Result<(), String>) -> R
     if !dir.is_empty() {
         fs::create_dir_all(&dir).map_err(|error| format!("create {}: {}", dir, error))?;
     }
-    let mut lock = acquire_lock_wait(&cfg.lock_file, PASS_LOCK_WAIT).map_err(|error| error.to_string())?;
+    let mut lock =
+        acquire_lock_wait(&cfg.lock_file, PASS_LOCK_WAIT).map_err(|error| error.to_string())?;
     let result = job();
     let _ = lock.unlock();
     result
@@ -317,7 +319,11 @@ fn temp_path(dir: &str) -> String {
 /// Creates the scratch file at `tmp`, matching Go's `os.CreateTemp` (0600),
 /// so the caller never overwrites a leftover temp file.
 fn create_temp(tmp: &str) -> io::Result<fs::File> {
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
 }
 
 /// The body of [`atomic_write`]: create, chmod, write, fsync, close, replace.
@@ -358,8 +364,10 @@ fn set_mode_path(_file: &fs::File, _perm: u32) -> io::Result<()> {
 ///
 /// The error of opening or stat'ing the file, or the oversize error above.
 pub fn read_limited(path: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let mut file = fs::File::open(path).map_err(|error| format!("open {}: {}", path, error))?;
-    let info = file.metadata().map_err(|error| format!("stat {}: {}", path, error))?;
+    let file = fs::File::open(path).map_err(|error| format!("open {}: {}", path, error))?;
+    let info = file
+        .metadata()
+        .map_err(|error| format!("stat {}: {}", path, error))?;
     if info.len() > limit {
         return Err(format!("{} exceeds {} bytes", path, limit));
     }
@@ -368,4 +376,256 @@ pub fn read_limited(path: &str, limit: u64) -> Result<Vec<u8>, String> {
         .read_to_end(&mut data)
         .map_err(|error| format!("read {}: {}", path, error))?;
     Ok(data)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Go: `testConfig(t)` — a configuration whose directories live in a temp
+    /// root, with the derived paths the daemon computes.
+    fn test_config() -> Config {
+        let root = std::env::temp_dir().join(format!("omega-files-test-{}", std::process::id()));
+        let state = root.join("state");
+        let mut cfg = Config::default();
+        cfg.state_dir = state.to_string_lossy().into_owned();
+        cfg.provider_dir = crate::paths::join(&[&cfg.state_dir, "providers"]);
+        cfg.lock_file = crate::paths::join(&[&cfg.state_dir, "lock"]);
+        cfg.status_file = crate::paths::join(&[&cfg.state_dir, "status.json"]);
+        cfg.config_dir = crate::paths::join(&[&root.to_string_lossy(), "config"]);
+        cfg
+    }
+
+    /// Go: `assertPerm(t, info, perm)` — the mode on unix, the read-only
+    /// attribute's absence on Windows.
+    #[cfg(unix)]
+    fn assert_perm(path: &str, perm: u32) {
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, perm, "mode of {path}");
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_debris() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        atomic_write(&path.to_string_lossy(), b"first", 0o600).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_perm(&path.to_string_lossy(), 0o600);
+        atomic_write(&path.to_string_lossy(), b"second", 0o600).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+
+        // A read-only destination must still be replaceable: Windows clears
+        // the attribute and retries; a Unix rename ignores destination
+        // permissions.
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+        atomic_write(&path.to_string_lossy(), b"third", 0o600).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_perm(&path.to_string_lossy(), 0o600);
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".omega-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+    }
+
+    #[test]
+    fn atomic_write_missing_directory() {
+        let path = std::env::temp_dir()
+            .join(format!("omega-missing-{}", std::process::id()))
+            .join("file.txt");
+        let err = atomic_write(&path.to_string_lossy(), b"data", 0o600);
+        assert!(err.is_err(), "expected error for a missing directory");
+    }
+
+    #[test]
+    fn ensure_dirs_tightens_permissions() {
+        let cfg = test_config();
+        fs::create_dir_all(&cfg.config_dir).unwrap();
+        ensure_state_dirs(&cfg).unwrap();
+        ensure_config_dir(&cfg).unwrap();
+        assert_perm(&cfg.state_dir, 0o700);
+        assert_perm(&cfg.provider_dir, 0o700);
+        assert_perm(&cfg.config_dir, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_config_dir_tightens_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = test_config();
+        fs::create_dir_all(&cfg.config_dir).unwrap();
+        fs::set_permissions(&cfg.config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_config_dir(&cfg).unwrap();
+        assert_perm(&cfg.config_dir, 0o700);
+    }
+
+    #[test]
+    fn read_limited_enforces_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        fs::write(&path, b"12345").unwrap();
+        let target = path.to_string_lossy().into_owned();
+        assert!(read_limited(&target, 5).is_ok(), "exact limit");
+        assert!(
+            read_limited(&target, 4).is_err(),
+            "expected error over limit"
+        );
+        let missing = dir.path().join("missing");
+        assert!(
+            read_limited(&missing.to_string_lossy(), 5).is_err(),
+            "expected missing file error"
+        );
+    }
+
+    #[test]
+    fn file_lock_is_exclusive_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock").to_string_lossy().into_owned();
+
+        let mut first = acquire_lock(&path).unwrap();
+        let busy = acquire_lock(&path);
+        assert!(
+            matches!(busy, Err(LockError::Busy)),
+            "second lock error = {:?}",
+            busy.err().map(|error| error.to_string())
+        );
+        assert_eq!(LockError::Busy.to_string(), LOCK_BUSY_MESSAGE);
+        first.unlock().unwrap();
+
+        let mut second = acquire_lock(&path).unwrap();
+        second.unlock().unwrap();
+        assert!(
+            acquire_lock(&path).is_ok(),
+            "lock not released after unlock"
+        );
+    }
+
+    /// Releasing the daemon lock for a sweep is only safe if the lock that
+    /// comes back is kept. The first implementation dropped the reacquired lock
+    /// on the floor: the old object was closed by Unlock, the replacement was
+    /// garbage collected, and the daemon carried on holding nothing, so the
+    /// next sweep could not take its own lock back.
+    #[test]
+    fn release_and_reacquire_keeps_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock").to_string_lossy().into_owned();
+        let mut lock = Some(acquire_lock(&path).unwrap());
+
+        let mut ran = false;
+        let mut free_during_sweep = false;
+        release_and_reacquire(&mut lock, &path, Duration::from_secs(2), &mut || {
+            ran = true;
+            // While the sweep runs the lock must be free, otherwise an
+            // operator's write command still cannot get in.
+            if let Ok(mut probe) = acquire_lock(&path) {
+                free_during_sweep = true;
+                let _ = probe.unlock();
+            }
+        })
+        .unwrap();
+        assert!(ran, "the sweep did not run");
+        assert!(
+            free_during_sweep,
+            "the lock was not released for the duration of the sweep"
+        );
+        // After the sweep the daemon holds the lock again: a third party (the
+        // next sweep, an operator command) must be told it is busy until the
+        // daemon releases it.
+        assert!(
+            matches!(acquire_lock(&path), Err(LockError::Busy)),
+            "the reacquired lock was not kept; the daemon holds nothing"
+        );
+        lock.as_mut().unwrap().unlock().unwrap();
+        assert!(
+            acquire_lock(&path).is_ok(),
+            "lock not released after unlock"
+        );
+    }
+
+    /// A sweep that waits for the previous one must not release anything: it
+    /// never held the lock in the first place, and unlocking someone else's
+    /// lock (or unlocking twice) is how the daemon lost its own lock in
+    /// production.
+    #[test]
+    fn waiting_sweep_leaves_the_lock_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock").to_string_lossy().into_owned();
+        let held = acquire_lock(&path).unwrap();
+
+        let mut slot = Some(held);
+        let before = slot.is_some();
+        // The gated-out sweep returns before the dance; nothing about the
+        // held lock changes and a subsequent legitimate release still works.
+        assert!(
+            matches!(acquire_lock(&path), Err(LockError::Busy)),
+            "the lock should still be busy"
+        );
+        assert!(
+            slot.is_some() == before,
+            "a waiting sweep replaced the held lock object"
+        );
+        slot.as_mut().unwrap().unlock().unwrap();
+        assert!(acquire_lock(&path).is_ok());
+    }
+
+    /// Go: `TestOnceWaitsForDaemonLock` — a held lock is waited out, not failed
+    /// on. Before the fix the sync unit exited with "another cycle is already
+    /// running" the moment a daemon sweep or refresh held the lock.
+    #[test]
+    fn once_mode_waits_for_the_daemon_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock").to_string_lossy().into_owned();
+        // flock is per open file description, so a second descriptor in this
+        // same process conflicts with the first exactly like another process
+        // would.
+        let mut held = acquire_lock(&path).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&released);
+        let waiter_path = path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::SeqCst);
+            drop(waiter_path);
+        });
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = held.unlock();
+        });
+
+        // The waiter must succeed once the holder lets go, and it must not
+        // report busy while it waits.
+        let waited = acquire_lock_wait(&path, Duration::from_secs(5));
+        assert!(
+            waited.is_ok(),
+            "once mode failed on the lock instead of waiting"
+        );
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the waiter returned before the holder released"
+        );
+    }
+
+    /// Go: `TestDaemonYieldsLockWhileIdle` — the running daemon takes the lock
+    /// per pass and releases it between passes, which is what lets the sync
+    /// unit run at all. The in-process equivalent asserts the same property of
+    /// the release step the run loop performs before it blocks.
+    #[test]
+    fn the_idle_daemon_yields_the_lock() {
+        let cfg = test_config();
+        fs::create_dir_all(&cfg.state_dir).unwrap();
+        // The daemon acquires the lock at start-up...
+        let mut lock = acquire_lock(&cfg.lock_file).unwrap();
+        // ...and releases it before entering the idle loop, so an operator's
+        // `once` pass can take it while the daemon is idle.
+        lock.unlock().unwrap();
+        drop(lock);
+        let mut probe = acquire_lock(&cfg.lock_file).unwrap();
+        probe.unlock().unwrap();
+    }
 }

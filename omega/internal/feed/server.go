@@ -618,9 +618,7 @@ func (mfs *ModelFeedServer) handleChatCompletions(w http.ResponseWriter, r *http
 	req.Header.Set("User-Agent", "omega-auto-services-proxy/1.0")
 
 	maxAttempts := mfs.keyPool.GetTotalCount()
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
+	maxAttempts = max(maxAttempts, 1)
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {

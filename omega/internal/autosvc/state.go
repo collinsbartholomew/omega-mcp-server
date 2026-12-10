@@ -33,7 +33,7 @@ type ModelState struct {
 	CheckedAt           time.Time   `json:"checked_at"`
 	RetryCount          int         `json:"retry_count"`
 	NextRetry           time.Time   `json:"next_retry"`
-	MediaCheckedAt      time.Time   `json:"media_checked_at,omitempty"`
+	MediaCheckedAt      time.Time   `json:"media_checked_at,omitzero"`
 	ContextWindow       int         `json:"context_window,omitempty"`
 	ImageSupport        string      `json:"image_support,omitempty"` // "yes"/"no" from probe; empty = unknown
 	AudioSupport        string      `json:"audio_support,omitempty"` // "yes"/"no" from probe; empty = unknown
@@ -58,7 +58,7 @@ type ModelState struct {
 	// dropping it.
 	LastError   string    `json:"last_error,omitempty"`
 	LimitKind   string    `json:"limit_kind,omitempty"`
-	LimitUntil  time.Time `json:"limit_until,omitempty"`
+	LimitUntil  time.Time `json:"limit_until,omitzero"`
 	LimitReason string    `json:"limit_reason,omitempty"`
 	// Excluded marks a model the provider definitively does not serve with this
 	// key (not routed / unauthorized without a prior success). write-rc must
@@ -655,8 +655,8 @@ func buildAllowlistMeta(provider Provider, available []string, meta allowlistMet
 	for _, id := range ids {
 		ref := provider.ID + "/" + markedID(id)
 		name := id
-		if slash := strings.LastIndex(id, "/"); slash >= 0 {
-			name = id[slash+1:]
+		if _, after, found := strings.CutLast(id, "/"); found {
+			name = after
 		}
 		if label := meta.Labels[id]; label != "" {
 			name = label

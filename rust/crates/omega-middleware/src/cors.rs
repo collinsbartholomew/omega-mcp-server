@@ -127,8 +127,10 @@ mod tests {
             600,
         );
         // Preflight OPTIONS with an origin.
-        let mut req = Request::default();
-        req.method = "OPTIONS".to_string();
+        let mut req = Request {
+            method: "OPTIONS".to_string(),
+            ..Request::default()
+        };
         req.header.set("Origin", "https://example.com");
         let mut res = Recorder::new();
         mw.serve(&req, &mut res);

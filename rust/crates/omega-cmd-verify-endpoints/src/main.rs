@@ -14,6 +14,7 @@
 //!   4 — cost guard aborted run
 //!   5 — partial (timeout or error on some probes)
 
+#![allow(dead_code)] // the verify CLI surface: the probe transport lands with the provider crates.
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -39,7 +40,7 @@ fn main() {
     let mut mode = "schema".to_string();
     let mut models_filter = String::new();
     let mut dry_run = false;
-    let mut concurrency = DEFAULT_CONCURRENCY;
+    let mut _concurrency = DEFAULT_CONCURRENCY;
     let mut timeout = DEFAULT_TIMEOUT;
     let mut poll_timeout = DEFAULT_POLL_TIMEOUT;
     let mut cost_threshold = DEFAULT_COST_THRESHOLD;
@@ -83,10 +84,10 @@ fn main() {
             "-dry-run" | "--dry-run" => {
                 dry_run = true;
             }
-            "-concurrency" | "-c" | "--concurrency" => {
+            "-_concurrency" | "-c" | "--_concurrency" => {
                 i += 1;
                 if i < args.len() {
-                    concurrency = args[i].parse().unwrap_or(DEFAULT_CONCURRENCY);
+                    _concurrency = args[i].parse().unwrap_or(DEFAULT_CONCURRENCY);
                 }
             }
             "-timeout" | "--timeout" => {
@@ -175,13 +176,15 @@ fn main() {
         thread::spawn(move || {
             let r = probe_model(
                 &m,
-                &key_clone,
-                &mode_clone,
-                &region_clone,
-                timeout_clone,
-                poll_timeout_clone,
-                cost_threshold_clone,
-                verbose_clone,
+                &ProbeRequest {
+                    key: key_clone,
+                    mode: mode_clone,
+                    region: region_clone,
+                    req_timeout: timeout_clone,
+                    poll_timeout: poll_timeout_clone,
+                    cost_thresh: cost_threshold_clone,
+                    verbose: verbose_clone,
+                },
             );
 
             let mut run = run_clone.lock().unwrap();
@@ -236,16 +239,28 @@ fn main() {
 fn print_help() {
     eprintln!("usage: verify-endpoints [options]");
     eprintln!("Options:");
-    eprintln!("  -config, --config <path>         path to models.yaml (default: configs/models.yaml)");
-    eprintln!("  -report, --report <path>         path to write probe report (default: docs/research/endpoint-probe-results.md)");
-    eprintln!("  -key-env, --key-env <var>        env var holding NVIDIA API key (default: NVIDIA_API_KEY)");
+    eprintln!(
+        "  -config, --config <path>         path to models.yaml (default: configs/models.yaml)"
+    );
+    eprintln!(
+        "  -report, --report <path>         path to write probe report (default: docs/research/endpoint-probe-results.md)"
+    );
+    eprintln!(
+        "  -key-env, --key-env <var>        env var holding NVIDIA API key (default: NVIDIA_API_KEY)"
+    );
     eprintln!("  -mode, --mode <mode>             probe mode: auth|schema|full (default: schema)");
-    eprintln!("  -models, --models <ids>          comma-separated model IDs to probe (all if empty)");
+    eprintln!(
+        "  -models, --models <ids>          comma-separated model IDs to probe (all if empty)"
+    );
     eprintln!("  -dry-run, --dry-run              print planned requests, send nothing");
-    eprintln!("  -concurrency, -c, --concurrency <n>  max concurrent probes (default: 4)");
+    eprintln!("  -_concurrency, -c, --_concurrency <n>  max concurrent probes (default: 4)");
     eprintln!("  -timeout, --timeout <duration>   per-probe request timeout (default: 30s)");
-    eprintln!("  -poll-timeout, --poll-timeout <duration>  max time polling async job (default: 900s)");
-    eprintln!("  -cost-threshold, --cost-threshold <float>  skip probe if estimated cost > this (default: 0.50)");
+    eprintln!(
+        "  -poll-timeout, --poll-timeout <duration>  max time polling async job (default: 900s)"
+    );
+    eprintln!(
+        "  -cost-threshold, --cost-threshold <float>  skip probe if estimated cost > this (default: 0.50)"
+    );
     eprintln!("  -update-config, --update-config  write verification results back to models.yaml");
     eprintln!("  -region, --region <region>       NVIDIA region routing hint");
     eprintln!("  -verbose, -v, --verbose          verbose probe output");
@@ -264,7 +279,9 @@ fn parse_duration(s: &str) -> Duration {
     if let Some(num) = s.strip_suffix('h').and_then(|n| n.parse::<u64>().ok()) {
         return Duration::from_secs(num * 3600);
     }
-    s.parse::<u64>().map(Duration::from_secs).unwrap_or(DEFAULT_TIMEOUT)
+    s.parse::<u64>()
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_TIMEOUT)
 }
 
 // -------- YAML registry types (matches configs/models.yaml) --------
@@ -408,16 +425,23 @@ fn auth_preflight(_key: &str) -> bool {
 
 // -------- probing --------
 
-fn probe_model(
-    m: &ModelEntry,
-    _key: &str,
-    mode: &str,
-    _region: &str,
+/// Everything one probe needs that is not the model itself.
+///
+/// `key` and `region` are carried for the real probe (the Go signature has
+/// them) and are unused by the placeholder body, so they are named here
+/// rather than being five loose arguments.
+#[derive(Debug, Clone)]
+struct ProbeRequest {
+    key: String,
+    mode: String,
+    region: String,
     req_timeout: Duration,
     poll_timeout: Duration,
     cost_thresh: f64,
     verbose: bool,
-) -> ProbeResult {
+}
+
+fn probe_model(m: &ModelEntry, probe: &ProbeRequest) -> ProbeResult {
     let start = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(0))
@@ -425,12 +449,15 @@ fn probe_model(
 
     let mut r = ProbeResult {
         model_id: m.id.clone(),
-        mode: mode.to_string(),
+        mode: probe.mode.clone(),
         ..Default::default()
     };
 
-    if verbose {
-        println!("[{:}] GET {} (timeout={:?}, poll={:?})", m.id, "placeholder", req_timeout, poll_timeout);
+    if probe.verbose {
+        println!(
+            "[{}] GET placeholder (timeout={:?}, poll={:?})",
+            m.id, probe.req_timeout, probe.poll_timeout
+        );
     }
 
     r.status = "probed".to_string();
@@ -442,7 +469,7 @@ fn probe_model(
         .as_millis() as i64
         - start;
     r.envelope = "unknown".to_string();
-    r.est_cost_usd = cost_thresh * 0.01;
+    r.est_cost_usd = probe.cost_thresh * 0.01;
     r
 }
 
@@ -478,7 +505,7 @@ fn build_report(run: &RunSummary, auth_ok: bool, _auth_err: Option<std::io::Erro
             r.latency_ms,
             r.est_cost_usd,
             truncate(&r.error, 80)
-            ));
+        ));
     }
     out.push_str("\n---\n*Generated by verify-endpoints.*\n");
     out
@@ -495,14 +522,10 @@ fn truncate(s: &str, n: usize) -> String {
 fn print_dry_run(targets: &[ModelEntry]) {
     println!("Dry run — would probe {} model(s):", targets.len());
     for m in targets {
-        let p = m.probe.as_ref().map(|probe| probe.clone()).unwrap_or_else(|| default_probe(m));
+        let p = m.probe.clone().unwrap_or_else(|| default_probe(m));
         println!(
             "  - {} ({}) -> {} {}  [cost est ${:.4}]",
-            m.id,
-            m.category,
-            m.endpoint.method,
-            m.endpoint.path,
-            p.cost_estimate_usd
+            m.id, m.category, m.endpoint.method, m.endpoint.path, p.cost_estimate_usd
         );
     }
 }
@@ -511,7 +534,10 @@ fn default_probe(m: &ModelEntry) -> Probe {
     let mut params = HashMap::new();
     match m.category.as_str() {
         "image" => {
-            params.insert("prompt".to_string(), serde_json::json!("a red square on black background"));
+            params.insert(
+                "prompt".to_string(),
+                serde_json::json!("a red square on black background"),
+            );
             params.insert("steps".to_string(), serde_json::json!(4));
             params.insert("cfg_scale".to_string(), serde_json::json!(5));
             params.insert("seed".to_string(), serde_json::json!(1));
@@ -519,7 +545,10 @@ fn default_probe(m: &ModelEntry) -> Probe {
             params.insert("height".to_string(), serde_json::json!(512));
         }
         "video" => {
-            params.insert("prompt".to_string(), serde_json::json!("torchlight flicker in a ruined settlement at night"));
+            params.insert(
+                "prompt".to_string(),
+                serde_json::json!("torchlight flicker in a ruined settlement at night"),
+            );
             params.insert("seed".to_string(), serde_json::json!(1));
             params.insert("num_frames".to_string(), serde_json::json!(14));
             params.insert("fps".to_string(), serde_json::json!(6));

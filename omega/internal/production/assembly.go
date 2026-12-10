@@ -292,7 +292,7 @@ func mixFilter(trackCount int, opts MixOptions, measured map[string]string) stri
 		b.WriteString("[mix0][ducked]amix=inputs=2:duration=longest:normalize=0[mix];")
 	} else {
 		var all []string
-		for i := 0; i < trackCount; i++ {
+		for i := range trackCount {
 			all = append(all, fmt.Sprintf("[%d:a]", i))
 		}
 		fmt.Fprintf(&b, "%samix=inputs=%d:duration=longest:normalize=0[mix];",

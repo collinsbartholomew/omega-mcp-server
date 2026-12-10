@@ -309,7 +309,6 @@ fn default_clients(home: &str) -> crate::settings::Clients {
             // The bridge is the default for every client: one endpoint, one
             // credential, and the account keys never leave the daemon.
             rotation: "bridge".to_string(),
-            ..Default::default()
         },
         codex: crate::settings::CodexTarget {
             enabled: true,
@@ -339,13 +338,11 @@ fn default_clients(home: &str) -> crate::settings::Clients {
             dir: goose_providers_dir(home),
             only_if_installed: true,
             rotation: "bridge".to_string(),
-            ..Default::default()
         },
         deepai_code: crate::settings::DeepAICodeTarget {
             enabled: true,
             path: deepai_code_path(home),
             rotation: "bridge".to_string(),
-            ..Default::default()
         },
     }
 }

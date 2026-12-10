@@ -182,7 +182,7 @@ pub fn build(opt: Options) -> io::Result<()> {
     }
 
     if built == 0 {
-        return Err(io::Error::new(io::ErrorKind::Other, "no package was built"));
+        return Err(io::Error::other("no package was built"));
     }
 
     let formula = crate::homebrew_formula(
@@ -229,6 +229,15 @@ mod tests {
         );
     }
 
+    /// Decodes a hex digest into bytes, so a manifest line can be checked
+    /// against the artifact it names rather than merely counted.
+    fn hex_decode(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
     #[test]
     fn test_write_checksums() {
         let dir = std::env::temp_dir().join("test_checksums_pkg");
@@ -245,6 +254,22 @@ mod tests {
         let manifest = fs::read_to_string(dir.join("packages.sha256")).unwrap();
         let lines: Vec<&str> = manifest.lines().collect();
         assert_eq!(lines.len(), 2);
+
+        // Each line must name the real digest of its own artifact: a manifest
+        // that records the wrong bytes installs an unverified release.
+        for line in &lines {
+            let (digest, name) = line
+                .split_once("  ")
+                .expect("a manifest line is `digest  name`");
+            let artifact = dir.join(name);
+            let actual = crate::file_sha256(artifact.to_str().unwrap()).unwrap();
+            assert_eq!(&actual, digest, "manifest digest for {name} is stale");
+            assert_eq!(
+                hex_decode(digest).len(),
+                32,
+                "{name} digest is not 32 bytes"
+            );
+        }
 
         fs::remove_file(&file1).ok();
         fs::remove_file(&file2).ok();

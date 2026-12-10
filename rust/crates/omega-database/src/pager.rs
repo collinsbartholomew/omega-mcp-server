@@ -13,13 +13,14 @@
 //! This matches the media fixer's write pattern (blanking base64 blobs only
 //! shrinks `parts`), and the initial load always fits.
 
+#![allow(dead_code)] // the SQLite pager surface: page allocation lands with the writer.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::format::{
-    decode_cell, decode_varint, encode_record, encode_varint, Header, PAGE_SIZE, Value,
+    Header, PAGE_SIZE, Value, decode_cell, decode_varint, encode_record, encode_varint,
 };
 
 // ---------------------------------------------------------------------------
@@ -51,6 +52,7 @@ impl Pager {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)?;
 
         let mut pager = Pager {
@@ -292,7 +294,7 @@ impl Table {
     }
 
     /// Read every row from a table b-tree rooted at `root_page`.
-    pub(crate) fn from_root(
+    pub(crate) fn read_from_root(
         &mut self,
         pager: &mut Pager,
         root_page: PageNo,

@@ -51,10 +51,10 @@ fn non_empty(value: String) -> Option<String> {
 /// [`resolve_home`] reports its error, which is what a machine whose
 /// passwd entry has no home field does.
 pub fn passwd_home() -> String {
-    if let Ok(home) = env::var("HOME") {
-        if !home.trim().is_empty() {
-            return home;
-        }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return home;
     }
     let user = env::var("USER")
         .ok()
@@ -100,6 +100,25 @@ mod tests {
     fn resolve_home_falls_back_to_userprofile() {
         let lookup = lookup_from(&[("USERPROFILE", "C:\\Users\\test")]);
         assert_eq!(resolve_home(&lookup).expect("home"), "C:\\Users\\test");
+    }
+
+    #[test]
+    fn resolve_home_falls_back_to_the_account_database() {
+        // The lookup knows nothing (systemd-style empty environment): the
+        // account database is the source of truth, exactly like Go's
+        // passwdHome with an unset HOME.
+        let expected = passwd_home();
+        let lookup = lookup_from(&[]);
+        match resolve_home(&lookup) {
+            Ok(home) => assert_eq!(home, expected),
+            Err(error) => {
+                assert!(
+                    expected.is_empty(),
+                    "expected the passwd fallback ({expected:?}), got error {error}"
+                );
+                assert_eq!(error, NO_HOME_ERROR);
+            }
+        }
     }
 
     #[test]

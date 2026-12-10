@@ -11,9 +11,8 @@ name = "omega_bridge"
 path = "src/lib.rs"
 
 [dependencies]
-# M3 note: the bridge deliberately takes no crates.io dependency. The HTTP/1.1
-# reader, the upstream client and sha256 are implemented here against std only;
-# the JSON value type and the logger come from the already-ported std-only
-# sibling crates.
-# No dependencies yet: the router, the state cache and the JSON reader are
-# std-only. The settings and logging crates join when the daemon wiring lands.
+# The HTTP/1.1 reader, the router, the state cache and the JSON reader are
+# written against std. The upstream client is ureq with rustls — the same
+# version the updater already pulls, so the workspace does not gain a second
+# TLS stack.
+ureq = { version = "3.3.0", default-features = true }

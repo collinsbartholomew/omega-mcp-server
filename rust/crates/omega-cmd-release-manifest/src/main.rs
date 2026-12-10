@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::Path;
 
 use omega_packaging::file_sha256;
-use omega_updater::manifest::{Artifact, Manifest};
+use omega_updater::manifest::{Artifact, Manifest, platform_from_archive};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -86,8 +86,8 @@ fn run(dir: &str, version: &str, notes: &str) -> Result<String, String> {
         };
         let path = Path::new(dir).join(name);
         let info = fs::metadata(&path).map_err(|e| format!("stat {name}: {e}"))?;
-        let sum =
-            file_sha256(path.to_string_lossy().as_ref()).map_err(|e| format!("read {name}: {e}"))?;
+        let sum = file_sha256(path.to_string_lossy().as_ref())
+            .map_err(|e| format!("read {name}: {e}"))?;
         let sidecar = format!("{}  {}\n", sum, name);
         let sidecar_path = format!("{}.sha256", path.display());
         let mut file =
@@ -129,17 +129,9 @@ fn run(dir: &str, version: &str, notes: &str) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-// platform_from_archive maps an archive name to the platform key the updater
-// looks up ("linux-amd64"), which is the `omega_<version>_<os>_<arch>` shape
-// the release archives use.
-fn platform_from_archive(name: &str) -> Option<String> {
-    let stem = name
-        .strip_suffix(".tar.gz")
-        .or_else(|| name.strip_suffix(".zip"))?;
-    let parts: Vec<&str> = stem.split('_').collect();
-    let last_two = parts.get(parts.len().checked_sub(2)?..)?;
-    Some(format!("{}-{}", last_two[0], last_two[1]))
-}
+// platform_from_archive comes from omega_updater: the release tool must name
+// the platforms the updater looks up, with the same rules, or a release
+// builds a manifest no updater can consume.
 
 // now_rfc3339 is the UTC timestamp in the Go spelling (second precision).
 fn now_rfc3339() -> String {
@@ -182,9 +174,15 @@ fn civil_from_secs(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
 // alphabetically (the BTreeMap above keeps that stable).
 fn manifest_to_pretty(manifest: &Manifest) -> String {
     let mut out = String::from("{\n");
-    out.push_str(&format!("  \"version\": {},\n", json_string(&manifest.version)));
+    out.push_str(&format!(
+        "  \"version\": {},\n",
+        json_string(&manifest.version)
+    ));
     if let Some(published_at) = &manifest.published_at {
-        out.push_str(&format!("  \"published_at\": {},\n", json_string(published_at)));
+        out.push_str(&format!(
+            "  \"published_at\": {},\n",
+            json_string(published_at)
+        ));
     }
     if let Some(notes) = &manifest.notes {
         out.push_str(&format!("  \"notes\": {},\n", json_string(notes)));
@@ -201,7 +199,10 @@ fn manifest_to_pretty(manifest: &Manifest) -> String {
     out.push('\n');
     for (index, (platform, artifact)) in entries.iter().enumerate() {
         out.push_str(&format!("    {}: {{\n", json_string(platform)));
-        out.push_str(&format!("      \"name\": {},\n", json_string(&artifact.name)));
+        out.push_str(&format!(
+            "      \"name\": {},\n",
+            json_string(&artifact.name)
+        ));
         if let Some(sha256) = &artifact.sha256 {
             out.push_str(&format!("      \"sha256\": {},\n", json_string(sha256)));
         }
@@ -292,10 +293,16 @@ mod tests {
         };
         let rendered = manifest_to_pretty(&manifest);
         assert!(rendered.starts_with("{\n  \"version\": \"1.4.0\","));
-        assert!(rendered.contains("\"linux-amd64\": {\n"), "platform entry shape: {rendered}");
+        assert!(
+            rendered.contains("\"linux-amd64\": {\n"),
+            "platform entry shape: {rendered}"
+        );
         assert!(rendered.contains("\"sha256\": \"ab\","));
         assert!(rendered.contains("\"size\": 12\n"));
-        assert!(!rendered.contains("\"notes\""), "an absent notes must not render");
+        assert!(
+            !rendered.contains("\"notes\""),
+            "an absent notes must not render"
+        );
     }
 
     #[test]

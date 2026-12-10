@@ -3,7 +3,7 @@
 //! This is a minimal representative implementation using std only.
 //! The full Go version includes database integration and signal handling.
 
-use omega_jobs::{Job, InMemoryOrchestrator, WorkerPool, GenerationResult};
+use omega_jobs::{GenerationResult, InMemoryOrchestrator, Job, WorkerPool};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,15 +14,18 @@ fn main() {
     let orchestrator = InMemoryOrchestrator::new();
 
     // Register a mock processor
-    orchestrator.register_processor("test", Arc::new(|job: &Job| {
-        Ok(GenerationResult {
-            job_id: job.id.clone(),
-            status: "completed".to_string(),
-            model_id: job.model_id.clone(),
-            asset_ref: format!("s3://bucket/{}.png", job.id),
-            ..Default::default()
-        })
-    }));
+    orchestrator.register_processor(
+        "test",
+        Arc::new(|job: &Job| {
+            Ok(GenerationResult {
+                job_id: job.id.clone(),
+                status: "completed".to_string(),
+                model_id: job.model_id.clone(),
+                asset_ref: format!("s3://bucket/{}.png", job.id),
+                ..Default::default()
+            })
+        }),
+    );
 
     // Start the pool with default workers
     let pool = WorkerPool::start(4, orchestrator.clone());
@@ -33,7 +36,7 @@ fn main() {
     // In a real implementation, this would wait for shutdown signals
     // For this demo, we'll process a few test jobs then exit
     println!("Submitting test jobs...");
-    
+
     for i in 0..3 {
         match pool.submit(Job::new(format!("job-{}", i), "test-model")) {
             Ok(()) => println!("Submitted job-{}", i),

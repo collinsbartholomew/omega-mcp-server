@@ -26,6 +26,7 @@ use std::fs::File;
 use std::io::{self, Write};
 
 /// Options for building a Debian package.
+#[derive(Default)]
 pub struct DebOptions {
     pub name: String,
     pub version: String,
@@ -36,22 +37,6 @@ pub struct DebOptions {
     pub units: HashMap<String, String>,
     pub service_unit: Option<String>,
     pub sync_timer: Option<String>,
-}
-
-impl Default for DebOptions {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            version: String::new(),
-            arch: String::new(),
-            maintainer: String::new(),
-            description: String::new(),
-            binaries: HashMap::new(),
-            units: HashMap::new(),
-            service_unit: None,
-            sync_timer: None,
-        }
-    }
 }
 
 /// CRC32 lookup table (IEEE polynomial: 0xEDB88320 reflected).
@@ -102,8 +87,9 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFFu32
 }
 
-/// DEFLATE encoder for stored (uncompressed) blocks.
 mod deflate {
+    //! DEFLATE encoder for stored (uncompressed) blocks.
+    //!
     //! Minimal DEFLATE implementation using STORED blocks only.
     //!
     //! STORED blocks (TYPE=00) are uncompressed and consist of:
@@ -133,8 +119,9 @@ mod deflate {
     }
 }
 
-/// GZIP encoder producing valid .gz files with DEFLATE stored blocks.
 mod gzip_encoder {
+    //! GZIP encoder producing valid .gz files with DEFLATE stored blocks.
+    //!
     //! Minimal GZIP encoder using DEFLATE STORED blocks.
     //!
     //! GZIP format:
@@ -294,9 +281,9 @@ fn write_ar_header(w: &mut impl Write, name: &str, size: usize) -> io::Result<()
     let mode_padded = format!("{:<8}", "644");
     let size_padded = format!("{:<10}", size);
 
-    write!(
+    writeln!(
         w,
-        "{}{}{}{}{}{}`\n",
+        "{}{}{}{}{}{}`",
         name_padded, mtime_padded, uid_padded, gid_padded, mode_padded, size_padded
     )?;
 
@@ -469,14 +456,6 @@ pub type BuildDeb = fn(DebOptions, &str) -> io::Result<()>;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Helper to decode hex string to bytes (no external crate)
-    fn hex_decode(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
 
     #[test]
     fn test_crc32_known_values() {

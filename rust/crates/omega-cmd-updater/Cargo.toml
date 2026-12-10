@@ -1,0 +1,15 @@
+[package]
+name = "omega-cmd-updater"
+description = "Rust port of the update command group of omega/cmd/auto-services (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "omega-update"
+path = "src/main.rs"
+
+[dependencies]
+omega-autosvc = { path = "../omega-autosvc" }
+omega-logging = { path = "../omega-logging" }

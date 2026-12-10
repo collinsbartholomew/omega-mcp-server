@@ -27,7 +27,7 @@ pub fn is_loopback_bind(addr: &str) -> bool {
 ///
 /// Ported from `omega/internal/settings/validate.go` (`isFamilyPrefixRune`).
 pub fn is_family_prefix_rune(rune: char) -> bool {
-    rune == '_' || ('A'..='Z').contains(&rune) || ('0'..='9').contains(&rune)
+    rune == '_' || rune.is_ascii_uppercase() || rune.is_ascii_digit()
 }
 
 /// Accepts the identifiers Codex and goose can use as a provider id or a
@@ -569,4 +569,69 @@ fn parse_url(raw: &str) -> Option<ParsedUrl> {
     };
     let hostname = hostname.trim_matches(['[', ']']).to_string();
     Some(ParsedUrl { scheme, hostname })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::defaults::defaults;
+    use crate::settings::Settings;
+
+    fn open_bridge(bind: &str) -> Settings {
+        let mut settings = defaults("/home/test");
+        settings.bridge.enabled = true;
+        settings.bridge.allow_anonymous = true;
+        settings.bridge.bind = bind.to_string();
+        settings
+    }
+
+    #[test]
+    fn bridge_anonymous_requires_loopback() {
+        assert!(open_bridge("127.0.0.1").validate().is_none());
+        assert!(open_bridge("0.0.0.0").validate().is_some());
+
+        let mut settings = defaults("/home/test");
+        settings.bridge.enabled = true;
+        assert!(settings.validate().is_some());
+    }
+
+    #[test]
+    fn bridge_anonymous_forbids_a_pinned_token() {
+        let mut settings = defaults("/home/test");
+        settings.bridge.enabled = true;
+        settings.bridge.allow_anonymous = true;
+        settings.bridge.auth_token = "tok".to_string();
+        settings.bridge.bind = "127.0.0.1".to_string();
+        let error = settings.validate().expect("pinned token must be rejected");
+        assert!(
+            error.contains("bridge.allow_anonymous"),
+            "validation error does not name allow_anonymous: {error}"
+        );
+
+        // Opening the bridge with no token on loopback is still fine.
+        settings.bridge.auth_token = String::new();
+        assert_eq!(settings.validate(), None);
+    }
+
+    #[test]
+    fn validate_aggregates_problems() {
+        let mut settings = defaults("/home/test");
+        settings.auto_services.base_url = "http://example.com/v1".to_string();
+        settings.feed.enabled = true;
+        settings.feed.auth_token = String::new();
+        settings.logging.level = "loud".to_string();
+        let duplicate = settings.providers.families[0].clone();
+        settings.providers.families.push(duplicate);
+        let error = settings.validate().expect("expected validation failure");
+        for want in [
+            "autoservices.base_url",
+            "feed.auth_token",
+            "logging.level",
+            "duplicate family prefix",
+        ] {
+            assert!(
+                error.contains(want),
+                "validation error missing {want:?}: {error}"
+            );
+        }
+    }
 }

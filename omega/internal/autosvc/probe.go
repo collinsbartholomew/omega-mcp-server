@@ -794,9 +794,7 @@ func (p *Prober) probeAllFull(ctx context.Context, ids []string, concurrency int
 	var overloaded atomic.Bool
 
 	for i := 0; i < concurrency; i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			for id := range jobs {
 				mr := modelResult{id: id, result: p.probeOne(ctx, id)}
 				if mr.result == ResultOverloaded {
@@ -813,7 +811,7 @@ func (p *Prober) probeAllFull(ctx context.Context, ids []string, concurrency int
 				}
 				results <- mr
 			}
-		}()
+		})
 	}
 
 	go func() {

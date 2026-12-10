@@ -83,7 +83,7 @@ func main() {
 	// /health is public; all other routes require a valid API key
 	store := auth.NewMemoryStore()
 	if envKeys := os.Getenv("OMEGA_API_KEYS"); envKeys != "" {
-		for _, k := range strings.Split(envKeys, ",") {
+		for k := range strings.SplitSeq(envKeys, ",") {
 			if k = strings.TrimSpace(k); k != "" {
 				store.Add(&auth.APIKey{Key: k, Name: "env", Scopes: []string{"read", "write"}})
 			}

@@ -439,7 +439,7 @@ func TestSanitizeSessionControlsDrainsBacklogAcrossSweeps(t *testing.T) {
 
 	addSession(t, db, "session-a")
 	const backlog = 5
-	for i := 0; i < backlog; i++ {
+	for i := range backlog {
 		addMessage(t, db, fmt.Sprintf("m%d", i), "session-a",
 			`[{"type":"text","data":{"text":"before`+`\u0000`+`after"}}]`, int64(100+i))
 	}
@@ -452,7 +452,7 @@ func TestSanitizeSessionControlsDrainsBacklogAcrossSweeps(t *testing.T) {
 	if cleaned != backlog {
 		t.Fatalf("cleaned = %d, want the whole backlog of %d", cleaned, backlog)
 	}
-	for i := 0; i < backlog; i++ {
+	for i := range backlog {
 		if got := messageParts(t, db, fmt.Sprintf("m%d", i)); strings.Contains(got, `\u0000`) {
 			t.Errorf("message m%d still poisoned: %s", i, got)
 		}

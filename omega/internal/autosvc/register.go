@@ -68,11 +68,11 @@ func registerField(arg, name string) (string, error) {
 		return "", fmt.Errorf("%q: missing %s(\"...\")", arg, name)
 	}
 	rest := arg[idx+len(name)+1:]
-	end := strings.Index(rest, ")")
-	if end < 0 {
+	value, _, ok := strings.Cut(rest, ")")
+	if !ok {
 		return "", fmt.Errorf("%q: %s(\"...\") is not closed", arg, name)
 	}
-	value := strings.TrimSpace(rest[:end])
+	value = strings.TrimSpace(value)
 	value = strings.Trim(value, `"'`)
 	return value, nil
 }

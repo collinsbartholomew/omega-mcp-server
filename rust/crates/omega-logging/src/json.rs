@@ -46,7 +46,7 @@ pub fn format_rfc3339_nano(t: SystemTime) -> Result<String, &'static str> {
     let seconds_of_day = seconds.rem_euclid(SECONDS_PER_DAY);
 
     let (year, month, day) = civil_from_days(days);
-    if year < 0 || year >= 10_000 {
+    if !(0..10_000).contains(&year) {
         return Err(TIME_YEAR_RANGE_ERROR);
     }
 

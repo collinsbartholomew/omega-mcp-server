@@ -21,6 +21,7 @@
 //!   https://sqlite.org/fileformat.html
 //!   https://sqlite.org/src/dir?name=src&ci=trunk
 
+#![allow(dead_code)] // the SQLite format surface: some constants await their reader path.
 use std::collections::BTreeMap;
 
 /// A SQLite database page size, in bytes. We only support 4096-byte pages
@@ -258,7 +259,9 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                 if val_pos + 2 > buf.len() {
                     return None;
                 }
-                values.push(Value::Integer(i16::from_be_bytes([buf[val_pos], buf[val_pos + 1]]) as i64));
+                values.push(Value::Integer(
+                    i16::from_be_bytes([buf[val_pos], buf[val_pos + 1]]) as i64,
+                ));
                 val_pos += 2;
             }
             SerialType::Int24 => {
@@ -266,7 +269,9 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                     return None;
                 }
                 values.push(Value::Integer(
-                    ((buf[val_pos] as i32) << 16 | (buf[val_pos + 1] as i32) << 8 | buf[val_pos + 2] as i32) as i64,
+                    ((buf[val_pos] as i32) << 16
+                        | (buf[val_pos + 1] as i32) << 8
+                        | buf[val_pos + 2] as i32) as i64,
                 ));
                 val_pos += 3;
             }
@@ -274,7 +279,12 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                 if val_pos + 4 > buf.len() {
                     return None;
                 }
-                values.push(Value::Integer(i32::from_be_bytes([buf[val_pos], buf[val_pos+1], buf[val_pos+2], buf[val_pos+3]]) as i64));
+                values.push(Value::Integer(i32::from_be_bytes([
+                    buf[val_pos],
+                    buf[val_pos + 1],
+                    buf[val_pos + 2],
+                    buf[val_pos + 3],
+                ]) as i64));
                 val_pos += 4;
             }
             SerialType::Int48 => {
@@ -282,7 +292,16 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                     return None;
                 }
                 values.push(Value::Integer(
-                    i64::from_be_bytes([0, 0, buf[val_pos], buf[val_pos+1], buf[val_pos+2], buf[val_pos+3], buf[val_pos+4], buf[val_pos+5]]) >> 16,
+                    i64::from_be_bytes([
+                        0,
+                        0,
+                        buf[val_pos],
+                        buf[val_pos + 1],
+                        buf[val_pos + 2],
+                        buf[val_pos + 3],
+                        buf[val_pos + 4],
+                        buf[val_pos + 5],
+                    ]) >> 16,
                 ));
                 val_pos += 6;
             }
@@ -291,8 +310,14 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                     return None;
                 }
                 values.push(Value::Integer(i64::from_be_bytes([
-                    buf[val_pos], buf[val_pos+1], buf[val_pos+2], buf[val_pos+3],
-                    buf[val_pos+4], buf[val_pos+5], buf[val_pos+6], buf[val_pos+7],
+                    buf[val_pos],
+                    buf[val_pos + 1],
+                    buf[val_pos + 2],
+                    buf[val_pos + 3],
+                    buf[val_pos + 4],
+                    buf[val_pos + 5],
+                    buf[val_pos + 6],
+                    buf[val_pos + 7],
                 ])));
                 val_pos += 8;
             }
@@ -301,8 +326,14 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                     return None;
                 }
                 values.push(Value::Real(f64::from_be_bytes([
-                    buf[val_pos], buf[val_pos+1], buf[val_pos+2], buf[val_pos+3],
-                    buf[val_pos+4], buf[val_pos+5], buf[val_pos+6], buf[val_pos+7],
+                    buf[val_pos],
+                    buf[val_pos + 1],
+                    buf[val_pos + 2],
+                    buf[val_pos + 3],
+                    buf[val_pos + 4],
+                    buf[val_pos + 5],
+                    buf[val_pos + 6],
+                    buf[val_pos + 7],
                 ])));
                 val_pos += 8;
             }
@@ -319,7 +350,9 @@ pub(crate) fn decode_record(buf: &[u8]) -> Option<(Record, usize)> {
                 if val_pos + len > buf.len() {
                     return None;
                 }
-                values.push(Value::Text(String::from_utf8_lossy(&buf[val_pos..val_pos + len]).into_owned()));
+                values.push(Value::Text(
+                    String::from_utf8_lossy(&buf[val_pos..val_pos + len]).into_owned(),
+                ));
                 val_pos += len;
             }
         }
@@ -604,7 +637,11 @@ impl TableSchema {
 /// Encode a row into a record payload for the given schema. The first column
 /// (rowid/primary key) is stored as the b-tree rowid; the remaining columns
 /// are encoded as the record.
-pub(crate) fn encode_row_for_schema(_schema: &TableSchema, _key: &str, values: &[Value]) -> Vec<u8> {
+pub(crate) fn encode_row_for_schema(
+    _schema: &TableSchema,
+    _key: &str,
+    values: &[Value],
+) -> Vec<u8> {
     let (serials, payload) = encode_row_values(values);
     encode_record(&serials, &payload)
 }
@@ -619,9 +656,15 @@ pub(crate) enum Expr {
     Column(String),
     Literal(Value),
     /// Binary comparison: `left op right`.
-    Binary { left: Box<Expr>, op: CmpOp, right: Box<Expr> },
+    Binary {
+        left: Box<Expr>,
+        op: CmpOp,
+        right: Box<Expr>,
+    },
     /// `COALESCE(SUM(LENGTH(col)), 0)` — only this shape is needed.
-    CoalesceSumLength { column: String },
+    CoalesceSumLength {
+        column: String,
+    },
     /// `COUNT(*)`.
     CountStar,
     /// `MAX(rowid)`.
@@ -702,7 +745,10 @@ impl MemTable {
     pub(crate) fn insert(&mut self, key: String, values: Vec<Value>) -> u64 {
         let rowid = self.next_rowid;
         self.next_rowid += 1;
-        let row = Row { key: key.clone(), values: values_to_map(&self.schema, &values) };
+        let row = Row {
+            key: key.clone(),
+            values: values_to_map(&self.schema, &values),
+        };
         self.rows.insert(rowid, row);
         self.key_to_rowid.insert(key, rowid);
         rowid
@@ -782,9 +828,7 @@ fn eval_expr(expr: &Expr, row: &Row) -> bool {
             let rv = eval_expr_value(right, row);
             match (lv, rv) {
                 (Some(Value::Text(a)), Some(Value::Text(b))) => cmp_op(*op, a.as_str(), b.as_str()),
-                (Some(Value::Integer(a)), Some(Value::Integer(b))) => {
-                    cmp_op_i(*op, a, b)
-                }
+                (Some(Value::Integer(a)), Some(Value::Integer(b))) => cmp_op_i(*op, a, b),
                 _ => false,
             }
         }
@@ -848,7 +892,7 @@ mod tests {
             Value::Integer(42),
             Value::Blob(vec![1, 2, 3]),
             Value::Null,
-            Value::Real(3.14),
+            Value::Real(std::f64::consts::PI),
         ];
         let (serials, payload) = encode_row_values(&values);
         let rec = encode_record(&serials, &payload);
@@ -859,16 +903,22 @@ mod tests {
     #[test]
     fn memtable_select_predicate() {
         let mut t = MemTable::new(vec!["id".into(), "session_id".into(), "parts".into()]);
-        t.insert("k1".into(), vec![
-            Value::Text("k1".into()),
-            Value::Text("s1".into()),
-            Value::Text("parts1".into()),
-        ]);
-        t.insert("k2".into(), vec![
-            Value::Text("k2".into()),
-            Value::Text("s2".into()),
-            Value::Text("parts2".into()),
-        ]);
+        t.insert(
+            "k1".into(),
+            vec![
+                Value::Text("k1".into()),
+                Value::Text("s1".into()),
+                Value::Text("parts1".into()),
+            ],
+        );
+        t.insert(
+            "k2".into(),
+            vec![
+                Value::Text("k2".into()),
+                Value::Text("s2".into()),
+                Value::Text("parts2".into()),
+            ],
+        );
         let q = SelectQuery {
             table: "messages".into(),
             columns: vec![],

@@ -155,6 +155,34 @@ fn test_replace_read_only_destination() -> io::Result<()> {
     Ok(())
 }
 
+/// The source flush runs *before* the rename, so a missing source is reported
+/// with the very same `*os.LinkError` rendering the rename produces — the
+/// caller cannot tell which of the two steps refused, and must not have to.
+#[cfg(unix)]
+#[test]
+fn test_replace_missing_source_fails_at_the_flush() {
+    let dir = match TempDir::new("missing-src-flush") {
+        Ok(dir) => dir,
+        Err(err) => panic!("tempdir: {err}"),
+    };
+    let dst = dir.join("target.json");
+    write_file(&dst, "keep").expect("write dst");
+    let src = dir.join("absent.json.new");
+
+    let err = replace(&src, &dst).expect_err("replace must fail without src");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "rename {} {}: No such file or directory (os error 2)",
+            src.display(),
+            dst.display()
+        ),
+        "the Go LinkError rendering is expected"
+    );
+    assert_eq!(fs::read_to_string(&dst).expect("read dst"), "keep");
+}
+
 /// Extra parity check for the Go error shape: a failing replace reports Go's
 /// `*os.LinkError` rendering (`rename <src> <dst>: <err>`) and leaves the
 /// destination untouched.
@@ -181,4 +209,60 @@ fn test_replace_missing_source_reports_link_error() {
         "the Go LinkError rendering is expected"
     );
     assert_eq!(fs::read_to_string(&dst).expect("read dst"), "keep");
+}
+
+/// A process that dies between writing its new image and the rename leaves
+/// the previously installed binary untouched: the update is lost, never
+/// half-applied.
+///
+/// The test re-execs the test binary with `OMEGA_FSX_CRASH_BEFORE_RENAME`
+/// set; the child then performs the first half of an update (write the new
+/// image beside the target and flush it, exactly what the updater does
+/// before it renames) and exits without renaming, as if SIGKILL had landed
+/// between the two steps. The parent then verifies the previous image is
+/// still the file at the target path.
+#[cfg(unix)]
+#[test]
+fn test_kill_between_write_and_rename_keeps_previous_binary() -> io::Result<()> {
+    use std::io::Write;
+
+    if let Ok(dir) = std::env::var("OMEGA_FSX_CRASH_DIR") {
+        // Child: stage the new image exactly as the updater does — write it,
+        // flush it — then die before the rename.
+        let staged = Path::new(&dir).join("omega-auto-services.new");
+        let mut file = fs::File::create(&staged).expect("create the staged image");
+        file.write_all(b"#!/bin/sh\necho new\n")
+            .expect("write the staged image");
+        file.sync_all().expect("sync the staged image");
+        std::process::exit(0);
+    }
+
+    let dir = TempDir::new("crash-before-rename")?;
+    let dst = dir.join("omega-auto-services");
+    write_file(&dst, "#!/bin/sh\necho old\n")?;
+
+    let status = std::process::Command::new(std::env::current_exe()?)
+        // A substring filter is enough: this is the only test whose name
+        // contains it, and the child only needs to enter the child branch.
+        .args(["kill_between_write_and_rename", "--test-threads=1"])
+        .env("OMEGA_FSX_CRASH_DIR", &dir.path)
+        .status()?;
+    assert!(status.success(), "the crashing child exited {status}");
+
+    assert_eq!(
+        fs::read_to_string(&dst)?,
+        "#!/bin/sh\necho old\n",
+        "the staged image must not be visible until the rename"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("omega-auto-services.new"))?,
+        "#!/bin/sh\necho new\n",
+        "the staged image survived the crash"
+    );
+
+    // And the update can be finished afterwards: rename in the stable staged
+    // file and the new image lands atomically.
+    replace(&dir.join("omega-auto-services.new"), &dst)?;
+    assert_eq!(fs::read_to_string(&dst)?, "#!/bin/sh\necho new\n");
+    Ok(())
 }

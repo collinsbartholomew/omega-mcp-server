@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -56,9 +57,7 @@ func (r *Registry) Register(name string, checker Checker) {
 func (r *Registry) CheckAll(ctx context.Context) HealthResult {
 	r.mu.RLock()
 	checkers := make(map[string]Checker, len(r.checkers))
-	for k, v := range r.checkers {
-		checkers[k] = v
-	}
+	maps.Copy(checkers, r.checkers)
 	r.mu.RUnlock()
 
 	dependencies := make([]Dependency, 0, len(checkers))

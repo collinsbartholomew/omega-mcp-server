@@ -56,6 +56,9 @@
 //! either. Every entry point takes the environment lookup as an argument so
 //! tests never depend on the host environment.
 
+#[cfg(test)]
+pub(crate) mod testutil;
+
 pub mod decode;
 pub mod defaults;
 pub mod duration;

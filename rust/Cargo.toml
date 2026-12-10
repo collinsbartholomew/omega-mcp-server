@@ -45,6 +45,7 @@ members = [
     "crates/omega-cmd-worker",            # cmd/worker
     "crates/omega-cmd-verify-endpoints",  # cmd/verify-endpoints
     "crates/omega-cmd-release-manifest",  # cmd/release-manifest
+    "crates/omega-cmd-updater",     # cmd/auto-services `update` command group
     "crates/omega-cmd-packager",          # cmd/packager
     "crates/omega-cmd-setup",             # cmd/setup
 ]

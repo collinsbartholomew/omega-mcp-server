@@ -10,19 +10,30 @@
 //! - `internal/updater/reexec_windows.go` → `reexec.rs` (`#[cfg(windows)]`)
 //! - `internal/updater/replace_unix.go` → `replace.rs` (`#[cfg(unix)]`)
 //! - `internal/updater/replace_windows.go` → `replace.rs` (`#[cfg(windows)]`)
+//!
+//! The HTTP transport (`manifest.go`'s `HTTPClient`, `updateTransport` and
+//! the response body caps) lives in [`http`].
 
 mod apply;
+pub mod http;
 pub mod manifest;
 mod platform;
 mod reexec;
 mod replace;
 mod sign;
 mod verify;
+mod zip;
 
 // Re-export public API with Rust-idiomatic names
-pub use apply::{MAX_ARTIFACT_SIZE, artifact_signature_name, is_binary_name};
+pub use apply::{
+    MAX_ARTIFACT_SIZE, apply, apply_with_cap, extract_binary_from_file, is_binary_name,
+    restore_previous, snapshot,
+};
 pub use manifest::require_https;
-pub use manifest::{Artifact, Manifest, Update, compare_versions, fetch_manifest};
+pub use manifest::{
+    Artifact, Manifest, Update, asset_base, check, compare_versions, fetch_manifest,
+    platform_from_archive, with_artifact_base,
+};
 pub use platform::platform_name;
 pub use reexec::reexec;
 pub use sign::{
@@ -30,7 +41,7 @@ pub use sign::{
     sign_file, verify_file, verify_signature,
 };
 pub use verify::{
-    check_sha256, fetch_bytes, resolve_artifact_url, verify_artifact,
-    verify_artifact_signature,
+    MAX_ARTIFACT_BYTES, artifact_signature_name, check_sha256, fetch_bytes, hex_encode,
+    resolve_artifact_url, verify_artifact, verify_artifact_signature,
 };
 pub type ManifestArtifact = manifest::Artifact;

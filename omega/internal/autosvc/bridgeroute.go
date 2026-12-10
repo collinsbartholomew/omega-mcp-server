@@ -315,11 +315,12 @@ func exportCredentialsUnix(cfg Config, keys map[string]string, logger *slog.Logg
 			return err
 		}
 	}
-	block := shellExportBegin + "\n"
+	var block strings.Builder
+	block.WriteString(shellExportBegin + "\n")
 	for _, name := range names {
-		block += "export " + name + "=" + shellQuote(keys[name]) + "\n"
+		block.WriteString("export " + name + "=" + shellQuote(keys[name]) + "\n")
 	}
-	block += shellExportEnd + "\n"
+	block.WriteString(shellExportEnd + "\n")
 	for _, name := range []string{".zshrc", ".bashrc", ".profile"} {
 		path := filepath.Join(home, name)
 		data, err := os.ReadFile(path)
@@ -330,7 +331,7 @@ func exportCredentialsUnix(cfg Config, keys map[string]string, logger *slog.Logg
 			return err
 		}
 		content := string(data)
-		updated := replaceDelimitedBlock(content, shellExportBegin, shellExportEnd, block)
+		updated := replaceDelimitedBlock(content, shellExportBegin, shellExportEnd, block.String())
 		if updated == content {
 			continue
 		}

@@ -70,18 +70,13 @@ pub fn format_go_duration(nanos: i64) -> String {
     let value = (nanos as i128).unsigned_abs();
     let mut body = if value < SECOND as u128 {
         // Sub-second durations print with the smallest fitting unit.
-        let precision;
-        let unit;
-        if value < MICROSECOND as u128 {
-            precision = 0;
-            unit = "ns";
+        let (precision, unit) = if value < MICROSECOND as u128 {
+            (0, "ns")
         } else if value < MILLISECOND as u128 {
-            precision = 3;
-            unit = "\u{b5}s";
+            (3, "\u{b5}s")
         } else {
-            precision = 6;
-            unit = "ms";
-        }
+            (6, "ms")
+        };
         let (whole, fraction) = format_fraction(value as u64, precision);
         if fraction.is_empty() {
             format!("{}{}", whole, unit)
@@ -329,7 +324,7 @@ mod tests {
         assert_eq!(format_go_duration(HOUR + 2 * MINUTE), "1h2m0s");
         assert_eq!(format_go_duration(30 * SECOND), "30s");
         assert_eq!(format_go_duration(2 * MINUTE), "2m0s");
-        assert_eq!(format_go_duration(1 * MINUTE), "1m0s");
+        assert_eq!(format_go_duration(MINUTE), "1m0s");
         assert_eq!(format_go_duration(59 * SECOND), "59s");
         assert_eq!(format_go_duration(SECOND + 500 * MILLISECOND), "1.5s");
         assert_eq!(

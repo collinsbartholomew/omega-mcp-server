@@ -1590,8 +1590,8 @@ func sharesModelName(askedTokens []string, candidate string) bool {
 // modelFamily is the family prefix of a model id: everything before the first
 // "/". A bare id has no family.
 func modelFamily(id string) string {
-	if slash := strings.Index(id, "/"); slash >= 0 {
-		return id[:slash]
+	if before, _, ok := strings.Cut(id, "/"); ok {
+		return before
 	}
 	return ""
 }
@@ -1613,10 +1613,7 @@ func modelTokens(id string) []string {
 
 // commonPrefixLen is the length of the shared leading run of two strings.
 func commonPrefixLen(a, b string) int {
-	limit := len(a)
-	if len(b) < limit {
-		limit = len(b)
-	}
+	limit := min(len(a), len(b))
 	for i := 0; i < limit; i++ {
 		if a[i] != b[i] {
 			return i

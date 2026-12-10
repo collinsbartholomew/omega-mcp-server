@@ -22,14 +22,19 @@ change that violates a rule below is wrong even if its tests pass.
    window the service is down is one stop+start. Measured cost: ~1-2 s.
    *Enforced by:* the Makefile `install` target and the deploy procedure in
    `docs/RELEASE-PLAYBOOK.md`.
-4. **The tool lives system-wide.** Binaries land in `/usr/bin` (or the platform
-   equivalent: `C:\Program Files\Omega` on Windows, `/usr/local/bin` on macOS).
-   A build that only installs into the invoking user's home has not shipped.
+4. **The tool lives system-wide.** The Makefile default `INSTALL_DIR` is
+   `$HOME/.local/bin` (via `PREFIX ?= $(HOME)/.local`, `BINDIR ?= $(PREFIX)/bin`,
+   Makefile:24), so an unqualified `make install` lands in the invoking user's
+   home, not `/usr/bin`. Installing to `/usr/bin` (Linux), `C:\Program Files\Omega`
+   (Windows), or `/usr/local/bin` (macOS) requires an explicit `PREFIX=/usr` (or
+   equivalent) override; a build that only installs into the invoking user's home
+   without that override has not shipped system-wide.
 5. **The binary must never run as root while managing the operator's files.**
    The unit carries `User=`/`Group=` (Linux), `UserName` (macOS LaunchDaemon),
    and the service environment (Windows), all resolved from the installing
-   operator. *Enforced by:* `unitIdentity` in `plan_linux.go`,
-   `plan_darwin.go`, `serviceEnvironment` in `plan_windows.go`.
+   operator. *Enforced by:* `unitIdentity` in `plan_linux.go:88` (Linux `User=`/`Group=`/`Environment=`),
+   the plist `EnvironmentVariables`/`UserName` in `plan_darwin.go`, and
+   `serviceEnvironment` in `plan_windows.go` (Windows).
 
 ## Implementation rules
 

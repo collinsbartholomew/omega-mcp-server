@@ -527,7 +527,8 @@ func streamGemini(w http.ResponseWriter, body io.Reader, model string) {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`
-	}) {
+	},
+	) {
 		event := map[string]any{"candidates": []any{candidate}, "modelVersion": model}
 		if usage != nil {
 			event["usageMetadata"] = map[string]any{
@@ -583,8 +584,7 @@ func streamGemini(w http.ResponseWriter, body io.Reader, model string) {
 		line, err := reader.ReadString('\n')
 		if line != "" {
 			line = strings.TrimRight(line, "\r\n")
-			if strings.HasPrefix(line, "data: ") {
-				payload := strings.TrimPrefix(line, "data: ")
+			if payload, ok := strings.CutPrefix(line, "data: "); ok {
 				if payload == "[DONE]" {
 					writeFinish()
 					return
@@ -642,8 +642,10 @@ func streamGemini(w http.ResponseWriter, body io.Reader, model string) {
 					// choices: emitting it is the only way a Gemini client ever
 					// sees usageMetadata on a streamed answer.
 					if chunk.Usage != nil && len(chunk.Choices) == 0 {
-						emit(map[string]any{"index": 0, "finishReason": geminiFinish(finishReason),
-							"content": map[string]any{"role": "model", "parts": []map[string]any{}}}, chunk.Usage)
+						emit(map[string]any{
+							"index": 0, "finishReason": geminiFinish(finishReason),
+							"content": map[string]any{"role": "model", "parts": []map[string]any{}},
+						}, chunk.Usage)
 					}
 				}
 			}

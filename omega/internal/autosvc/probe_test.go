@@ -247,14 +247,12 @@ func TestConcurrentProbesDoNotRace(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			results, _ := prober.probeAll(context.Background(), []string{"a", "b", "c", "d"}, 4)
 			if len(results) != 4 {
 				t.Errorf("results = %d", len(results))
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

@@ -226,6 +226,9 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
 /// generator through advapi32 on Windows (the system's crypto provider, no
 /// external crate).
 fn fill_random(buf: &mut [u8]) -> io::Result<()> {
+    // Each platform block ends in `return`: the sibling cfg blocks make a
+    // shared tail expression impossible.
+    #[allow(clippy::needless_return)]
     #[cfg(unix)]
     {
         let mut file = fs::File::open("/dev/urandom")?;
@@ -237,8 +240,7 @@ fn fill_random(buf: &mut [u8]) -> io::Result<()> {
         extern "system" {
             fn RtlGenRandom(handle: *mut core::ffi::c_void, len: u32) -> u8;
         }
-        let ok =
-            unsafe { RtlGenRandom(buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len() as u32) };
+        let ok = unsafe { RtlGenRandom(buf.as_mut_ptr().cast(), buf.len() as u32) };
         if ok == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -266,7 +268,7 @@ fn base64_encode(data: &[u8]) -> String {
             bits |= (*byte as u32) << (16 - i * 8);
         }
         for i in 0..4 {
-            if i >= chunk.len() + 1 {
+            if i > chunk.len() {
                 out.push('=');
                 continue;
             }

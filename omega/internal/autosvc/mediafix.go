@@ -117,7 +117,7 @@ func stripMediaFromParts(partsJSON string, keep int) (string, int, bool) {
 	}
 
 	hadMedia := len(refs) > 0
-	toStrip := refs
+	var toStrip []imageRef
 	if keep >= 0 && len(refs) > keep {
 		toStrip = refs[:len(refs)-keep]
 	} else {
@@ -542,7 +542,7 @@ func walkHomeRotating(home string, deadline time.Time, add func(string)) {
 		return
 	}
 	start := int(crushDBWalkRotation.Add(1)-1) % len(entries)
-	for i := 0; i < len(entries); i++ {
+	for i := range len(entries) {
 		if time.Now().After(deadline) {
 			return
 		}

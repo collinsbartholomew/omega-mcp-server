@@ -96,10 +96,7 @@ fn sanitize_one_call(call: &mut JsonValue) -> bool {
     {
         Some(index) => index,
         None => {
-            function_fields.push((
-                "arguments".to_string(),
-                JsonValue::String("{}".to_string()),
-            ));
+            function_fields.push(("arguments".to_string(), JsonValue::String("{}".to_string())));
             call_fields[function_index].1 = function;
             return true;
         }
@@ -184,7 +181,10 @@ mod tests {
             "{got}"
         );
         // Everything else is untouched.
-        assert!(got.contains(r#""id":"c1","type":"function","function":{"name":"f""#), "{got}");
+        assert!(
+            got.contains(r#""id":"c1","type":"function","function":{"name":"f""#),
+            "{got}"
+        );
     }
 
     // The empty JSON string: r#"..."# holding the two bytes a quoted empty has.

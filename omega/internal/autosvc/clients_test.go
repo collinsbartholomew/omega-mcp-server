@@ -95,10 +95,12 @@ func TestWriteCodexConfigMergesAndIsIdempotent(t *testing.T) {
 			t.Errorf("codex config missing %q:\n%s", want, got)
 		}
 	}
-	for _, unwanted := range []string{"https://integrate.api.nvidia.com", "bridge-secret-token", "nvapi-a",
+	for _, unwanted := range []string{
+		"https://integrate.api.nvidia.com", "bridge-secret-token", "nvapi-a",
 		// No account key and no subprocess: the client just connects like any
 		// other provider, with the variable carrying the one credential.
-		"args = [", "command = \"/home"} {
+		"args = [", "command = \"/home",
+	} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("codex config must not contain %q:\n%s", unwanted, got)
 		}

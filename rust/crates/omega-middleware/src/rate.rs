@@ -182,8 +182,10 @@ mod tests {
     #[test]
     fn allows_requests_within_burst() {
         let mw = RateLimiter::new(empty_handler(), 10, 5, Duration::from_secs(60), 1000);
-        let mut req = Request::default();
-        req.remote_addr = "10.0.0.1:54321".to_string();
+        let req = Request {
+            remote_addr: "10.0.0.1:54321".to_string(),
+            ..Request::default()
+        };
         for _ in 0..5 {
             let mut r = Recorder::new();
             mw.serve(&req, &mut r);
@@ -195,8 +197,10 @@ mod tests {
     #[test]
     fn rejects_beyond_burst() {
         let mw = RateLimiter::new(empty_handler(), 1, 1, Duration::from_secs(60), 1000);
-        let mut req = Request::default();
-        req.remote_addr = "10.0.0.2:54321".to_string();
+        let req = Request {
+            remote_addr: "10.0.0.2:54321".to_string(),
+            ..Request::default()
+        };
         let mut r1 = Recorder::new();
         mw.serve(&req, &mut r1);
         assert_eq!(r1.code(), 200);
@@ -212,14 +216,18 @@ mod tests {
         let mw = RateLimiter::new(empty_handler(), 100, 200, Duration::from_secs(60), 3);
         for i in 0..3 {
             let mut r = Recorder::new();
-            let mut req = Request::default();
-            req.remote_addr = format!("10.0.0.{}:54321", i + 1);
+            let req = Request {
+                remote_addr: format!("10.0.0.{}:54321", i + 1),
+                ..Request::default()
+            };
             mw.serve(&req, &mut r);
             assert_eq!(r.code(), 200, "client {i}");
         }
         // The 4th distinct client hits the cap.
-        let mut req = Request::default();
-        req.remote_addr = "10.0.0.4:54321".to_string();
+        let req = Request {
+            remote_addr: "10.0.0.4:54321".to_string(),
+            ..Request::default()
+        };
         let mut r = Recorder::new();
         mw.serve(&req, &mut r);
         assert_eq!(r.code(), 503);

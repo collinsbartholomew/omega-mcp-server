@@ -5,10 +5,11 @@
 //! ## Go files to port
 //! - `internal/metrics/metrics.go`
 
-use std::sync::RwLock;
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 
 /// Internal state protected by a single RwLock.
+#[derive(Default)]
 struct Inner {
     requests_total: BTreeMap<String, i64>,
     request_duration: BTreeMap<String, Vec<f64>>,
@@ -25,31 +26,34 @@ pub struct Metrics {
     inner: RwLock<Inner>,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Metrics {
+            inner: RwLock::new(Inner::default()),
+        }
+    }
+}
+
 impl Metrics {
     /// Creates a new metrics collector.
     pub fn new() -> Self {
-        Metrics {
-            inner: RwLock::new(Inner {
-                requests_total: BTreeMap::new(),
-                request_duration: BTreeMap::new(),
-                key_successes: BTreeMap::new(),
-                key_failures: BTreeMap::new(),
-                key_rate_limited: BTreeMap::new(),
-                jobs_total: 0,
-                jobs_failed: 0,
-                jobs_completed: 0,
-            }),
-        }
+        Self::default()
     }
 
     /// Record an HTTP request metric.
-    pub fn record_request(&self, method: &str, path: &str, status_code: i32, duration: std::time::Duration) {
+    pub fn record_request(
+        &self,
+        method: &str,
+        path: &str,
+        status_code: i32,
+        duration: std::time::Duration,
+    ) {
         let mut g = self.inner.write().unwrap();
         let key = format!("{}|{}|{}", method, path, status_text(status_code));
         *g.requests_total.entry(key).or_insert(0) += 1;
 
         let dur_key = format!("{}|{}", method, path);
-        let durs = g.request_duration.entry(dur_key).or_insert_with(Vec::new);
+        let durs = g.request_duration.entry(dur_key).or_default();
         durs.push(duration.as_secs_f64());
         if durs.len() > 1000 {
             durs.drain(..durs.len() - 1000);
@@ -98,13 +102,16 @@ impl Metrics {
         keys.sort();
         for key in &keys {
             let parts: Vec<&str> = key.split('|').collect();
-            let method = parts.get(0).copied().unwrap_or(&"").to_string();
-            let path = parts.get(1).copied().unwrap_or(&"").to_string();
-            let status = parts.get(2).copied().unwrap_or(&"").to_string();
+            let method = parts.first().copied().unwrap_or("").to_string();
+            let path = parts.get(1).copied().unwrap_or("").to_string();
+            let status = parts.get(2).copied().unwrap_or("").to_string();
             let value = *g.requests_total.get(*key).unwrap_or(&0) as f64;
             out.push(format!(
                 "omega_requests_total{{method=\"{}\",path=\"{}\",status=\"{}\"}} {}",
-                method, path, status, format_float(value)
+                method,
+                path,
+                status,
+                format_float(value)
             ));
         }
 
@@ -122,27 +129,39 @@ impl Metrics {
             let sum: f64 = durs.iter().sum();
             let avg = sum / durs.len() as f64;
             let parts: Vec<&str> = key.split('|').collect();
-            let method = parts.get(0).unwrap_or(&&&"").to_string();
-            let path = parts.get(1).unwrap_or(&&&"").to_string();
+            let method = parts.first().copied().unwrap_or("").to_string();
+            let path = parts.get(1).copied().unwrap_or("").to_string();
 
             out.push(format!(
                 "omega_request_duration_seconds_avg{{method=\"{}\",path=\"{}\"}} {}",
-                method, path, format_float(avg)
+                method,
+                path,
+                format_float(avg)
             ));
             out.push(format!(
                 "omega_request_duration_seconds_count{{method=\"{}\",path=\"{}\"}} {}",
-                method, path, format_float(durs.len() as f64)
+                method,
+                path,
+                format_float(durs.len() as f64)
             ));
         }
 
         // --- Key success/fail/rate-limited (sorted by key) ---
         write_labeled_key_section(&mut out, "omega_key_successes_total", &g.key_successes);
         write_labeled_key_section(&mut out, "omega_key_failures_total", &g.key_failures);
-        write_labeled_key_section(&mut out, "omega_key_rate_limited_total", &g.key_rate_limited);
+        write_labeled_key_section(
+            &mut out,
+            "omega_key_rate_limited_total",
+            &g.key_rate_limited,
+        );
 
         // --- Job metrics ---
         write_unlabeled_metric(&mut out, "omega_jobs_total", g.jobs_total as f64);
-        write_unlabeled_metric(&mut out, "omega_jobs_completed_total", g.jobs_completed as f64);
+        write_unlabeled_metric(
+            &mut out,
+            "omega_jobs_completed_total",
+            g.jobs_completed as f64,
+        );
         write_unlabeled_metric(&mut out, "omega_jobs_failed_total", g.jobs_failed as f64);
 
         out.join("\n")
@@ -176,13 +195,17 @@ fn write_labeled_key_section(out: &mut Vec<String>, name: &str, map: &BTreeMap<S
     keys.sort();
     for key in &keys {
         let parts: Vec<&str> = key.split('|').collect();
-        let method = parts.get(0).copied().unwrap_or(&"").to_string();
-        let path = parts.get(1).copied().unwrap_or(&"").to_string();
-        let status = parts.get(2).copied().unwrap_or(&"").to_string();
+        let method = parts.first().copied().unwrap_or("").to_string();
+        let path = parts.get(1).copied().unwrap_or("").to_string();
+        let status = parts.get(2).copied().unwrap_or("").to_string();
         let value = *map.get(*key).unwrap_or(&0) as f64;
         out.push(format!(
             "{}{{method=\"{}\",path=\"{}\",status=\"{}\"}} {}",
-            name, method, path, status, format_float(value)
+            name,
+            method,
+            path,
+            status,
+            format_float(value)
         ));
     }
 }
@@ -211,7 +234,16 @@ fn format_float(v: f64) -> String {
         let scaled = (v * 1000.0).abs() as i64;
         let signed = if v < 0.0 { "-" } else { "" };
         // Format the scaled integer, ensuring at least one digit
-        let scaled_str = if scaled == 0 { "0".to_string() } else { format!("{}", scaled) };
-        format!("{}{}{}e-3", signed, scaled_str, if scaled == 0 { "0" } else { "" })
+        let scaled_str = if scaled == 0 {
+            "0".to_string()
+        } else {
+            format!("{}", scaled)
+        };
+        format!(
+            "{}{}{}e-3",
+            signed,
+            scaled_str,
+            if scaled == 0 { "0" } else { "" }
+        )
     }
 }

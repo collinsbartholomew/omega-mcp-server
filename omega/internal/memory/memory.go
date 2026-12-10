@@ -256,8 +256,7 @@ func nextID(doc ledgerDoc, section string) string {
 	prefix := sectionPrefixes[section]
 	max := 0
 	for _, line := range doc.sections[section] {
-		fields := strings.Fields(strings.TrimSpace(line))
-		for _, f := range fields {
+		for f := range strings.FieldsSeq(line) {
 			f = strings.TrimPrefix(f, "- ")
 			if strings.HasPrefix(f, prefix) {
 				n, err := strconv.Atoi(strings.TrimPrefix(f, prefix))
@@ -281,10 +280,7 @@ func (s *Store) enforceLedgerCap(doc ledgerDoc) ledgerDoc {
 		return doc
 	}
 	entries := doc.sections[SectionCheckpoint]
-	keepRecent := len(entries)
-	if keepRecent > 3 {
-		keepRecent = 3
-	}
+	keepRecent := min(len(entries), 3)
 	name := fmt.Sprintf("LEDGER-%s-%d.md", s.session, len(entries)+1)
 	archivePath := filepath.Join(s.base, "summaries", name)
 	_ = atomicWrite(archivePath, []byte(s.redact(s.renderLedger(doc))), 0o600)
@@ -622,8 +618,8 @@ func (s *Store) DigestLocked(doc ledgerDoc) string {
 }
 
 func firstLine(s string) string {
-	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-		return strings.TrimSpace(s[:idx])
+	if before, _, ok := strings.Cut(s, "\n"); ok {
+		return strings.TrimSpace(before)
 	}
 	return strings.TrimSpace(s)
 }

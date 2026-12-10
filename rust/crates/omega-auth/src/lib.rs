@@ -8,10 +8,13 @@
 //!
 //! Dependency-free: SHA-256 is implemented by hand in [`digest`] and
 //! constant-time comparison in [`compare`]. The key index is in [`store`],
-//! credential extraction in [`credentials`], and the `RequireAPIKey` /
-//! `RequireScope` middleware in [`middleware`]. The per-family key resolution
-//! rules (the nine rules, keys file, shell rc) live in [`env`] and reuse
-//! `omega-settings` family definitions.
+//! credential extraction in [`credentials`]. The per-family key resolution
+//! rules (the nine rules, keys file, shell rc) live in [`env`] — a port of
+//! `omega/internal/autosvc/env.go`, not of `internal/auth/auth.go` — and reuse
+//! `omega-settings` family definitions. There is no middleware module here:
+//! the `RequireAPIKey` / `RequireScope` handlers are not ported yet and will
+//! land with the server plumbing milestone (`omega-middleware` is the
+//! hand-rolled handler stand-in, not the key-auth middleware).
 
 pub mod compare;
 pub mod credentials;

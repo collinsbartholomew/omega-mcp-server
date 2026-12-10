@@ -696,10 +696,10 @@ fn apply_env_rest(settings: &mut Settings, lookup: &dyn Fn(&str) -> String) -> R
 ///
 /// Ported from `omega/internal/settings/env.go` (`looseInt`).
 pub fn loose_int(field: &mut i64, lookup: &dyn Fn(&str) -> String, name: &str) {
-    if let Some(raw) = raw_value(lookup, name) {
-        if let Ok(value) = raw.parse::<i64>() {
-            *field = value;
-        }
+    if let Some(raw) = raw_value(lookup, name)
+        && let Ok(value) = raw.parse::<i64>()
+    {
+        *field = value;
     }
 }
 
@@ -707,10 +707,10 @@ pub fn loose_int(field: &mut i64, lookup: &dyn Fn(&str) -> String, name: &str) {
 ///
 /// Ported from `omega/internal/settings/env.go` (`looseInt32`).
 pub fn loose_int32(field: &mut i64, lookup: &dyn Fn(&str) -> String, name: &str) {
-    if let Some(raw) = raw_value(lookup, name) {
-        if let Ok(value) = raw.parse::<i64>() {
-            *field = value;
-        }
+    if let Some(raw) = raw_value(lookup, name)
+        && let Ok(value) = raw.parse::<i64>()
+    {
+        *field = value;
     }
 }
 
@@ -718,10 +718,10 @@ pub fn loose_int32(field: &mut i64, lookup: &dyn Fn(&str) -> String, name: &str)
 ///
 /// Ported from `omega/internal/settings/env.go` (`looseBool`).
 pub fn loose_bool(field: &mut bool, lookup: &dyn Fn(&str) -> String, name: &str) {
-    if let Some(raw) = raw_value(lookup, name) {
-        if let Some(value) = parse_bool(&raw) {
-            *field = value;
-        }
+    if let Some(raw) = raw_value(lookup, name)
+        && let Some(value) = parse_bool(&raw)
+    {
+        *field = value;
     }
 }
 

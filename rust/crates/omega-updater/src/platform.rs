@@ -6,14 +6,10 @@
 
 use std::sync::LazyLock;
 
-/// Maps Rust's OS constant to Go's runtime.GOOS
+/// Maps Rust's OS constant to Go's runtime.GOOS. Every spelling Rust and
+/// Go share passes through untouched, so the mapping is the identity.
 fn to_goos(os: &str) -> &str {
-    match os {
-        "linux" => "linux",
-        "darwin" => "darwin",
-        "windows" => "windows",
-        _ => os,
-    }
+    os
 }
 
 /// Maps Rust's ARCH constant to Go's runtime.GOARCH

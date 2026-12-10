@@ -8,7 +8,7 @@
 //! version without the full HTTP server, database pool, and auth middleware
 //! that the Go version has.
 
-use omega_jobs::{Job, InMemoryOrchestrator, WorkerPool, GenerationResult};
+use omega_jobs::{GenerationResult, InMemoryOrchestrator, Job, WorkerPool};
 use std::sync::Arc;
 
 fn main() {

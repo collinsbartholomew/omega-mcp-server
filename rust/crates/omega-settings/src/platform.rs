@@ -63,7 +63,7 @@ pub fn default_goose_providers_dir(home: &str) -> String {
 }
 
 /// Reads an environment variable, treating an empty value as unset.
-
+///
 /// Returns the trimmed value when it is set, or `None`.
 fn non_empty(value: String) -> Option<String> {
     let trimmed = value.trim().to_string();

@@ -106,7 +106,10 @@ pub fn resolve_binary(name: &str) -> io::Result<Vec<u8>> {
     // Fallback: read from the same directory as the executable
     let exe = env::current_exe()?;
     let sibling_dir = exe.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "executable has no parent directory")
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "executable has no parent directory",
+        )
     })?;
     let target = sibling_dir.join(name);
     fs::read(&target)
@@ -150,7 +153,7 @@ pub fn install_dir(override_path: &str) -> String {
 pub fn write_binaries(dir: &str, log: Option<&dyn Fn(&str)>) -> io::Result<()> {
     fs::create_dir_all(dir)?;
 
-    let mut names: Vec<&str> = BINARIES.iter().copied().collect();
+    let mut names: Vec<&str> = BINARIES.to_vec();
     names.sort();
 
     for name in names {
@@ -172,18 +175,19 @@ pub fn write_binaries(dir: &str, log: Option<&dyn Fn(&str)>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn test_plan_covers_everything_an_install_needs() {
         let steps = plan("C:\\Program Files\\Omega");
         let binary_count = steps.iter().filter(|s| s.binary.is_some()).count();
-        assert_eq!(binary_count, BINARIES.len(), "plan should install all binaries");
+        assert_eq!(
+            binary_count,
+            BINARIES.len(),
+            "plan should install all binaries"
+        );
 
-        let seen: std::collections::HashSet<&str> = steps
-            .iter()
-            .map(|s| s.description.as_str())
-            .collect();
+        let seen: std::collections::HashSet<&str> =
+            steps.iter().map(|s| s.description.as_str()).collect();
 
         for want in [
             "register the Windows service",
@@ -191,10 +195,7 @@ mod tests {
             "register the model-sync scheduled task",
             "record the install in Add/Remove Programs",
         ] {
-            assert!(
-                seen.contains(want),
-                "the plan is missing {want}"
-            );
+            assert!(seen.contains(want), "the plan is missing {want}");
         }
     }
 

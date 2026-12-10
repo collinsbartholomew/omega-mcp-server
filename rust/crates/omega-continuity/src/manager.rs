@@ -82,9 +82,9 @@ impl Manager {
         self.ready()?;
         let mut guard = self.store.lock().unwrap();
         let store = guard.as_mut().expect("ready checked the store");
-        let mut reference = store
-            .character(character_id)?
-            .ok_or_else(|| StoreError::new(format!("character reference {character_id} not found")))?;
+        let mut reference = store.character(character_id)?.ok_or_else(|| {
+            StoreError::new(format!("character reference {character_id} not found"))
+        })?;
         reference.locked = true;
         store.put_character(&reference)
     }
@@ -92,7 +92,11 @@ impl Manager {
     /// CheckContinuity compares the two shots' scene specs and records the
     /// check. The Go method never failed the check itself: a missing spec
     /// became an issue, and only a database failure was an error.
-    pub fn check_continuity(&self, shot_id: &str, next_shot_id: &str) -> Result<ContinuityCheckResult, StoreError> {
+    pub fn check_continuity(
+        &self,
+        shot_id: &str,
+        next_shot_id: &str,
+    ) -> Result<ContinuityCheckResult, StoreError> {
         self.ready()?;
         let mut guard = self.store.lock().unwrap();
         let store = guard.as_mut().expect("ready checked the store");
@@ -134,14 +138,14 @@ impl Manager {
                 None
             }
         };
-        if let (Some(current), Some(next)) = (current, next) {
-            if current.end_state != next.start_state {
-                result.consistent = false;
-                result.issues.push(format!(
-                    "continuity mismatch: shot {} end state ({}) != shot {} start state ({})",
-                    shot_id, current.end_state, next_shot_id, next.start_state
-                ));
-            }
+        if let (Some(current), Some(next)) = (current, next)
+            && current.end_state != next.start_state
+        {
+            result.consistent = false;
+            result.issues.push(format!(
+                "continuity mismatch: shot {} end state ({}) != shot {} start state ({})",
+                shot_id, current.end_state, next_shot_id, next.start_state
+            ));
         }
         store.put_check(&ContinuityCheck {
             id: next_check_id(),
@@ -163,9 +167,9 @@ impl Manager {
         self.ready()?;
         let mut guard = self.store.lock().unwrap();
         let store = guard.as_mut().expect("ready checked the store");
-        store
-            .scene(shot_id)?
-            .ok_or_else(|| StoreError::new(format!("scene specification for shot {shot_id} not found")))
+        store.scene(shot_id)?.ok_or_else(|| {
+            StoreError::new(format!("scene specification for shot {shot_id} not found"))
+        })
     }
 
     /// CreateSceneSpec inserts one.
@@ -290,7 +294,11 @@ mod tests {
         let result = m.check_continuity("a", "b").expect("check");
         assert!(!result.consistent);
         assert_eq!(result.issues.len(), 1);
-        assert!(result.issues[0].contains("door open"), "{:?}", result.issues);
+        assert!(
+            result.issues[0].contains("door open"),
+            "{:?}",
+            result.issues
+        );
     }
 
     #[test]

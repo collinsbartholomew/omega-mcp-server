@@ -54,7 +54,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -194,13 +194,13 @@ impl Job {
 pub trait JobStore: Send + Sync {
     /// Insert a new job. Returns the inserted job.
     fn insert_job(&self, job: &Job) -> Result<Job, String>;
-    
+
     /// Get a job by ID.
     fn get_job(&self, job_id: &str) -> Result<Option<Job>, String>;
-    
+
     /// Update a job's status and timestamps.
     fn update_job(&self, job: &Job) -> Result<(), String>;
-    
+
     /// Update just the error field for a failed job.
     fn clear_error(&self, job_id: &str) -> Result<(), String>;
 }
@@ -224,22 +224,22 @@ impl JobStore for InMemoryJobStore {
         let mut store = self.inner.lock().unwrap();
         // Idempotency check - if key exists, return existing job
         if let Some(key) = &job.idempotency_key {
-            for (_id, existing) in store.iter() {
-                if let Some(existing_key) = &existing.idempotency_key {
-                    if existing_key == key {
-                        return Ok(existing.clone());
-                    }
+            for existing in store.values() {
+                if let Some(existing_key) = &existing.idempotency_key
+                    && existing_key == key
+                {
+                    return Ok(existing.clone());
                 }
             }
         }
         store.insert(job.id.clone(), job.clone());
         Ok(job.clone())
     }
-    
+
     fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
         Ok(self.inner.lock().unwrap().get(job_id).cloned())
     }
-    
+
     fn update_job(&self, job: &Job) -> Result<(), String> {
         let mut store = self.inner.lock().unwrap();
         if let Some(existing) = store.get_mut(&job.id) {
@@ -247,7 +247,7 @@ impl JobStore for InMemoryJobStore {
         }
         Ok(())
     }
-    
+
     fn clear_error(&self, job_id: &str) -> Result<(), String> {
         if let Some(job) = self.inner.lock().unwrap().get_mut(job_id) {
             job.error = None;
@@ -260,7 +260,7 @@ impl JobStore for InMemoryJobStore {
 pub trait Provider: Send + Sync {
     type Output;
     type Error;
-    
+
     fn name(&self) -> &str;
     /// Generate content from the request.
     fn generate(&self, req: &GenerationRequest) -> Result<Self::Output, Self::Error>;
@@ -293,12 +293,11 @@ impl InMemoryOrchestrator {
     /// job rather than creating a second one.
     pub fn submit(&self, job: Job) -> Result<Job, String> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(key) = &job.idempotency_key {
-            if let Some(existing_id) = inner.idempotency.get(key) {
-                if let Some(found) = inner.jobs.get(existing_id) {
-                    return Ok(found.clone());
-                }
-            }
+        if let Some(key) = &job.idempotency_key
+            && let Some(existing_id) = inner.idempotency.get(key)
+            && let Some(found) = inner.jobs.get(existing_id)
+        {
+            return Ok(found.clone());
         }
         let id = job.id.clone();
         if let Some(key) = job.idempotency_key.clone() {
@@ -342,7 +341,7 @@ impl InMemoryOrchestrator {
             .jobs
             .get_mut(&job_id)
             .ok_or_else(|| format!("job {job_id} not found"))?;
-        
+
         if job.status != JobStatus::Failed {
             return Err("only failed jobs can be retried".to_string());
         }
@@ -380,7 +379,7 @@ impl InMemoryOrchestrator {
     /// Every job, for the status surface.
     pub fn list(&self) -> Vec<Job> {
         let mut jobs: Vec<Job> = self.inner.lock().unwrap().jobs.values().cloned().collect();
-        jobs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        jobs.sort_by_key(|a| a.created_at);
         jobs
     }
 
@@ -391,7 +390,7 @@ impl InMemoryOrchestrator {
             .jobs
             .iter()
             .filter(|(_, job)| {
-                job.is_terminal() && job.completed_at.map_or(true, |t| t < before_unix)
+                job.is_terminal() && job.completed_at.is_none_or(|t| t < before_unix)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -441,7 +440,7 @@ impl WorkerPool {
                     let Ok(mut job) = job else {
                         return;
                     };
-                    
+
                     // Transition: Pending -> Running
                     job.status = JobStatus::Running;
                     let now = now_unix();
@@ -451,7 +450,7 @@ impl WorkerPool {
                     // Find processor and execute
                     let model_id = job.model_id.clone();
                     let processor_result = orchestrator.find_processor(&model_id);
-                    
+
                     let result = match processor_result {
                         Some(processor) => {
                             match processor(&job) {
@@ -486,7 +485,7 @@ impl WorkerPool {
                     let completed_at = now_unix();
                     job.completed_at = Some(completed_at);
                     job.updated_at = completed_at;
-                    
+
                     let _ = orchestrator.submit(job);
                 }
             }));
@@ -597,7 +596,10 @@ mod tests {
         let o = InMemoryOrchestrator::new();
         o.submit(Job::new("j1", "m")).expect("submit");
         o.cancel("j1").expect("cancel");
-        assert_eq!(o.get_status("j1").expect("read").status, JobStatus::Cancelled);
+        assert_eq!(
+            o.get_status("j1").expect("read").status,
+            JobStatus::Cancelled
+        );
         let mut failed = o.get_status("j1").expect("read");
         failed.status = JobStatus::Failed;
         o.submit(failed).expect("update");
@@ -630,19 +632,19 @@ mod tests {
         assert!(!job.is_terminal());
         job.status = JobStatus::Completed;
         assert!(job.is_terminal());
-        
+
         job.status = JobStatus::Failed;
         assert!(job.is_terminal());
-        
+
         job.status = JobStatus::Cancelled;
         assert!(job.is_terminal());
-        
+
         job.status = JobStatus::Running;
         assert!(!job.is_terminal());
-        
+
         job.status = JobStatus::Queued;
         assert!(!job.is_terminal());
-        
+
         job.status = JobStatus::Pending;
         assert!(!job.is_terminal());
     }
@@ -652,13 +654,13 @@ mod tests {
         let o = InMemoryOrchestrator::new();
         let job = Job::new("j1", "m");
         o.submit(job).expect("submit");
-        
+
         // Mark as completed with old timestamp
         let mut completed = o.get_status("j1").expect("read");
         completed.status = JobStatus::Completed;
         completed.completed_at = Some(now_unix() - 1000);
         o.submit(completed).expect("update");
-        
+
         // Reap jobs older than now
         let removed = o.reap_completed(now_unix());
         assert_eq!(removed, 1);
@@ -668,7 +670,7 @@ mod tests {
     #[test]
     fn processor_can_be_registered_and_called() {
         let orchestrator = InMemoryOrchestrator::new();
-        
+
         // Register a processor for jobs with model_id starting with "test"
         let processor = Arc::new(|job: &Job| -> Result<GenerationResult, String> {
             Ok(GenerationResult {
@@ -679,12 +681,13 @@ mod tests {
             })
         });
         orchestrator.register_processor("test", processor);
-        
+
         let pool = WorkerPool::start(1, orchestrator.clone());
-        pool.submit(Job::new("test-job", "test-model")).expect("submit");
+        pool.submit(Job::new("test-job", "test-model"))
+            .expect("submit");
         std::thread::sleep(Duration::from_millis(100));
         pool.join();
-        
+
         let job = orchestrator.get_status("test-job").expect("read");
         assert_eq!(job.status, JobStatus::Completed);
     }

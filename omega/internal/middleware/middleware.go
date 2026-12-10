@@ -85,7 +85,7 @@ var trustedProxies = func() []*net.IPNet {
 		nets = append(nets, n)
 	}
 	if env := os.Getenv("OMEGA_TRUSTED_PROXIES"); env != "" {
-		for _, cidr := range strings.Split(env, ",") {
+		for cidr := range strings.SplitSeq(env, ",") {
 			if _, n, err := net.ParseCIDR(strings.TrimSpace(cidr)); err == nil {
 				nets = append(nets, n)
 			}

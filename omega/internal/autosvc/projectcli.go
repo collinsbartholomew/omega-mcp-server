@@ -60,7 +60,7 @@ func runProjectCommand(args []string, cfg Config, logger *slog.Logger) int {
 		projects := findAgentProjects(roots)
 		for _, project := range projects {
 			agents := detectAgents(project)
-			status := "config missing"
+			var status string
 			if _, err := os.Stat(ProjectConfigPath(project)); err == nil {
 				status = "config present"
 			} else {

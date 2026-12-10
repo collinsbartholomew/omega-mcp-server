@@ -19,8 +19,7 @@ func readKeyFile(path, varName string) (string, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.HasPrefix(line, "export") {
-			rest := strings.TrimPrefix(line, "export")
+		if rest, ok := strings.CutPrefix(line, "export"); ok {
 			if rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
 				line = strings.TrimSpace(rest)
 			}

@@ -22,8 +22,9 @@
 //! `CREATE TABLE` parsing; any migration-only constructs that don't parse are
 //! skipped.
 
-use crate::store::{Database, Predicate};
+#![allow(dead_code)] // the migration parser surface.
 use crate::format::Value;
+use crate::store::Database;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -65,11 +66,7 @@ pub(crate) fn read_migration_files(dir: &Path) -> io::Result<Vec<MigrationFile>>
         let content = fs::read_to_string(&path)?;
         // Extract version: prefix before first underscore, or whole stem
         let stem = name.trim_end_matches(".sql");
-        let version = stem
-            .split('_')
-            .next()
-            .unwrap_or(stem)
-            .to_string();
+        let version = stem.split('_').next().unwrap_or(stem).to_string();
 
         files.push(MigrationFile {
             version,
@@ -90,7 +87,7 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     let mut current = String::new();
     let mut chars = sql.chars().peekable();
     let mut in_dollar = false;
-    let mut dollar_tag: Option<String> = None;
+    let mut _dollar_tag: Option<String> = None;
     let mut line_comment = false;
 
     while let Some(&ch) = chars.peek() {
@@ -117,7 +114,7 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
                 // Very simplified: if we see $$, end the dollar quote
                 if tag.ends_with("$$") {
                     in_dollar = false;
-                    dollar_tag = None;
+                    _dollar_tag = None;
                 }
             }
             continue;
@@ -132,7 +129,7 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
             continue;
         }
 
-        if ch == '-' && chars.peek().map_or(false, |&c| c == '-') {
+        if ch == '-' && chars.peek().is_some_and(|&c| c == '-') {
             current.push(ch);
             chars.next();
             if let Some(&c2) = chars.peek() {
@@ -223,16 +220,22 @@ fn parse_create_table_columns(stmt: &str) -> Option<(Vec<String>, Option<String>
 
     for ch in inner.chars() {
         match ch {
-            '(' => { depth += 1; current.push(ch); }
-            ')' => { depth -= 1; current.push(ch); }
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
             ',' if depth == 0 => {
                 let col_def = current.trim();
-                if !col_def.is_empty() {
-                    if let Some((name, is_pk)) = parse_column_def(col_def) {
-                        columns.push(name.clone());
-                        if is_pk {
-                            primary_key = Some(name);
-                        }
+                if !col_def.is_empty()
+                    && let Some((name, is_pk)) = parse_column_def(col_def)
+                {
+                    columns.push(name.clone());
+                    if is_pk {
+                        primary_key = Some(name);
                     }
                 }
                 current.clear();
@@ -243,12 +246,12 @@ fn parse_create_table_columns(stmt: &str) -> Option<(Vec<String>, Option<String>
 
     // Last column definition
     let col_def = current.trim();
-    if !col_def.is_empty() {
-        if let Some((name, is_pk)) = parse_column_def(col_def) {
-            columns.push(name.clone());
-            if is_pk {
-                primary_key = Some(name);
-            }
+    if !col_def.is_empty()
+        && let Some((name, is_pk)) = parse_column_def(col_def)
+    {
+        columns.push(name.clone());
+        if is_pk {
+            primary_key = Some(name);
         }
     }
 
@@ -305,10 +308,7 @@ fn apply_create_table(db: &mut Database, stmt: &str) -> io::Result<()> {
 /// Creates the `schema_migrations` table if needed, reads migration files from
 /// `migrations_dir`, and applies any not yet recorded. Only `CREATE TABLE`
 /// statements are executed; all other statement types are skipped.
-pub(crate) fn run_migrations(
-    db: &mut Database,
-    migrations_dir: &Path,
-) -> io::Result<()> {
+pub(crate) fn run_migrations(db: &mut Database, migrations_dir: &Path) -> io::Result<()> {
     // Ensure schema_migrations table exists
     db.create_table(
         "schema_migrations",
@@ -393,7 +393,8 @@ mod tests {
 
     #[test]
     fn split_sql_statements_ignores_semicolons_in_comments() {
-        let sql = "CREATE TABLE foo (id TEXT); -- comment with ; inside\nCREATE TABLE bar (name TEXT);";
+        let sql =
+            "CREATE TABLE foo (id TEXT); -- comment with ; inside\nCREATE TABLE bar (name TEXT);";
         let stmts = split_sql_statements(sql);
         assert_eq!(stmts.len(), 2);
     }

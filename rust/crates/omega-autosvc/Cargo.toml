@@ -17,6 +17,9 @@ omega-fsx = { path = "../omega-fsx" }
 omega-fslock = { path = "../omega-fslock" }
 omega-updater = { path = "../omega-updater" }
 omega-version = { path = "../omega-version" }
+omega-installer = { path = "../omega-installer" }
 
 [dev-dependencies]
 tempfile = "3.0"
+tar = { version = "0.4", default-features = false }
+flate2 = "1.1"

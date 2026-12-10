@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -285,9 +286,7 @@ func (a *NVIDIAAdapter) buildRequestBody(req *adapters.GenerationRequest, model 
 		"prompt": req.Prompt,
 	}
 
-	for k, v := range req.Params {
-		payload[k] = v
-	}
+	maps.Copy(payload, req.Params)
 
 	if len(req.Assets) > 0 {
 		payload["assets"] = req.Assets

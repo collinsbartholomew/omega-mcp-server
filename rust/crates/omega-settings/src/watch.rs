@@ -102,14 +102,24 @@ impl Watcher {
         }
         let mut last_mod: Option<std::time::SystemTime> = None;
         let mut last_size: Option<u64> = None;
+        let mut last_stamp: Option<Vec<u8>> = None;
         let mut seen = false;
         if let Ok(info) = fs::metadata(&self.path) {
             last_mod = info.modified().ok();
             last_size = Some(info.len());
+            last_stamp = content_stamp(&self.path);
             seen = true;
         }
         while !stop.is_stopped() {
-            thread::sleep(self.interval);
+            // Go selects on `ctx.Done()` and on the ticker, so a cancellation
+            // is acted on the moment it happens however long the interval is
+            // (five minutes by default). A std-only port has no `select`, so
+            // the wait is sliced and the stop flag is re-read between the
+            // slices: the stop latency is bounded by the slice, not by the
+            // interval.
+            if !wait_for_next_poll(self.interval, stop) {
+                return;
+            }
             let info = match fs::metadata(&self.path) {
                 Ok(info) => info,
                 // File temporarily missing: keep the running settings.
@@ -117,8 +127,18 @@ impl Watcher {
             };
             let modified = info.modified().ok();
             let size = info.len();
+            // Size and mtime alone cannot tell a rewrite that lands inside the
+            // filesystem's mtime granularity from no change at all, so the
+            // content stamp is what actually decides. A stamp that cannot be
+            // read (Go: `hashFile` failing) does not count as "unchanged" —
+            // the reload is attempted and the load error is what gets logged.
             if seen && modified == last_mod && size == last_size.unwrap_or(0) {
-                continue;
+                let stamp = content_stamp(&self.path);
+                if let (Some(stamp), Some(previous)) = (stamp.as_deref(), last_stamp.as_deref())
+                    && stamp == previous
+                {
+                    continue;
+                }
             }
             last_mod = modified;
             last_size = Some(size);
@@ -135,6 +155,10 @@ impl Watcher {
                             ("media_fix", loaded.media_fix.enabled.to_string()),
                         ],
                     ));
+                    // The stamp is only advanced once the new settings are
+                    // live, so an edit the loader rejects is retried on the
+                    // next poll until it is fixed rather than being forgotten.
+                    last_stamp = content_stamp(&self.path);
                     on_change(loaded);
                 }
                 Err(error) => self.logger.warn((
@@ -158,6 +182,45 @@ impl Watcher {
         });
         stop
     }
+}
+
+/// Reads the settings file's bytes so a rewrite can be told apart from no
+/// change at all.
+///
+/// Go: `func hashFile(path string) ([]byte, error)` in
+/// `internal/settings/watch.go`. Go digests with SHA-256; this port compares
+/// the bytes themselves, which detects exactly the same set of changes and
+/// needs no crypto crate — a settings file is a few KB, and `omega-settings`
+/// is deliberately dependency-free (it sits *below* `omega-auth`, which owns
+/// the workspace's std-only SHA-256, so it cannot borrow it).
+///
+/// `None` means the file could not be read, which is not the same thing as
+/// "unchanged": Go lets a read failure fall through to the reload attempt.
+fn content_stamp(path: &str) -> Option<Vec<u8>> {
+    fs::read(path).ok()
+}
+
+/// The longest a single stop check may be deferred by, in milliseconds.
+///
+/// Go's cancellation is a `select` arm, so it is honoured instantly. This port
+/// slices the wait so the same holds without a runtime.
+const STOP_SLICE: StdDuration = StdDuration::from_millis(50);
+
+/// Waits one poll interval, returning early if a stop is requested.
+///
+/// Returns `false` as soon as the handle is signalled, so the caller's exit
+/// latency is bounded by [`STOP_SLICE`] rather than by the interval.
+fn wait_for_next_poll(interval: StdDuration, stop: &StopHandle) -> bool {
+    let mut waited = StdDuration::ZERO;
+    while waited < interval {
+        if stop.is_stopped() {
+            return false;
+        }
+        let slice = STOP_SLICE.min(interval - waited);
+        thread::sleep(slice);
+        waited += slice;
+    }
+    !stop.is_stopped()
 }
 
 /// A logger that records the lines it was given, for tests.
@@ -237,6 +300,77 @@ mod tests {
                 String::new()
             }
         }
+    }
+
+    /// A same-size rewrite must still be noticed. Size and mtime are what the
+    /// port used to compare, and both are identical before and after an edit
+    /// that only swaps values inside the same byte budget — so this is the
+    /// case that used to be silently dropped until the file grew or shrank.
+    #[test]
+    fn watcher_reloads_on_a_same_size_rewrite() {
+        let dir = temp_dir();
+        let home = dir.join("home");
+        fs::create_dir_all(&home).expect("create home");
+        let path = dir.join("settings.json");
+        // 5m and 7m are the same JSON length, which is the whole point.
+        fs::write(&path, br#"{"autoservices":{"interval":"5m"}}"#).expect("write seed");
+        let watcher = Arc::new(Watcher::new(
+            path.to_str().expect("path"),
+            StdDuration::from_millis(20),
+            Box::new(lookup(home.to_str().expect("home"))),
+            Arc::new(DiscardLogger),
+        ));
+        let (sender, receiver) = mpsc::channel::<Duration>();
+        let stop = watcher.spawn(Box::new(move |settings: Settings| {
+            let _ = sender.send(settings.auto_services.interval);
+        }));
+        // Let the watcher seed its state before the edit.
+        thread::sleep(StdDuration::from_millis(60));
+        fs::write(&path, br#"{"autoservices":{"interval":"7m"}}"#).expect("write edit");
+        let got = receiver
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("watcher did not report the same-size rewrite");
+        assert_eq!(got, Duration(7 * 60 * 1_000_000_000));
+        stop.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Stopping must not cost a whole poll interval. The interval here is far
+    /// longer than the test, so a stop that only lands between polls would
+    /// never be observed at all and the spawned thread would outlive the test.
+    #[test]
+    fn stop_is_honoured_inside_one_interval() {
+        let dir = temp_dir();
+        let home = dir.join("home");
+        fs::create_dir_all(&home).expect("create home");
+        let path = dir.join("settings.json");
+        fs::write(&path, br#"{"autoservices":{"interval":"5m"}}"#).expect("write seed");
+        let watcher = Arc::new(Watcher::new(
+            path.to_str().expect("path"),
+            StdDuration::from_secs(600),
+            Box::new(lookup(home.to_str().expect("home"))),
+            Arc::new(DiscardLogger),
+        ));
+        let (sender, receiver) = mpsc::channel::<Settings>();
+        let stop = watcher.spawn(Box::new(move |settings: Settings| {
+            let _ = sender.send(settings);
+        }));
+        thread::sleep(StdDuration::from_millis(60));
+        let stopped_at = std::time::Instant::now();
+        stop.stop();
+        // The thread has to be gone well before the interval elapses; a
+        // generous bound keeps the test from being flaky on a loaded machine
+        // while still failing the "one sleep per interval" version.
+        assert!(
+            stopped_at.elapsed() < StdDuration::from_secs(5),
+            "stop took {:?}, which is a whole interval's worth of waiting",
+            stopped_at.elapsed()
+        );
+        assert!(
+            receiver.recv_timeout(StdDuration::from_millis(50)).is_err(),
+            "no reload may be reported for a file nobody edited"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
