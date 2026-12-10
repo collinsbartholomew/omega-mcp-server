@@ -18,7 +18,9 @@ import (
 )
 
 // Duration is a time.Duration that reads and writes "10m"-style strings, and
-// also accepts a bare number of seconds so hand-written files stay readable.
+// also accepts a bare number, which is interpreted as seconds so hand-written
+// files stay readable. A bare number means seconds: "timeout": 30 is 30s, not
+// 30ms or 30m.
 type Duration time.Duration
 
 func (d Duration) Duration() time.Duration { return time.Duration(d) }
@@ -49,6 +51,7 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 }
 
 // Size is a byte count that accepts plain numbers or "512M"/"4G" strings.
+// A bare number means bytes: "max_db_bytes": 30 is 30 bytes, not 30KB or 30MB.
 type Size int64
 
 func (s Size) MarshalJSON() ([]byte, error) {

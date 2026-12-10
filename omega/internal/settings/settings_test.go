@@ -208,6 +208,22 @@ func TestDurationAndSizeJSON(t *testing.T) {
 	}
 }
 
+// A bare number means seconds for Duration but bytes for Size: "timeout": 30
+// and "max_db_bytes": 30 read very differently, pin both readings so the
+// asymmetry stays intentional instead of being guessed at.
+func TestBareNumberIsSecondsForDurationBytesForSize(t *testing.T) {
+	var s Settings
+	if err := json.Unmarshal([]byte(`{"nvidia":{"timeout":30},"media_fix":{"max_db_bytes":30}}`), &s); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if time.Duration(s.NVIDIA.Timeout) != 30*time.Second {
+		t.Errorf("timeout = %v, want 30s (a bare duration number is seconds)", time.Duration(s.NVIDIA.Timeout))
+	}
+	if int64(s.MediaFix.MaxDBBytes) != 30 {
+		t.Errorf("max_db_bytes = %d bytes, want 30 (a bare size number is bytes)", int64(s.MediaFix.MaxDBBytes))
+	}
+}
+
 func TestWatcherReloadsOnChange(t *testing.T) {
 	home, path := testPath(t)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -262,6 +278,50 @@ func TestWatcherKeepsRunningSettingsOnInvalidEdit(t *testing.T) {
 	case <-reloads:
 		t.Fatal("invalid settings were applied")
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestWatcherDetectsSameSizeEditWithinMtimeWindow(t *testing.T) {
+	home, path := testPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	v1 := []byte(`{"autoservices":{"interval":"5m"}}`)
+	v2 := []byte(`{"autoservices":{"interval":"6m"}}`) // exactly the same size as v1
+	if err := os.WriteFile(path, v1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	updates := make(chan time.Duration, 4)
+	watcher := NewWatcher(path, 10*time.Millisecond, lookupFrom(home, nil), testLogger())
+	go watcher.Run(ctx, func(s Settings) {
+		updates <- time.Duration(s.AutoServices.Interval)
+	})
+
+	time.Sleep(60 * time.Millisecond) // let the watcher seed its state from v1
+
+	// v2 is the same size as v1; drag its mtime back to v1's so size+mtime
+	// can no longer distinguish the two files. Only a content hash can.
+	seeded, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, v2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, seeded.ModTime(), seeded.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-updates:
+		if got != 6*time.Minute {
+			t.Errorf("reloaded interval = %v, want 6m", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not report the same-size change")
 	}
 }
 
