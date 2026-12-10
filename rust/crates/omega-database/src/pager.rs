@@ -360,7 +360,7 @@ impl Table {
         key_col_idx: usize,
     ) -> std::io::Result<()> {
         let mut cells: Vec<LeafCell> = Vec::with_capacity(self.rows.len());
-        for (rowid, (key, values)) in &self.rows {
+        for (rowid, (_key, values)) in &self.rows {
             // The key is the first text column; we store it as the record's
             // first value too (so decodes are self-describing). Build the
             // record from `values` directly.
