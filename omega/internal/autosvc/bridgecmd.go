@@ -152,15 +152,22 @@ func startBridge(ctx context.Context, cfg Config, logger *slog.Logger) context.C
 	}
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	server := bridge.New(bridgeConfig(cfg, logger))
+	// The listener binds before the catalog is built: a restart is one
+	// stop+start, and a client that connects during the catalog build gets
+	// an answer (an empty model list for a moment) instead of a refused
+	// connection. The refresh then fills the catalog in the background and
+	// keeps it fresh.
+	go func() {
+		if err := server.Run(bridgeCtx); err != nil {
+			logger.Error("bridge stopped", "error", err)
+		}
+	}()
 	go func() {
 		if err := server.RefreshCatalog(bridgeCtx); err != nil {
 			logger.Warn("bridge catalog refresh failed", "error", err)
 		}
 		server.StartCatalogRefresher(bridgeCtx, time.Minute)
 		logger.Info("bridge started", "bind", cfg.BridgeBind, "port", cfg.BridgePort, "models", len(server.Catalog()))
-		if err := server.Run(bridgeCtx); err != nil {
-			logger.Error("bridge stopped", "error", err)
-		}
 	}()
 	return cancel
 }

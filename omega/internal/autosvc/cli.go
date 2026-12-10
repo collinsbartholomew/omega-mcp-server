@@ -409,6 +409,18 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	}
 	defer func() { lock.Unlock() }()
 
+	// A restart is one stop plus one start, so the port is unavailable for
+	// the process's own lifetime and nothing more. The bridge therefore
+	// binds before the slower startup work - writing eight client configs,
+	// scanning the project roots - which then happens while the listener is
+	// already accepting. An agent whose traffic comes through this daemon
+	// waits out the process start instead of a connection refused.
+	var stopBridge func()
+	if mode == "run" {
+		stopBridge = startBridge(ctx, cfg, logger)
+		defer func() { stopBridge() }()
+	}
+
 	writeClientConfigsErr := writeClientConfigs(cfg, logger)
 	if writeClientConfigsErr != nil {
 		if mode == "once" {
@@ -457,15 +469,9 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 
 	currentCfg := cfg
 	currentService := service
-	stopBridge := startBridge(ctx, currentCfg, logger)
 	// lastProviders detects a provider-set change so every client config is
 	// rewritten, not only the ones a cycle happens to touch.
 	lastProviders := providerSignature(currentCfg)
-	// The deferred call must read the variable, not the func value captured
-	// here: a settings reload replaces stopBridge with the new bridge's, and
-	// deferring the value would stop the first bridge ever started and leak
-	// every one after it.
-	defer func() { stopBridge() }()
 
 	refreshTicker := time.NewTicker(currentCfg.ModelListRefreshInterval)
 	defer refreshTicker.Stop()
