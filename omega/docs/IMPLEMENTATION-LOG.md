@@ -676,3 +676,45 @@ time of each phase but are no longer - keep the verb tense per phase. Phase 20's
 mechanism is the per-pass lock. Phase 15's `:free` marker now actually reaches
 the catalog entry (it was decided after the dedup check, so the map key and the
 advertised id disagreed).
+
+---
+
+## Phase 23 — Fidelity and memory on the request path
+
+Instructions: the deep audit's remaining request-path findings ("the bridge
+re-reads state per request", "the updater buffers the artifact twice", "the body
+reaches the provider changed"), plus the media sweeper's transaction shape.
+
+Steps (each verified; the daemon redeployed atomically after the batch):
+
+- **The bridge stopped re-reading 23 state files per request.** `eligible()`
+  parsed 5-19 KB per account to answer one turn and the catalog refresh parsed
+  the same files once per model per account; the parsed form is now memoised per
+  path and validated by mtime+size (sound because the daemon is the only writer
+  and writes atomically), and a file that cannot be read keeps its previous
+  parse instead of reading as "no models". The rotation notes became index
+  lookups instead of an unsynchronised scan. `/v1/models` went from 250-470 ms
+  to ~2-12 ms.
+- **The updater streams instead of buffering twice.** A self-update read the
+  whole archive into RAM and then copied the member into a second buffer, twice
+  the artifact size on a unit capped at MemoryMax=512M; the download now streams
+  into the temp file the install renames into place, checksummed while it
+  copies, with the size cap enforced during the copy.
+- **The upstream body reaches the provider as the client sent it.** The model
+  field used to be replaced through a map round-trip, which reordered the keys,
+  dropped unknown fields, and turned large integers into float64s; it is now a
+  byte-wise edit with the author's spacing preserved, and a body that already
+  carries the right id is sent untouched.
+- **A bridge shutdown a live stream is holding open now ends.** Shutdown waits
+  for in-flight responses, so a stream the model keeps feeding held the whole
+  ten-second budget and the daemon's stop ended only when systemd's timeout
+  escalated; the connections are now closed and the reason logged.
+- **The control-byte sweep reads its candidates before it writes.** A live read
+  cursor held across the write transaction, plus per-row errors that were
+  skipped and committed anyway, left a session half-sanitised on the rare
+  "database is locked"; the ids are collected first, the cursor closed, and the
+  writes run against ids read inside the transaction.
+- The docs followed: the install guide now names the identity each scheduler
+  carries and the sign-pin-verify order a release follows, the docs index
+  reaches the release, parity and coverage records, and the root README points
+  at them.
