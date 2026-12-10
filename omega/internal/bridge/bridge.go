@@ -706,6 +706,10 @@ func (s *Server) prepareChat(body []byte) (*chatCall, *chatFailure) {
 			Message: err.Error(), Type: "invalid_request_error", Code: "invalid_request",
 		}
 	}
+	// The conversation's tool-call arguments are normalised to the object
+	// string the providers accept, for the same reason: a forwarded shape the
+	// provider refuses is a wasted call and a confusing error.
+	body = sanitizeToolCallArguments(body)
 	entry, bare, ok := s.resolve(payload.Model)
 	if !ok {
 		// A model the bridge has served before is not unknown: it is gated
