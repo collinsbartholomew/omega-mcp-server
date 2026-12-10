@@ -2,20 +2,46 @@ package continuity
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-type Manager struct {
-	db *pgx.Conn
+// Querier is the slice of the database API this manager uses. Both *pgx.Conn
+// and *pgxpool.Pool satisfy it, and a pool must be used for anything serving
+// concurrent requests (a pgx.Conn is not safe to share across goroutines).
+type Querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-func NewManager(db *pgx.Conn) *Manager {
+type Manager struct {
+	db Querier
+}
+
+// NewManager builds a continuity manager over the given database handle. A nil
+// handle yields a manager whose methods report that no database is configured
+// instead of panicking.
+func NewManager(db Querier) *Manager {
 	return &Manager{db: db}
+}
+
+func (m *Manager) ready() error {
+	if m == nil || m.db == nil {
+		return fmt.Errorf("continuity manager has no database configured")
+	}
+	return nil
+}
+
+// notFound reports whether an error means "no such row". pgx reports
+// pgx.ErrNoRows, which is not the database/sql sentinel of the same name, so the
+// comparison has to go through errors.Is.
+func notFound(err error) bool {
+	return errors.Is(err, pgx.ErrNoRows)
 }
 
 type CharacterRef struct {
@@ -32,6 +58,9 @@ type CharacterRef struct {
 }
 
 func (m *Manager) GetCharacterReference(ctx context.Context, characterID string) (*CharacterRef, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	query := `SELECT id, name, description, face_description, hair_description, body_proportions, age_appearance, clothing, locked, version
 			  FROM character_references WHERE id = $1`
 	row := m.db.QueryRow(ctx, query, characterID)
@@ -41,7 +70,7 @@ func (m *Manager) GetCharacterReference(ctx context.Context, characterID string)
 	err := row.Scan(&ref.ID, &ref.Name, &ref.Description, &ref.FaceDescription, &ref.HairDescription,
 		&ref.BodyProportions, &ref.AgeAppearance, &ref.Clothing, &locked, &ref.Version)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if notFound(err) {
 			return nil, fmt.Errorf("character reference %s not found", characterID)
 		}
 		return nil, err
@@ -51,6 +80,9 @@ func (m *Manager) GetCharacterReference(ctx context.Context, characterID string)
 }
 
 func (m *Manager) CreateCharacterReference(ctx context.Context, ref *CharacterRef) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
 	query := `INSERT INTO character_references (id, name, description, face_description, hair_description, body_proportions, age_appearance, clothing, locked, version)
 			  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
 	_, err := m.db.Exec(ctx, query, ref.ID, ref.Name, ref.Description, ref.FaceDescription, ref.HairDescription,
@@ -59,6 +91,9 @@ func (m *Manager) CreateCharacterReference(ctx context.Context, ref *CharacterRe
 }
 
 func (m *Manager) LockCharacter(ctx context.Context, characterID string) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
 	query := `UPDATE character_references SET locked = TRUE, updated_at = NOW() WHERE id = $1`
 	_, err := m.db.Exec(ctx, query, characterID)
 	return err
@@ -72,6 +107,9 @@ type ContinuityCheckResult struct {
 }
 
 func (m *Manager) CheckContinuity(ctx context.Context, shotID, nextShotID string) (*ContinuityCheckResult, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
 	result := &ContinuityCheckResult{
 		ShotID:     shotID,
 		NextShotID: nextShotID,
@@ -129,6 +167,21 @@ func (m *Manager) getSceneSpec(ctx context.Context, shotID string) (*SceneSpec, 
 	return &spec, nil
 }
 
+// GetSceneSpec returns the persisted scene specification for a shot.
+func (m *Manager) GetSceneSpec(ctx context.Context, shotID string) (*SceneSpec, error) {
+	if err := m.ready(); err != nil {
+		return nil, err
+	}
+	spec, err := m.getSceneSpec(ctx, shotID)
+	if err != nil {
+		if notFound(err) {
+			return nil, fmt.Errorf("scene specification for shot %s not found", shotID)
+		}
+		return nil, err
+	}
+	return spec, nil
+}
+
 type SceneSpec struct {
 	ID             string `json:"id"`
 	ShotID         string `json:"shot_id"`
@@ -140,6 +193,9 @@ type SceneSpec struct {
 }
 
 func (m *Manager) CreateSceneSpec(ctx context.Context, spec *SceneSpec) error {
+	if err := m.ready(); err != nil {
+		return err
+	}
 	query := `INSERT INTO scene_specs (id, shot_id, start_state, end_state, camera_position, motion, continuity_req)
 			  VALUES ($1, $2, $3, $4, $5, $6, $7)`
 	_, err := m.db.Exec(ctx, query, spec.ID, spec.ShotID, spec.StartState, spec.EndState,

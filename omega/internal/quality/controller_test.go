@@ -52,13 +52,26 @@ func TestControllerAllPassed(t *testing.T) {
 }
 
 func TestValidateAsset(t *testing.T) {
-	passed, issues := ValidateAsset("image", nil)
+	// An image with real metadata passes: the rules now run against the probe
+	// result instead of returning "no rules" for everything.
+	probe := MediaSpec{Width: 1920, Height: 1080, DurationSec: 10, FPS: 30, HasAudio: true}
+	passed, issues := ValidateAsset("image", probe)
 	if !passed {
 		t.Errorf("expected image validation to pass, got issues: %v", issues)
 	}
 
-	passed, issues = ValidateAsset("unknown", nil)
-	if !passed {
-		t.Errorf("expected unknown type to pass (no rules), got issues: %v", issues)
+	// An image with no metadata fails loudly. Silently passing an export the
+	// controller cannot inspect is how broken media reaches a client.
+	if passed, issues := ValidateAsset("image", nil); passed {
+		t.Error("an image with no metadata passed validation; the controller must fail loudly")
+	} else if len(issues) == 0 {
+		t.Error("the failure carried no issue")
+	}
+
+	// An unknown type has no rule that can judge it, so it fails too.
+	if passed, issues := ValidateAsset("unknown", nil); passed {
+		t.Error("an unknown asset type passed validation")
+	} else if len(issues) == 0 {
+		t.Error("the unknown-type failure carried no issue")
 	}
 }

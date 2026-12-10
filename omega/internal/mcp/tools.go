@@ -2,12 +2,17 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"omega/internal/jobs"
+	"omega/internal/production"
 	"omega/internal/providers/adapters"
 	"omega/internal/providers/registry"
+	"omega/internal/quality"
 )
 
 const (
@@ -48,13 +53,39 @@ func notImplementedError(tool string) error {
 type ToolServer struct {
 	orchestrator jobs.JobManager
 	registry     *registry.Registry
+	// media runs the ffmpeg work; the store and continuity manager are the
+	// database-backed APIs the production tools answer from. They are optional
+	// because the server also runs without persistence: a tool that cannot
+	// reach them says so instead of returning placeholder data.
+	media      MediaEngine
+	store      ProductionStore
+	continuity ContinuityStore
 }
 
 func NewToolServer(orch jobs.JobManager, reg *registry.Registry) *ToolServer {
 	return &ToolServer{
 		orchestrator: orch,
 		registry:     reg,
+		media:        production.NewAssembler(),
 	}
+}
+
+// WithEngine replaces the media engine (assembling, exporting, probing).
+func (s *ToolServer) WithEngine(engine MediaEngine) *ToolServer {
+	s.media = engine
+	return s
+}
+
+// WithProduction wires the asset/timeline/export store.
+func (s *ToolServer) WithProduction(store ProductionStore) *ToolServer {
+	s.store = store
+	return s
+}
+
+// WithContinuity wires the character-reference and scene-specification store.
+func (s *ToolServer) WithContinuity(store ContinuityStore) *ToolServer {
+	s.continuity = store
+	return s
 }
 
 // RegisterTools registers all Omega production MCP tools
@@ -548,7 +579,9 @@ func (s *ToolServer) GetJobResult(ctx context.Context, req *mcp.CallToolRequest,
 	}, nil
 }
 
-// Production tool stubs - to be implemented with full database backing
+// Production tools: they answer from the asset library, the continuity store
+// and the ffmpeg assembler, and report clearly when one of those is not
+// available instead of returning placeholder data.
 
 type RegisterAssetInput struct {
 	AssetRef string `json:"asset_ref"`
@@ -561,7 +594,44 @@ type RegisterAssetOutput struct {
 }
 
 func (s *ToolServer) RegisterAsset(ctx context.Context, req *mcp.CallToolRequest, input RegisterAssetInput) (*mcp.CallToolResult, RegisterAssetOutput, error) {
-	return nil, RegisterAssetOutput{}, notImplementedError("register_asset")
+	if input.AssetRef == "" {
+		return nil, RegisterAssetOutput{}, fmt.Errorf("asset_ref is required")
+	}
+	if !knownAssetTypes[strings.ToLower(strings.TrimSpace(input.Type))] {
+		return nil, RegisterAssetOutput{}, fmt.Errorf("type must be one of image, video, audio, 3d (got %q)", input.Type)
+	}
+	if s.store == nil {
+		return nil, RegisterAssetOutput{}, errUnavailable("register_asset", "the asset library")
+	}
+
+	metadata, err := parseMetadata(input.Metadata)
+	if err != nil {
+		return nil, RegisterAssetOutput{}, err
+	}
+
+	asset := production.Asset{
+		Type:     strings.ToLower(strings.TrimSpace(input.Type)),
+		URI:      input.AssetRef,
+		Metadata: metadata,
+	}
+	// Record what the file on disk actually is. An asset whose bytes are not
+	// here yet is still registered; it just carries no size or duration.
+	if path, pathErr := production.GetAssetPath(input.AssetRef); pathErr == nil {
+		if stat, statErr := os.Stat(path); statErr == nil {
+			asset.SizeBytes = stat.Size()
+		}
+		if info, infoErr := s.media.GetMediaInfo(ctx, path); infoErr == nil {
+			if spec, specErr := quality.MediaSpecFromProbe(info); specErr == nil {
+				asset.DurationSec = spec.DurationSec
+			}
+		}
+	}
+
+	assetID, err := s.store.RegisterAsset(ctx, asset)
+	if err != nil {
+		return nil, RegisterAssetOutput{}, err
+	}
+	return nil, RegisterAssetOutput{AssetID: assetID}, nil
 }
 
 type ApproveAssetInput struct {
@@ -575,7 +645,16 @@ type ApproveAssetOutput struct {
 }
 
 func (s *ToolServer) ApproveAsset(ctx context.Context, req *mcp.CallToolRequest, input ApproveAssetInput) (*mcp.CallToolResult, ApproveAssetOutput, error) {
-	return nil, ApproveAssetOutput{}, notImplementedError("approve_asset")
+	if input.AssetID == "" {
+		return nil, ApproveAssetOutput{}, fmt.Errorf("asset_id is required")
+	}
+	if s.store == nil {
+		return nil, ApproveAssetOutput{}, errUnavailable("approve_asset", "the asset library")
+	}
+	if err := s.store.SetAssetApproved(ctx, input.AssetID, input.Approved); err != nil {
+		return nil, ApproveAssetOutput{}, err
+	}
+	return nil, ApproveAssetOutput{AssetID: input.AssetID, Approved: input.Approved}, nil
 }
 
 type GetCharacterReferenceInput struct {
@@ -588,7 +667,23 @@ type GetCharacterReferenceOutput struct {
 }
 
 func (s *ToolServer) GetCharacterReference(ctx context.Context, req *mcp.CallToolRequest, input GetCharacterReferenceInput) (*mcp.CallToolResult, GetCharacterReferenceOutput, error) {
-	return nil, GetCharacterReferenceOutput{}, notImplementedError("get_character_reference")
+	if input.CharacterID == "" {
+		return nil, GetCharacterReferenceOutput{}, fmt.Errorf("character_id is required")
+	}
+	if s.continuity == nil {
+		return nil, GetCharacterReferenceOutput{}, errUnavailable("get_character_reference", "the character references")
+	}
+	ref, err := s.continuity.GetCharacterReference(ctx, input.CharacterID)
+	if err != nil {
+		return nil, GetCharacterReferenceOutput{}, err
+	}
+	// The reference is the locked record itself, serialised so the caller gets
+	// every field the pipeline has to match, not a paraphrase.
+	reference, err := json.Marshal(ref)
+	if err != nil {
+		return nil, GetCharacterReferenceOutput{}, fmt.Errorf("serialising character reference: %w", err)
+	}
+	return nil, GetCharacterReferenceOutput{CharacterID: ref.ID, Reference: string(reference)}, nil
 }
 
 type GetSceneSpecificationInput struct {
@@ -601,7 +696,21 @@ type GetSceneSpecificationOutput struct {
 }
 
 func (s *ToolServer) GetSceneSpecification(ctx context.Context, req *mcp.CallToolRequest, input GetSceneSpecificationInput) (*mcp.CallToolResult, GetSceneSpecificationOutput, error) {
-	return nil, GetSceneSpecificationOutput{}, notImplementedError("get_scene_specification")
+	if input.ShotID == "" {
+		return nil, GetSceneSpecificationOutput{}, fmt.Errorf("shot_id is required")
+	}
+	if s.continuity == nil {
+		return nil, GetSceneSpecificationOutput{}, errUnavailable("get_scene_specification", "the scene specifications")
+	}
+	spec, err := s.continuity.GetSceneSpec(ctx, input.ShotID)
+	if err != nil {
+		return nil, GetSceneSpecificationOutput{}, err
+	}
+	specification, err := json.Marshal(spec)
+	if err != nil {
+		return nil, GetSceneSpecificationOutput{}, fmt.Errorf("serialising scene specification: %w", err)
+	}
+	return nil, GetSceneSpecificationOutput{ShotID: spec.ShotID, Specification: string(specification)}, nil
 }
 
 type CheckContinuityInput struct {
@@ -617,7 +726,25 @@ type CheckContinuityOutput struct {
 }
 
 func (s *ToolServer) CheckContinuity(ctx context.Context, req *mcp.CallToolRequest, input CheckContinuityInput) (*mcp.CallToolResult, CheckContinuityOutput, error) {
-	return nil, CheckContinuityOutput{}, notImplementedError("check_continuity")
+	if input.ShotID == "" {
+		return nil, CheckContinuityOutput{}, fmt.Errorf("shot_id is required")
+	}
+	if input.NextShotID == "" {
+		return nil, CheckContinuityOutput{}, fmt.Errorf("next_shot_id is required")
+	}
+	if s.continuity == nil {
+		return nil, CheckContinuityOutput{}, errUnavailable("check_continuity", "the scene specifications")
+	}
+	result, err := s.continuity.CheckContinuity(ctx, input.ShotID, input.NextShotID)
+	if err != nil {
+		return nil, CheckContinuityOutput{}, err
+	}
+	return nil, CheckContinuityOutput{
+		ShotID:     result.ShotID,
+		NextShotID: result.NextShotID,
+		Consistent: result.Consistent,
+		Issues:     result.Issues,
+	}, nil
 }
 
 type AssembleTimelineInput struct {
@@ -630,7 +757,44 @@ type AssembleTimelineOutput struct {
 }
 
 func (s *ToolServer) AssembleTimeline(ctx context.Context, req *mcp.CallToolRequest, input AssembleTimelineInput) (*mcp.CallToolResult, AssembleTimelineOutput, error) {
-	return nil, AssembleTimelineOutput{}, notImplementedError("assemble_timeline")
+	if len(input.ClipIDs) == 0 {
+		return nil, AssembleTimelineOutput{}, fmt.Errorf("clip_ids is required: a timeline needs at least one clip")
+	}
+	if s.store == nil {
+		return nil, AssembleTimelineOutput{}, errUnavailable("assemble_timeline", "the asset library")
+	}
+	if s.media == nil {
+		return nil, AssembleTimelineOutput{}, errUnavailable("assemble_timeline", "ffmpeg")
+	}
+
+	// The store resolves every id to a video asset and keeps the requested
+	// order, so a clip that is missing or is not video fails here rather than
+	// being dropped from the render.
+	clips, err := s.store.VideoClips(ctx, input.ClipIDs)
+	if err != nil {
+		return nil, AssembleTimelineOutput{}, err
+	}
+	for i := range clips {
+		clips[i].OrderIndex = i
+	}
+
+	timeline := &production.Timeline{Name: "assembled timeline", Clips: clips}
+	if err := s.store.CreateTimeline(ctx, timeline); err != nil {
+		return nil, AssembleTimelineOutput{}, err
+	}
+
+	output, err := production.GeneratedPath("assemblies", timeline.ID, "mp4")
+	if err != nil {
+		return nil, AssembleTimelineOutput{}, err
+	}
+	if err := s.media.AssembleTimeline(ctx, timeline, output); err != nil {
+		_ = s.store.SetTimelineStatus(ctx, timeline.ID, "failed")
+		return nil, AssembleTimelineOutput{}, fmt.Errorf("assembling timeline: %w", err)
+	}
+	if err := s.store.SetTimelineStatus(ctx, timeline.ID, "assembled"); err != nil {
+		return nil, AssembleTimelineOutput{}, err
+	}
+	return nil, AssembleTimelineOutput{TimelineID: timeline.ID, Status: "assembled"}, nil
 }
 
 type ExportVideoInput struct {
@@ -644,8 +808,55 @@ type ExportVideoOutput struct {
 	DownloadURL string `json:"download_url,omitempty"`
 }
 
+// exportFormats are the containers the exporter produces: an H.264/AAC master
+// in an MP4-family container.
+var exportFormats = map[string]bool{"mp4": true, "mov": true, "mkv": true}
+
 func (s *ToolServer) ExportVideo(ctx context.Context, req *mcp.CallToolRequest, input ExportVideoInput) (*mcp.CallToolResult, ExportVideoOutput, error) {
-	return nil, ExportVideoOutput{}, notImplementedError("export_video")
+	if input.TimelineID == "" {
+		return nil, ExportVideoOutput{}, fmt.Errorf("timeline_id is required")
+	}
+	if s.store == nil {
+		return nil, ExportVideoOutput{}, errUnavailable("export_video", "the timeline store")
+	}
+	if s.media == nil {
+		return nil, ExportVideoOutput{}, errUnavailable("export_video", "ffmpeg")
+	}
+
+	format := strings.ToLower(strings.TrimSpace(input.Format))
+	if format == "" {
+		format = "mp4"
+	}
+	if !exportFormats[format] {
+		return nil, ExportVideoOutput{}, fmt.Errorf("unsupported export format %q: the exporter produces mp4, mov or mkv", input.Format)
+	}
+
+	timeline, err := s.store.GetTimeline(ctx, input.TimelineID)
+	if err != nil {
+		return nil, ExportVideoOutput{}, err
+	}
+
+	exportID := newID("export")
+	output, err := production.GeneratedPath("exports", exportID, format)
+	if err != nil {
+		return nil, ExportVideoOutput{}, err
+	}
+
+	export := &production.Export{ID: exportID, TimelineID: timeline.ID, Format: format, Status: "pending"}
+	if err := s.store.RecordExport(ctx, export); err != nil {
+		return nil, ExportVideoOutput{}, err
+	}
+	if err := s.media.ExportVideo(ctx, timeline, production.ExportConfig{Format: format}, output); err != nil {
+		export.Status = "failed"
+		_ = s.store.RecordExport(ctx, export)
+		return nil, ExportVideoOutput{}, fmt.Errorf("exporting timeline %s: %w", timeline.ID, err)
+	}
+	export.Status = "completed"
+	export.DownloadURL = output
+	if err := s.store.RecordExport(ctx, export); err != nil {
+		return nil, ExportVideoOutput{}, err
+	}
+	return nil, ExportVideoOutput{ExportID: exportID, Status: "completed", DownloadURL: output}, nil
 }
 
 // GenerationRequest is used internally by MCP tools
