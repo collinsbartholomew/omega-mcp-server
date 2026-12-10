@@ -19,6 +19,13 @@ Design records (for maintainers): [EXPANDED-CONTEXT.md](EXPANDED-CONTEXT.md),
 [CLIENT-SUPPORT-RESEARCH.md](CLIENT-SUPPORT-RESEARCH.md),
 [CONTEXT-MANAGEMENT.md](CONTEXT-MANAGEMENT.md).
 
+Release and audit records: [RELEASE-PLAYBOOK.md](RELEASE-PLAYBOOK.md) (cut, sign,
+publish and verify a release), [PARITY-AUDIT.md](PARITY-AUDIT.md) (what each
+desktop platform carries), [PROMPT-COVERAGE-1.md](PROMPT-COVERAGE-1.md) …
+`3.md` (every recovered prompt against the code), [AUDIT-REPORTS.md](AUDIT-REPORTS.md).
+The behavioural rules the project runs on are in [AGENTS.md](../../AGENTS.md), and
+the Rust port's plan is [RUST-PORT-PLAN.md](../../RUST-PORT-PLAN.md).
+
 ```mermaid
 flowchart LR
   subgraph Credentials
