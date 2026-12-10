@@ -393,3 +393,20 @@ func TestAnthropicSSEBlockIndexesAreUnique(t *testing.T) {
 		t.Errorf("stop events arrived out of block order (first=%d second=%d):\n%s", stopAt, secondAt, body)
 	}
 }
+
+// The upstream body must reach the provider as the client sent it, except
+// for the model field. A map round-trip reordered keys, dropped unknown
+// fields, and turned large integers into float64s; the in-place edit leaves
+// every other byte alone.
+func TestRewriteModelLeavesTheRestOfTheBodyAlone(t *testing.T) {
+	body := []byte(`{"model":"bare-id","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":9007199254740993,"metadata":{"trace":"abc"},"stream":false}`)
+	got := rewriteModel(body, "nvidia/nemotron-3.5-bolt-e4b")
+	want := `{"model":"nvidia/nemotron-3.5-bolt-e4b","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":9007199254740993,"metadata":{"trace":"abc"},"stream":false}`
+	if string(got) != want {
+		t.Errorf("rewriteModel changed the body:\n got %s\nwant %s", got, want)
+	}
+	// An already-correct model leaves the body byte-identical.
+	if again := rewriteModel(got, "nvidia/nemotron-3.5-bolt-e4b"); string(again) != string(got) {
+		t.Errorf("a correct model was rewritten:\n got %s", again)
+	}
+}

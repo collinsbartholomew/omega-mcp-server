@@ -947,17 +947,90 @@ func (s *Server) resolve(id string) (CatalogEntry, string, bool) {
 	return CatalogEntry{}, "", false
 }
 
+// rewriteModel replaces the model field with the id the upstream accepts. The
+// body is edited in place rather than round-tripped through a map: a decode and
+// re-encode reorders the keys, drops unknown fields the provider might read,
+// and turns large integers into float64s, so a client's payload reaches the
+// provider changed in three ways it never asked for. When the field already
+// carries the value the body is returned untouched.
 func rewriteModel(body []byte, model string) []byte {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	var current struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &current); err != nil {
 		return body
 	}
-	payload["model"] = model
-	out, err := json.Marshal(payload)
+	if current.Model == model {
+		return body
+	}
+	return replaceJSONStringField(body, "model", model)
+}
+
+// replaceJSONStringField swaps one string-valued field in a JSON object,
+// leaving every other byte of the document alone.
+func replaceJSONStringField(body []byte, key, value string) []byte {
+	encoded, err := json.Marshal(value)
 	if err != nil {
 		return body
 	}
-	return out
+	needle := []byte("\"" + key + "\":")
+	at := bytes.Index(body, needle)
+	if at < 0 {
+		return body
+	}
+	// Find the value's extent: a string, or any other JSON value which is
+	// then replaced wholesale.
+	rest := body[at+len(needle):]
+	// Preserve the author's spacing after the colon so the only difference
+	// between the sent and rewritten bodies is the value itself.
+	spacing := []byte{}
+	for len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r') {
+		spacing = append(spacing, rest[0])
+		rest = rest[1:]
+	}
+	end := len(rest)
+	switch {
+	case len(rest) > 0 && rest[0] == '"':
+		end = 1
+		for end < len(rest) {
+			if rest[end] == '\\' {
+				end += 2
+				continue
+			}
+			if rest[end] == '"' {
+				end++
+				break
+			}
+			end++
+		}
+	default:
+		depth := 0
+		for index := 0; index < len(rest); index++ {
+			switch rest[index] {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				if depth == 0 {
+					end = index
+					index = len(rest)
+					continue
+				}
+				depth--
+			case ',':
+				if depth == 0 {
+					end = index
+					index = len(rest)
+				}
+			}
+		}
+	}
+	var out bytes.Buffer
+	out.Grow(len(body) + len(encoded))
+	out.Write(body[:at+len(needle)])
+	out.Write(spacing)
+	out.Write(encoded)
+	out.Write(rest[end:])
+	return out.Bytes()
 }
 
 // copyClientHeaders forwards safe client headers only; Authorization, the
