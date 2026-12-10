@@ -163,7 +163,7 @@ pub fn run_update_command(args: &[String], cfg: &Config, logger: &omega_logging:
     match sub {
         "status" => {
             let out = json_object(&[
-                ("current_version", json_string(&version::version())),
+                ("current_version", json_string(version::version())),
                 ("platform", json_string(&version::platform())),
                 ("enabled", json_bool(cfg.update_enabled)),
                 ("manifest_url", json_string(&cfg.update_manifest_url)),
@@ -228,7 +228,7 @@ fn run_update_check(cfg: &Config, logger: &omega_logging::Logger) -> i32 {
     match omega_updater::check(
         &agent,
         cfg.update_manifest_url.trim(),
-        &version::version(),
+        version::version(),
         cfg.update_allow_prerelease,
     ) {
         Ok(update) => {
@@ -275,7 +275,7 @@ fn run_apply_with_target(
     let update = match omega_updater::check(
         &agent,
         cfg.update_manifest_url.trim(),
-        &version::version(),
+        version::version(),
         cfg.update_allow_prerelease,
     ) {
         Ok(update) => update,
@@ -451,7 +451,7 @@ pub fn auto_update(cfg: &Config, logger: &omega_logging::Logger) {
     let update = match omega_updater::check(
         &agent,
         cfg.update_manifest_url.trim(),
-        &version::version(),
+        version::version(),
         cfg.update_allow_prerelease,
     ) {
         Ok(update) => update,
