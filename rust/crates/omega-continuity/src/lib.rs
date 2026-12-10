@@ -29,8 +29,8 @@
 mod manager;
 mod store;
 
-pub use manager::{ContinuityCheckResult, Manager, SceneSpec};
-pub use store::{CharacterRef, InMemoryStore, StoreBackend};
+pub use manager::{ContinuityCheckResult, Manager};
+pub use store::{CharacterRef, ContinuityCheck, InMemoryStore, SceneSpec, StoreBackend, StoreError};
 
 /// Error returned by every fallible operation in this crate.
 ///
