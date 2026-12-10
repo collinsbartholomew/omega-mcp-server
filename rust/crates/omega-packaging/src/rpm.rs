@@ -283,8 +283,8 @@ BuildArch:      {}{}
     spec.push_str("\n%preun\n");
     spec.push_str(&format!("systemctl disable --now {}.timer || true\n", sync));
     spec.push_str(&format!(
-        "systemctl disable --now {}-{}-config-recovery.service || true\n",
-        service, service
+        "systemctl disable --now {}-config-recovery.service || true\n",
+        service
     ));
     spec.push_str(&format!(
         "systemctl disable --now {}.service || true\n",
