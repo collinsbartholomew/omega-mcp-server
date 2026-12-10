@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	omcp "omega/internal/mcp"
+	"omega/internal/settings"
 )
 
 // MCPServer builds the stdio/HTTP MCP server exposing the bridge: model catalog,
@@ -39,14 +42,23 @@ func (s *Server) MCPServer() *mcpsdk.Server {
 	return srv
 }
 
+// defaultMemoryDir is the ledger directory under the operator's home used
+// when memory.dir is not configured: the memory tools always have a root,
+// never the client process's cwd (stdio agents launch us with no cwd set).
+const defaultMemoryDir = ".local/state/omega/memory"
+
 // memoryRoot resolves where the ledger lives for this deployment: the
-// configured memory dir wins, then this process's launch directory. Never the
-// client process's cwd (stdio agents launch us with no cwd set).
+// configured memory dir wins, then a directory under the resolved settings
+// home. Never the client process's cwd (stdio agents launch us with no cwd set).
 func (s *Server) memoryRoot() string {
 	if dir := strings.TrimSpace(s.cfg.Memory.Dir); dir != "" {
 		return dir
 	}
-	return ""
+	home, err := settings.ResolveHome(os.Getenv)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, defaultMemoryDir)
 }
 
 type MCPListModelsOutput struct {
@@ -61,6 +73,34 @@ func (s *Server) mcpListModels(ctx context.Context, req *mcpsdk.CallToolRequest,
 
 func (s *Server) modelScope() []string {
 	return s.cfg.MCPModels
+}
+
+// resolveInScope resolves a model id against the operator-scoped catalog
+// (the same scope list_models serves), so a client scoped to a subset of
+// models can never chat a model outside it through the MCP server. It
+// mirrors resolve's matching over CatalogFor(scope) instead of the whole
+// catalog.
+func (s *Server) resolveInScope(id string) (CatalogEntry, string, bool) {
+	return resolveEntry(s.CatalogFor(s.modelScope()), id)
+}
+
+// resolveEntry matches id over catalog exactly like resolve: full id, bare
+// model id, then the model part after the family separator. First hit wins.
+func resolveEntry(catalog []CatalogEntry, id string) (CatalogEntry, string, bool) {
+	for _, entry := range catalog {
+		if entry.ID == id {
+			return entry, entry.Model, true
+		}
+	}
+	for _, entry := range catalog {
+		if entry.Model == id {
+			return entry, entry.Model, true
+		}
+		if slash := strings.Index(entry.ID, "/"); slash >= 0 && entry.ID[slash+1:] == id {
+			return entry, entry.Model, true
+		}
+	}
+	return CatalogEntry{}, "", false
 }
 
 type MCPChatInput struct {
@@ -81,9 +121,9 @@ func (s *Server) mcpChat(ctx context.Context, req *mcpsdk.CallToolRequest, input
 	if input.Prompt == "" {
 		return nil, MCPChatOutput{}, fmt.Errorf("prompt is required")
 	}
-	entry, bare, ok := s.resolve(input.Model)
+	entry, bare, ok := s.resolveInScope(input.Model)
 	if !ok {
-		return nil, MCPChatOutput{}, fmt.Errorf("unknown model %q", input.Model)
+		return nil, MCPChatOutput{}, fmt.Errorf("model %q is outside the MCP model scope %v", input.Model, s.modelScope())
 	}
 	messages := []map[string]string{}
 	if input.System != "" {

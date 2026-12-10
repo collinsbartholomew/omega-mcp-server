@@ -331,6 +331,9 @@ func applyEnv(s *Settings, lookup func(string) string) error {
 		return err
 	}
 	setStr(&s.Bridge.AuthToken, "OMEGA_BRIDGE_AUTH_TOKEN")
+	if err = setBool(&s.Bridge.AllowAnonymous, "OMEGA_BRIDGE_ALLOW_ANONYMOUS"); err != nil {
+		return err
+	}
 	setStr(&s.Bridge.Rotation, "OMEGA_BRIDGE_ROTATION")
 	setStr(&s.Bridge.Models, "OMEGA_BRIDGE_MODELS")
 	if err = setSeconds(&s.Bridge.Cooldown, "OMEGA_BRIDGE_COOLDOWN_SECONDS", 0); err != nil {

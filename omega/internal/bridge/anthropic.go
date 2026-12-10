@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // anthropicRequest is the subset of POST /v1/messages this bridge needs.
@@ -323,22 +324,36 @@ func (s *Server) streamAnthropic(w http.ResponseWriter, body io.Reader, model st
 	})
 	reader := bufio.NewReader(body)
 	textStarted := false
-	blockIndex := 0
+	// One counter allocates every block index, text and tool alike. The text
+	// block used to be pinned to 0 while tool blocks counted from 0 too, so
+	// text arriving after a tool call opened a second index 0 while another
+	// block was still open - a protocol violation the client cannot parse.
+	nextBlock := 0
+	textBlock := -1
 	toolBlocks := map[int]int{}
-	toolNames := map[int]string{}
+	// openOrder records every block as it opens, text and tool alike, so the
+	// stop events at the end follow the same order the client opened them in.
+	openOrder := []int{}
 	outputTokens := 0
+	stopReason := "end_turn"
+	// finishReasonMap translates the upstream finish reason to Anthropic's
+	// stop_reason vocabulary; an unmapped reason keeps the default.
+	finishReasonMap := map[string]string{
+		"stop":           "end_turn",
+		"tool_calls":     "tool_use",
+		"length":         "max_tokens",
+		"content_filter": "refusal",
+	}
 	finishLoop := func() {
-		if textStarted {
-			write("content_block_stop", map[string]any{"type": "content_block_stop", "index": blockIndex})
-		}
-		for index, block := range toolBlocks {
+		// Blocks are stopped in open order: the map iteration order is
+		// random, and a client that renders incrementally cannot have the
+		// events arrive shuffled.
+		for _, block := range openOrder {
 			write("content_block_stop", map[string]any{"type": "content_block_stop", "index": block})
-			_ = index
-			_ = toolNames[index]
 		}
 		write("message_delta", map[string]any{
 			"type":  "message_delta",
-			"delta": map[string]any{"stop_reason": "end_turn"},
+			"delta": map[string]any{"stop_reason": stopReason},
 			"usage": map[string]any{"output_tokens": outputTokens},
 		})
 		write("message_stop", map[string]any{"type": "message_stop"})
@@ -359,24 +374,27 @@ func (s *Server) streamAnthropic(w http.ResponseWriter, body io.Reader, model st
 					for _, choice := range chunk.Choices {
 						if choice.Delta.Content != "" {
 							if !textStarted {
+								textBlock = nextBlock
+								nextBlock++
+								openOrder = append(openOrder, textBlock)
 								write("content_block_start", map[string]any{
-									"type": "content_block_start", "index": 0,
+									"type": "content_block_start", "index": textBlock,
 									"content_block": map[string]any{"type": "text", "text": ""},
 								})
 								textStarted = true
 							}
 							write("content_block_delta", map[string]any{
-								"type": "content_block_delta", "index": 0,
+								"type": "content_block_delta", "index": textBlock,
 								"delta": map[string]any{"type": "text_delta", "text": choice.Delta.Content},
 							})
 						}
 						for _, call := range choice.Delta.ToolCalls {
 							block, seen := toolBlocks[call.Index]
 							if !seen {
-								blockIndex++
-								block = blockIndex
+								block = nextBlock
+								nextBlock++
 								toolBlocks[call.Index] = block
-								toolNames[call.Index] = call.Function.Name
+								openOrder = append(openOrder, block)
 								write("content_block_start", map[string]any{
 									"type": "content_block_start", "index": block,
 									"content_block": map[string]any{"type": "tool_use", "id": call.ID, "name": call.Function.Name, "input": map[string]any{}},
@@ -389,8 +407,13 @@ func (s *Server) streamAnthropic(w http.ResponseWriter, body io.Reader, model st
 								})
 							}
 						}
-						if choice.FinishReason == "tool_calls" {
-							// stop_reason is emitted with the message delta
+						if choice.FinishReason != "" {
+							// The reason travels with the message delta, in
+							// Anthropic's vocabulary: a tool turn is not an
+							// ordinary end of turn.
+							if mapped, ok := finishReasonMap[choice.FinishReason]; ok {
+								stopReason = mapped
+							}
 						}
 					}
 				}
@@ -441,7 +464,15 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	entry, upstreamModel, ok := s.resolve(request.Model)
 	if !ok {
-		writeAnthropicError(w, http.StatusNotFound, "not_found_error", "unknown model "+request.Model)
+		// A model the bridge has served before is gated, not unknown, and that
+		// is a retryable condition - the same distinction the chat surface
+		// makes, in Anthropic's envelope.
+		if rosterEntry, since, known := s.rosterEntry(request.Model); known {
+			writeAnthropicError(w, http.StatusServiceUnavailable, "overloaded_error",
+				fmt.Sprintf("model %s is known but not being served right now (last served %s ago); it will return when the account recovers", rosterEntry.ID, since.Round(time.Minute)))
+			return
+		}
+		writeAnthropicError(w, http.StatusNotFound, "not_found_error", unknownModelMessage(s.servedIDs(), request.Model))
 		return
 	}
 	chatBody, err := anthropicToOpenAI(upstreamModel, request, request.Stream)

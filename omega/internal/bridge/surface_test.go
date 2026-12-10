@@ -330,3 +330,66 @@ func TestUnknownModelMessageCapsWhatItDiscloses(t *testing.T) {
 		t.Errorf("the sample does not lead with what is closest to the ask: %s", segment)
 	}
 }
+
+// The Anthropic SSE surface must allocate one index per block from a single
+// counter: the text block used to be pinned to 0 while tool blocks also
+// counted from 0, so text arriving after a tool call opened a second index 0
+// while another block was open. The stop events must also arrive in the order
+// the blocks were opened (the map iteration order is random), and stop_reason
+// must be Anthropic's word for the upstream's reason, not always end_turn.
+// The marshalled event's keys are sorted, so "index" precedes "type".
+const (
+	content_block_stop_index_0 = "\"index\":0,\"type\":\"content_block_stop\""
+	content_block_stop_index_1 = "\"index\":1,\"type\":\"content_block_stop\""
+)
+
+func TestAnthropicSSEBlockIndexesAreUnique(t *testing.T) {
+	sse := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"then text\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	recorder := httptest.NewRecorder()
+	s := newBridge(t, t.TempDir())
+	s.streamAnthropic(recorder, strings.NewReader(sse), "m", "msg_1")
+
+	body := recorder.Body.String()
+	starts := map[float64]int{}
+	opens, closes := 0, 0
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var event map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event) != nil {
+			continue
+		}
+		switch event["type"] {
+		case "content_block_start":
+			index, _ := event["index"].(float64)
+			starts[index]++
+			opens++
+		case "content_block_stop":
+			closes++
+		case "message_delta":
+			delta, _ := event["delta"].(map[string]any)
+			if delta["stop_reason"] != "tool_use" {
+				t.Errorf("stop_reason = %v, want tool_use for finish_reason tool_calls", delta["stop_reason"])
+			}
+		}
+	}
+	for index, count := range starts {
+		if count != 1 {
+			t.Errorf("block index %v was started %d times, want exactly 1", index, count)
+		}
+	}
+	if opens != 2 || closes != 2 {
+		t.Errorf("opened %d blocks, closed %d, want 2 and 2", opens, closes)
+	}
+	// The stop events must follow open order. A map's JSON keys are sorted,
+	// so "index" precedes "type" in the marshalled event.
+	stopAt := strings.Index(body, content_block_stop_index_0)
+	secondAt := strings.Index(body, content_block_stop_index_1)
+	if stopAt < 0 || secondAt < 0 || stopAt > secondAt {
+		t.Errorf("stop events arrived out of block order (first=%d second=%d):\n%s", stopAt, secondAt, body)
+	}
+}
