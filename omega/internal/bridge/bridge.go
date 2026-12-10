@@ -1419,7 +1419,14 @@ func (s *Server) Run(ctx context.Context) error {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			// Shutdown waits for in-flight responses, and a stream the model
+			// keeps feeding can hold it for the whole budget; Close then
+			// drops every connection so the daemon actually stops instead of
+			// making systemd's stop timer the only thing that ends it.
+			s.logger.Warn("bridge shutdown deadline reached; closing connections", "error", err)
+			_ = server.Close()
+		}
 	}()
 	s.logger.Info("bridge listening", "addr", server.Addr, "models", len(s.Catalog()))
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
