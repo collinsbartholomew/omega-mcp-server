@@ -15,7 +15,7 @@ import (
 )
 
 // MCPServer builds the stdio/HTTP MCP server exposing the bridge: model catalog,
-// chat through the rotating accounts, live limits, and the memory tools.
+// chat through the rotating accounts, and the memory tools.
 func (s *Server) MCPServer() *mcpsdk.Server {
 	// The instructions travel inside the initialize handshake, so the client
 	// can put them in its system prompt: a discipline the agent is never told
@@ -30,10 +30,6 @@ func (s *Server) MCPServer() *mcpsdk.Server {
 		Name:        "chat",
 		Description: "Run one chat completion through the rotating provider accounts",
 	}, s.mcpChat)
-	mcpsdk.AddTool(srv, &mcpsdk.Tool{
-		Name:        "limits_status",
-		Description: "Report per-account tier and active provider limits used for rotation",
-	}, s.mcpLimits)
 	// Bridge tool results are capped and control-byte-free exactly like the
 	// media-mcp server's: one unbounded or NUL-poisoned result 422s the whole
 	// client session.
@@ -168,32 +164,4 @@ func (s *Server) mcpChat(ctx context.Context, req *mcpsdk.CallToolRequest, input
 		text = parsed.Choices[0].Message.Content
 	}
 	return nil, MCPChatOutput{Text: text, Provider: accountID, Model: bare}, nil
-}
-
-type MCPLimitsOutput struct {
-	Accounts []map[string]any `json:"accounts"`
-}
-
-func (s *Server) mcpLimits(ctx context.Context, req *mcpsdk.CallToolRequest, input struct{}) (*mcpsdk.CallToolResult, MCPLimitsOutput, error) {
-	seen := map[string]bool{}
-	var accounts []map[string]any
-	for _, list := range s.accounts {
-		for _, account := range list {
-			if seen[account.account.ID] {
-				continue
-			}
-			seen[account.account.ID] = true
-			state := s.loadAccountState(account.account.ID)
-			accounts = append(accounts, map[string]any{
-				"provider": account.account.ID, "tier": state.Tier,
-				"plan": state.PlanName, "on_plan": state.OnPlan,
-				"free_exhausted": state.FreeExhausted,
-				"plan_exhausted": state.PlanExhausted,
-				"used_pct":       state.UsedPct,
-				"reset_at":       stringifyTime(state.ResetAt),
-				"limit_kind":     state.LimitKind, "limit_until": stringifyTime(state.LimitUntil),
-			})
-		}
-	}
-	return nil, MCPLimitsOutput{Accounts: accounts}, nil
 }

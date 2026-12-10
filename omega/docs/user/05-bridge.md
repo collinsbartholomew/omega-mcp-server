@@ -23,7 +23,6 @@ flowchart LR
 | GET | `/v1beta/models` | Gemini model list |
 | POST | `/v1beta/models/{model}:generateContent` | Gemini generate (translated) |
 | POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini streaming (translated SSE) |
-| GET | `/v1/limits` | per-account tier and active limits |
 | GET | `/healthz` | liveness + model count |
 
 Auth (mandatory when enabled): `Authorization: Bearer <token>`,
@@ -96,7 +95,6 @@ curl -s "http://127.0.0.1:8091/v1beta/models/tokenharbor/deepseek-v4.1-flash:fre
 |---|---|
 | `list_models` | catalog with free flags and context size |
 | `chat` | one completion through rotation |
-| `limits_status` | account tier/limit snapshot |
 | `memory_*` | the full context-management tool set (see [06-memory.md](06-memory.md)) |
 
 Register it in any MCP client:

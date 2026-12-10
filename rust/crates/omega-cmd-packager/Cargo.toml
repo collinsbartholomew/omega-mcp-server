@@ -9,3 +9,6 @@ license.workspace = true
 [[bin]]
 name = "packager"
 path = "src/main.rs"
+
+[dependencies]
+omega-packaging = { path = "../omega-packaging" }

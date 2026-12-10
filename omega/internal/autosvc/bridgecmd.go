@@ -152,22 +152,21 @@ func startBridge(ctx context.Context, cfg Config, logger *slog.Logger) context.C
 	}
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	server := bridge.New(bridgeConfig(cfg, logger))
-	// The listener binds before the catalog is built: a restart is one
-	// stop+start, and a client that connects during the catalog build gets
-	// an answer (an empty model list for a moment) instead of a refused
-	// connection. The refresh then fills the catalog in the background and
-	// keeps it fresh.
+	// The catalog is built from the daemon's own persisted state files - local
+	// reads, no provider traffic - and it is built BEFORE the listener binds,
+	// because a bridge that answers "unknown model" for a model whose entry is
+	// already on disk is worse than a bridge that binds a few milliseconds
+	// later. The client-config writes and the project scan happen after this,
+	// so neither extends the window the port is unavailable.
+	if err := server.RefreshCatalog(bridgeCtx); err != nil {
+		logger.Warn("bridge catalog refresh failed", "error", err)
+	}
+	server.StartCatalogRefresher(bridgeCtx, time.Minute)
 	go func() {
+		logger.Info("bridge started", "bind", cfg.BridgeBind, "port", cfg.BridgePort, "models", len(server.Catalog()))
 		if err := server.Run(bridgeCtx); err != nil {
 			logger.Error("bridge stopped", "error", err)
 		}
-	}()
-	go func() {
-		if err := server.RefreshCatalog(bridgeCtx); err != nil {
-			logger.Warn("bridge catalog refresh failed", "error", err)
-		}
-		server.StartCatalogRefresher(bridgeCtx, time.Minute)
-		logger.Info("bridge started", "bind", cfg.BridgeBind, "port", cfg.BridgePort, "models", len(server.Catalog()))
 	}()
 	return cancel
 }

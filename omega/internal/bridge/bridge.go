@@ -494,7 +494,7 @@ func containsModel(ids []string, model string) bool {
 var bridgeRoutes = []string{
 	"/v1/models", "/v1/chat/completions", "/v1/responses", "/responses",
 	"/v1/messages", "/v1beta/models", "/v1beta/models/{model}:generateContent",
-	"/v1/limits", "/healthz", "/health",
+	"/healthz", "/health",
 }
 
 // Handler mounts every route behind token auth.
@@ -511,7 +511,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/messages", s.auth(s.postOnly(s.handleAnthropicMessages)))
 	mux.HandleFunc("/v1beta/models", s.auth(s.handleGeminiModels))
 	mux.HandleFunc("/v1beta/models/", s.auth(s.handleGeminiModel))
-	mux.HandleFunc("/v1/limits", s.auth(s.handleLimits))
 	// Health probes are spelled both ways by the clients that reach this port
 	// (and by operators); serving only one of them turns a liveness check into
 	// a 404 that reads like an outage.
@@ -1342,52 +1341,6 @@ func (s *Server) noteModelFailure(accountID, model string, status int, retryAfte
 		until = time.Now().Add(retryAfter)
 	}
 	setModelCooldown(accountID, model, until)
-}
-
-// handleLimits exposes the account/model limit state the daemon persists.
-// handleLimits exposes the account/model limit state the daemon persists:
-// the tier and plan an account is on, how much of the allowance is spent and
-// when it resets, plus any live limit. An operator reading this knows why a
-// family is unavailable without tailing the daemon's journal.
-func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
-	type accountLimit struct {
-		Provider  string `json:"provider"`
-		Tier      string `json:"tier"`
-		Plan      string `json:"plan,omitempty"`
-		OnPlan    bool   `json:"on_plan,omitempty"`
-		Kind      string `json:"limit_kind,omitempty"`
-		Until     string `json:"limit_until,omitempty"`
-		Reset     string `json:"reset_at,omitempty"`
-		UsedPct   int    `json:"used_pct,omitempty"`
-		Exhausted bool   `json:"exhausted,omitempty"`
-	}
-	var out []accountLimit
-	seen := map[string]bool{}
-	for _, accounts := range s.accounts {
-		for _, account := range accounts {
-			if seen[account.account.ID] {
-				continue
-			}
-			seen[account.account.ID] = true
-			state := s.loadAccountState(account.account.ID)
-			out = append(out, accountLimit{
-				Provider: account.account.ID, Tier: state.Tier, Plan: state.PlanName,
-				OnPlan: state.OnPlan,
-				Kind:   state.LimitKind, Until: stringifyTime(state.LimitUntil),
-				Reset:     stringifyTime(state.ResetAt),
-				UsedPct:   state.UsedPct,
-				Exhausted: state.FreeExhausted || state.PlanExhausted,
-			})
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
-}
-
-func stringifyTime(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
 }
 
 // retryAfterSeconds rounds a duration up to whole seconds for the Retry-After

@@ -49,7 +49,7 @@ constantly-time and never forwards your token upstream.
 - The key's tier/allowance cannot serve it (free exhausted, plan absent).
 - The per-key free model list excludes it.
 - The model or account is in cooldown/limit.
-- `bridge models` prints the resolved catalog; `/v1/limits` shows why.
+- `bridge models` prints the resolved catalog; the 503 body names the accounts that are between limits and when they return.
 
 ## MCP tools do not appear
 

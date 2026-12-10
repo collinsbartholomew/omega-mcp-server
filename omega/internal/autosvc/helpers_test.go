@@ -449,3 +449,21 @@ func TestProviderFailuresIgnoresDeferredProviders(t *testing.T) {
 		t.Fatalf("providerFailures(deferred only) = %d, want 0", got)
 	}
 }
+
+// TestMain makes the whole package hermetic against the machine it runs on.
+// The daemon exports its own credentials (OMEGA_BRIDGE_AUTH_TOKEN, the
+// <FAMILY>_AGENT_<N> keys) into the shell rc files so GUI-launched clients can
+// read them, and the settings loader gives the process environment precedence
+// over the settings file - which is correct for the daemon and poison for a
+// test: every OMEGA_* variable this shell exports would otherwise win over the
+// file the test wrote, and the bridge token, base URL or a key would come from
+// the developer's machine instead of the fixture.
+func TestMain(m *testing.M) {
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "OMEGA_") {
+			_ = os.Unsetenv(name)
+		}
+	}
+	os.Exit(m.Run())
+}
