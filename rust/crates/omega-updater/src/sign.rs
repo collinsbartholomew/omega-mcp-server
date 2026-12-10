@@ -13,6 +13,8 @@
 //!   trimmed (a key whose final byte is 0x0A is still a key); base64 text
 //!   with surrounding whitespace is trimmed then decoded.
 
+#![allow(dead_code)]
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;

@@ -5,14 +5,11 @@
 //! - Uses SHA-256 checksums and optional Ed25519 signatures
 
 use crate::sign::verify_signature;
-use std::io::{self, Read, Write};
-use std::sync::LazyLock;
+use std::io;
 
 /// 512 MiB max artifact size
-const MAX_ARTIFACT_SIZE: u64 = 512 * 1024 * 1024;
 
 /// 1 MiB max signature size  
-const MAX_SIGNATURE_SIZE: u64 = 1024 * 1024;
 
 /// Fetch a URL and return its bytes using the provided client.
 ///
@@ -80,33 +77,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// Hex decode a string.
-fn hex_decode(s: &str) -> io::Result<[u8; 32]> {
-    let s = s.trim().to_lowercase();
-    if s.len() != 64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("hex string length {} != 64", s.len()),
-        ));
-    }
-
-    let mut bytes = [0u8; 32];
-    for i in 0..32 {
-        let byte_str = &s[i * 2..i * 2 + 2];
-        bytes[i] = u8::from_str_radix(byte_str, 16)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    }
-
-    Ok(bytes)
-}
 
 /// artifact_signature_name is the signature file published next to the artifact.
-pub fn artifact_signature_name(artifact: &crate::ManifestArtifact) -> String {
-    if let Some(name) = &artifact.signature_url {
-        name.trim().to_string()
-    } else {
-        format!("{}.sig", artifact.name)
-    }
-}
 
 /// resolve_artifact_url builds the asset URL from the manifest URL's directory.
 pub fn resolve_artifact_url(manifest_url: &str, name: &str) -> String {
@@ -124,13 +96,13 @@ pub fn resolve_artifact_url(manifest_url: &str, name: &str) -> String {
 }
 
 /// verify_artifact_signature verifies an already-downloaded artifact.
-async fn verify_artifact_signature(
+pub async fn verify_artifact_signature(
     manifest_url: &str,
     artifact: &crate::ManifestArtifact,
     payload: &[u8],
     public_key: &[u8],
 ) -> io::Result<()> {
-    let sig_url = resolve_artifact_url(manifest_url, &artifact_signature_name(artifact));
+    let sig_url = resolve_artifact_url(manifest_url, &artifact.signature_name());
     let signature = fetch_bytes(&sig_url).await?;
     verify_signature(public_key, payload, &signature)
 }

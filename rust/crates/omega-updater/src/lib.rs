@@ -20,7 +20,7 @@ mod sign;
 mod verify;
 
 // Re-export public API with Rust-idiomatic names
-pub use apply::apply;
+pub use apply::{MAX_ARTIFACT_SIZE, artifact_signature_name, is_binary_name};
 pub use manifest::require_https;
 pub use manifest::{Artifact, Manifest, Update, compare_versions, fetch_manifest};
 pub use platform::platform_name;
@@ -30,6 +30,7 @@ pub use sign::{
     sign_file, verify_file, verify_signature,
 };
 pub use verify::{
-    artifact_signature_name, check_sha256, fetch_bytes, resolve_artifact_url, verify_artifact,
+    check_sha256, fetch_bytes, resolve_artifact_url, verify_artifact,
+    verify_artifact_signature,
 };
 pub type ManifestArtifact = manifest::Artifact;

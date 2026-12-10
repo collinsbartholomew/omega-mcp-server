@@ -7,7 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::env;
 use std::io;
 
 /// GitHub hosts for token authentication.
@@ -159,35 +158,10 @@ pub fn require_https(raw: &str, what: &str) -> io::Result<()> {
 }
 
 /// assetBase returns the directory part of a release asset URL.
-fn asset_base(url: &str) -> String {
-    if let Some(idx) = url.rfind('/') {
-        if idx > 0 {
-            return url[..idx + 1].to_string();
-        }
-    }
-    url.to_string()
-}
 
 /// withArtifactBase adds the base URL to artifacts that don't have one.
-fn with_artifact_base(platforms: &mut HashMap<String, Artifact>, base: &str) {
-    if base.is_empty() {
-        return;
-    }
-    for artifact in platforms.values_mut() {
-        if artifact.url.is_none() {
-            artifact.url = Some(format!("{}{}", base, artifact.name));
-        }
-    }
-}
 
 /// Load the GitHub token from environment.
-fn load_github_token() -> Option<String> {
-    env::var("OMEGA_UPDATE_TOKEN")
-        .ok()
-        .or(env::var("GH_TOKEN").ok())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-}
 
 /// FetchManifest downloads and normalizes a manifest.
 pub async fn fetch_manifest(raw_url: &str, _allow_prerelease: bool) -> io::Result<Manifest> {

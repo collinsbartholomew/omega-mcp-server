@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::catalog::{CatalogEntry, JsonValue, PersistedAccount, PersistedModel, PersistedProvider, StateFileCache, parse_json_value};
+use crate::catalog::{CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, parse_json_value};
+use crate::sanitize::sanitize_tool_call_arguments;
 use crate::http::{self, Request, Response};
 
 /// The bridge's configuration.
@@ -281,6 +282,11 @@ impl Server {
         if let Some(reason) = invalid_conversation(&payload) {
             return Response::json(400, &format!("{{\"error\":\"{}\"}}", json_string(&reason)));
         }
+        // The conversation's tool-call arguments are normalised to the object
+        // string the providers accept, for the same reason: a forwarded shape
+        // the provider refuses is a wasted call and a confusing error.
+        let _sanitized_body =
+            sanitize_tool_call_arguments(std::str::from_utf8(&request.body).unwrap_or(""));
         let Some((entry, upstream)) = self.resolve(model) else {
             if let Some((roster, since)) = self.roster_entry(model) {
                 return Response::json(

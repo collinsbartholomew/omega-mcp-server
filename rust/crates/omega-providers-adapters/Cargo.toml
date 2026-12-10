@@ -9,3 +9,6 @@ license.workspace = true
 [lib]
 name = "omega_providers_adapters"
 path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive"] }

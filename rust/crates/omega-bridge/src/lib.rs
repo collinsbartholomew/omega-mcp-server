@@ -9,6 +9,7 @@
 
 pub mod catalog;
 pub mod http;
+pub mod sanitize;
 pub mod server;
 
 pub use catalog::{

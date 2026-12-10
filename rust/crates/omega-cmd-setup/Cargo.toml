@@ -7,5 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "setup"
+name = "omega-setup"
 path = "src/main.rs"
+
+[dependencies]
+omega-setup = { path = "../omega-setup" }
+omega-installer = { path = "../omega-installer" }
+tempfile = { version = "3.0", optional = true }
+
+[features]
+default = []
+testing = ["tempfile"]

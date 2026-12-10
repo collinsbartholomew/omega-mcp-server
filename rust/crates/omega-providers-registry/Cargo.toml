@@ -9,3 +9,8 @@ license.workspace = true
 [lib]
 name = "omega_providers_registry"
 path = "src/lib.rs"
+
+[dependencies]
+# The provider family table is a settings entry (M2 port of
+# omega/internal/settings), so this crate reads it from omega-settings as data.
+omega-settings = { path = "../omega-settings" }

@@ -23,7 +23,7 @@
 use std::env;
 use std::path::{Component, PathBuf};
 
-use crate::home::{passwd_home, resolve_home};
+use crate::home::resolve_home;
 
 /// The operator's home directory, resolved the same way the OS does. It
 /// returns empty when no source knows the home (see
@@ -289,9 +289,6 @@ pub fn settings_path(lookup: &dyn Fn(&str) -> String) -> String {
 }
 
 /// The passwd-derived home, used by the platform helpers that need it.
-pub(crate) fn passwd_home_public() -> String {
-    passwd_home()
-}
 
 #[cfg(test)]
 mod tests {

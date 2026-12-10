@@ -1,12 +1,217 @@
 //! Rust port of Go package `omega/internal/metrics`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
-//! RUST-PORT-PLAN.md at the repository root.
+//! Prometheus text exposition, hand-written (no external crate).
 //!
 //! ## Go files to port
 //! - `internal/metrics/metrics.go`
 
-/// Placeholder until the port of this crate lands.
-#[allow(dead_code)]
-pub fn placeholder() {}
+use std::sync::RwLock;
+use std::collections::BTreeMap;
+
+/// Internal state protected by a single RwLock.
+struct Inner {
+    requests_total: BTreeMap<String, i64>,
+    request_duration: BTreeMap<String, Vec<f64>>,
+    key_successes: BTreeMap<String, i64>,
+    key_failures: BTreeMap<String, i64>,
+    key_rate_limited: BTreeMap<String, i64>,
+    jobs_total: i64,
+    jobs_failed: i64,
+    jobs_completed: i64,
+}
+
+/// Collects application metrics for Prometheus exposition.
+pub struct Metrics {
+    inner: RwLock<Inner>,
+}
+
+impl Metrics {
+    /// Creates a new metrics collector.
+    pub fn new() -> Self {
+        Metrics {
+            inner: RwLock::new(Inner {
+                requests_total: BTreeMap::new(),
+                request_duration: BTreeMap::new(),
+                key_successes: BTreeMap::new(),
+                key_failures: BTreeMap::new(),
+                key_rate_limited: BTreeMap::new(),
+                jobs_total: 0,
+                jobs_failed: 0,
+                jobs_completed: 0,
+            }),
+        }
+    }
+
+    /// Record an HTTP request metric.
+    pub fn record_request(&self, method: &str, path: &str, status_code: i32, duration: std::time::Duration) {
+        let mut g = self.inner.write().unwrap();
+        let key = format!("{}|{}|{}", method, path, status_text(status_code));
+        *g.requests_total.entry(key).or_insert(0) += 1;
+
+        let dur_key = format!("{}|{}", method, path);
+        let durs = g.request_duration.entry(dur_key).or_insert_with(Vec::new);
+        durs.push(duration.as_secs_f64());
+        if durs.len() > 1000 {
+            durs.drain(..durs.len() - 1000);
+        }
+    }
+
+    /// Record a successful key usage.
+    pub fn record_key_success(&self, key_id: &str) {
+        let mut g = self.inner.write().unwrap();
+        *g.key_successes.entry(key_id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Record a key failure.
+    pub fn record_key_failure(&self, key_id: &str) {
+        let mut g = self.inner.write().unwrap();
+        *g.key_failures.entry(key_id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Record a key rate limit event.
+    pub fn record_key_rate_limited(&self, key_id: &str) {
+        let mut g = self.inner.write().unwrap();
+        *g.key_rate_limited.entry(key_id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Record a job completion.
+    pub fn record_job(&self, success: bool) {
+        let mut g = self.inner.write().unwrap();
+        g.jobs_total += 1;
+        if success {
+            g.jobs_completed += 1;
+        } else {
+            g.jobs_failed += 1;
+        }
+    }
+
+    /// Prometheus text exposition format.
+    ///
+    /// Returns the full exposition as a string in the format:
+    /// `text/plain; version=0.0.4; charset=utf-8` header is the caller's responsibility.
+    pub fn prometheus_exposition(&self) -> String {
+        let g = self.inner.read().unwrap();
+        let mut out = Vec::new();
+
+        // --- Request counters (sorted by key) ---
+        let mut keys: Vec<&str> = g.requests_total.keys().map(|s| s.as_str()).collect();
+        keys.sort();
+        for key in &keys {
+            let parts: Vec<&str> = key.split('|').collect();
+            let method = parts.get(0).copied().unwrap_or(&"").to_string();
+            let path = parts.get(1).copied().unwrap_or(&"").to_string();
+            let status = parts.get(2).copied().unwrap_or(&"").to_string();
+            let value = *g.requests_total.get(*key).unwrap_or(&0) as f64;
+            out.push(format!(
+                "omega_requests_total{{method=\"{}\",path=\"{}\",status=\"{}\"}} {}",
+                method, path, status, format_float(value)
+            ));
+        }
+
+        // --- Request duration averages and counts ---
+        let mut dur_keys: Vec<&str> = g.request_duration.keys().map(|s| s.as_str()).collect();
+        dur_keys.sort();
+        for key in &dur_keys {
+            let durs = match g.request_duration.get(*key) {
+                Some(v) => v.clone(),
+                None => vec![],
+            };
+            if durs.is_empty() {
+                continue;
+            }
+            let sum: f64 = durs.iter().sum();
+            let avg = sum / durs.len() as f64;
+            let parts: Vec<&str> = key.split('|').collect();
+            let method = parts.get(0).unwrap_or(&&&"").to_string();
+            let path = parts.get(1).unwrap_or(&&&"").to_string();
+
+            out.push(format!(
+                "omega_request_duration_seconds_avg{{method=\"{}\",path=\"{}\"}} {}",
+                method, path, format_float(avg)
+            ));
+            out.push(format!(
+                "omega_request_duration_seconds_count{{method=\"{}\",path=\"{}\"}} {}",
+                method, path, format_float(durs.len() as f64)
+            ));
+        }
+
+        // --- Key success/fail/rate-limited (sorted by key) ---
+        write_labeled_key_section(&mut out, "omega_key_successes_total", &g.key_successes);
+        write_labeled_key_section(&mut out, "omega_key_failures_total", &g.key_failures);
+        write_labeled_key_section(&mut out, "omega_key_rate_limited_total", &g.key_rate_limited);
+
+        // --- Job metrics ---
+        write_unlabeled_metric(&mut out, "omega_jobs_total", g.jobs_total as f64);
+        write_unlabeled_metric(&mut out, "omega_jobs_completed_total", g.jobs_completed as f64);
+        write_unlabeled_metric(&mut out, "omega_jobs_failed_total", g.jobs_failed as f64);
+
+        out.join("\n")
+    }
+}
+
+/// Status text for HTTP status codes (equivalent to http.StatusText).
+fn status_text(code: i32) -> &'static str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+/// Write labeled key section (sorted by key), producing lines like:
+/// `omega_key_successes_total{method="GET",path="/api/models",status="200"} 1.0`
+fn write_labeled_key_section(out: &mut Vec<String>, name: &str, map: &BTreeMap<String, i64>) {
+    let mut keys: Vec<&str> = map.keys().map(|s| s.as_str()).collect();
+    keys.sort();
+    for key in &keys {
+        let parts: Vec<&str> = key.split('|').collect();
+        let method = parts.get(0).copied().unwrap_or(&"").to_string();
+        let path = parts.get(1).copied().unwrap_or(&"").to_string();
+        let status = parts.get(2).copied().unwrap_or(&"").to_string();
+        let value = *map.get(*key).unwrap_or(&0) as f64;
+        out.push(format!(
+            "{}{{method=\"{}\",path=\"{}\",status=\"{}\"}} {}",
+            name, method, path, status, format_float(value)
+        ));
+    }
+}
+
+/// Write an unlabeled metric: `name value\n`
+fn write_unlabeled_metric(out: &mut Vec<String>, name: &str, value: f64) {
+    out.push(format!("{} {}", name, format_float(value)));
+}
+
+/// Format a float value the same way the Go code does:
+/// - If v is a whole number, output `int(v).0` (e.g. `1.0`)
+/// - Otherwise, output `int(v*1000)e-3` (e.g. `500e-3` for 0.5)
+fn format_float(v: f64) -> String {
+    // Check if v is a whole number (no fractional part)
+    if v.fract() == 0.0 && !v.is_nan() && !v.is_infinite() {
+        let i = v.abs() as i64;
+        if v > 0.0 {
+            format!("{}.0", i)
+        } else if v < 0.0 {
+            format!("-{}.0", i)
+        } else {
+            "0.0".to_string()
+        }
+    } else {
+        // Non-whole: multiply by 1000, truncate, append e-3
+        let scaled = (v * 1000.0).abs() as i64;
+        let signed = if v < 0.0 { "-" } else { "" };
+        // Format the scaled integer, ensuring at least one digit
+        let scaled_str = if scaled == 0 { "0".to_string() } else { format!("{}", scaled) };
+        format!("{}{}{}e-3", signed, scaled_str, if scaled == 0 { "0" } else { "" })
+    }
+}

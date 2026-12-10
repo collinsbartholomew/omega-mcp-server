@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A served model.
@@ -452,6 +451,20 @@ impl JsonValue {
     pub fn as_object(&self) -> Option<&Vec<(String, JsonValue)>> {
         match self {
             JsonValue::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, JsonValue)>> {
+        match self {
+            JsonValue::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<JsonValue>> {
+        match self {
+            JsonValue::Array(items) => Some(items),
             _ => None,
         }
     }

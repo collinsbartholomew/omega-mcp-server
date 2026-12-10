@@ -9,3 +9,6 @@ license.workspace = true
 [[bin]]
 name = "api"
 path = "src/main.rs"
+
+[dependencies]
+omega-jobs = { path = "../omega-jobs" }
