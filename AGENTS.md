@@ -125,3 +125,24 @@ change that violates a rule below is wrong even if its tests pass.
 28. **The fix for a defect ships with the test that would have caught it.**
 29. **Nothing is committed that is less than the prompt asked for**, and
     nothing is pushed that was not verified running on the live system.
+## Work-division rules (standing instruction from the operator)
+
+29. **Every task goes to an agent; the operator's assistant never carries a
+    task alone.** The permanent implementer roster is fixed: **4x step-5-preview,
+    4x inkling-2-small, 4x inkling-2-mini**. Codebase analysis is a separate
+    roster: **3x laguna-xs-2.1 and 3x nemotron-3.5-super**. mistral-large-4 is
+    excluded from both. A task arriving is dispatched, not absorbed, and an
+    agent that fails on an upstream error is resumed rather than taken over.
+    *Enforced by:* the dispatch rule in every task session.
+30. **Every task must go as fast as possible.** Work is divided so no agent
+    holds a serial dependency the fleet could parallelise, and each agent is
+    told to work in small steps and compile after each one.
+31. **Agents write repo files only with the environment's tools** (the
+    write/edit tools, never heredocs, cat, python or sed for repo files), and
+    **re-read a file before every edit** so a newer state is never overwritten.
+    This rule exists because concurrent writes did clobber each other before it
+    was written down.
+32. **Write files with the editor tools, not shell heredocs.** Every file in
+    this repository is created or edited with the `write`/`edit` tools so the
+    content is reviewable and exact; heredocs are not used. (Restated from the
+    prompt history as the fleet-wide rule it turned out to be.)
