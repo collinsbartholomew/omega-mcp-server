@@ -14,10 +14,23 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
-    pub fn new(id: impl Into<String>, name: impl Into<String>, category: impl Into<String>,
-        capabilities: Vec<String>, key_id: impl Into<String>, base_url: impl Into<String>) -> Self {
-        Self { id: id.into(), name: name.into(), category: category.into(),
-            capabilities, key_id: key_id.into(), base_url: base_url.into(), healthy: true }
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        category: impl Into<String>,
+        capabilities: Vec<String>,
+        key_id: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            category: category.into(),
+            capabilities,
+            key_id: key_id.into(),
+            base_url: base_url.into(),
+            healthy: true,
+        }
     }
 }
 
@@ -109,13 +122,19 @@ impl Client {
     }
 
     pub fn register_agent(&self, capabilities: &str) -> Result<(), String> {
-        let body = format!(r#"{{"agent_id":"{}","capabilities":"{}"}}"#, self.agent_id, capabilities);
+        let body = format!(
+            r#"{{"agent_id":"{}","capabilities":"{}"}}"#,
+            self.agent_id, capabilities
+        );
         self.post("/v1/feed/register", &body)?;
         Ok(())
     }
 
     pub fn heartbeat(&self) -> Result<(), String> {
-        self.post(&format!("/v1/feed/heartbeat?agent_id={}", url_encode(&self.agent_id)), "")?;
+        self.post(
+            &format!("/v1/feed/heartbeat?agent_id={}", url_encode(&self.agent_id)),
+            "",
+        )?;
         Ok(())
     }
 
@@ -158,12 +177,12 @@ impl Client {
 }
 
 fn url_encode(s: &str) -> String {
-    s.chars().map(|c| {
-        match c {
+    s.chars()
+        .map(|c| match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
             _ => format!("%{:02X}", c as u8),
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 pub const INSTRUCTIONS: &str = r#"Model Feed Client (Omega MCP):
@@ -185,8 +204,14 @@ mod tests {
 
     #[test]
     fn test_model_info_creation() {
-        let m = ModelInfo::new("nvidia/flux.1-dev", "FLUX.1-dev", "image",
-            vec!["text_to_image".to_string()], "key-1", "https://api.example.com");
+        let m = ModelInfo::new(
+            "nvidia/flux.1-dev",
+            "FLUX.1-dev",
+            "image",
+            vec!["text_to_image".to_string()],
+            "key-1",
+            "https://api.example.com",
+        );
         assert_eq!(m.id, "nvidia/flux.1-dev");
         assert_eq!(m.category, "image");
         assert!(m.healthy);

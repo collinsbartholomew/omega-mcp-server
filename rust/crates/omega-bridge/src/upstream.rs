@@ -134,7 +134,12 @@ pub(crate) fn copy_client_headers(headers: &[(String, String)]) -> Vec<(String, 
         .filter(|(name, _)| {
             !matches!(
                 name.to_ascii_lowercase().as_str(),
-                "authorization" | "x-goog-api-key" | "x-api-key" | "api-key" | "host" | "content-length"
+                "authorization"
+                    | "x-goog-api-key"
+                    | "x-api-key"
+                    | "api-key"
+                    | "host"
+                    | "content-length"
             )
         })
         .cloned()
@@ -217,12 +222,7 @@ pub(crate) fn post(
     let headers: Vec<(String, String)> = response
         .headers()
         .iter()
-        .map(|(name, value)| {
-            (
-                name.to_string(),
-                value.to_str().unwrap_or("").to_string(),
-            )
-        })
+        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_string()))
         .collect();
     let mut upstream = UpstreamResponse {
         status,

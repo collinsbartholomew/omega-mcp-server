@@ -15,4 +15,7 @@ mod types;
 pub fn placeholder() {}
 
 /// Re-exported type aliases and the Registry struct.
-pub use types::{ModelCategory, AccessType, Capability, ModelEntry, AccessInfo, EndpointInfo, ModelLimits, OutputInfo, ProductionInfo, HealthInfo, Registry, GLOBAL_REGISTRY};
+pub use types::{
+    AccessInfo, AccessType, Capability, EndpointInfo, GLOBAL_REGISTRY, HealthInfo, ModelCategory,
+    ModelEntry, ModelLimits, OutputInfo, ProductionInfo, Registry,
+};

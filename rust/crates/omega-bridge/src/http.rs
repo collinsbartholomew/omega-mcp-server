@@ -234,7 +234,11 @@ impl Response {
 
     /// A streaming response: headers are written, then the reader's bytes are
     /// relayed as HTTP chunks as they arrive.
-    pub fn streaming(status: u16, headers: Vec<(String, String)>, stream: Box<dyn Read + Send>) -> Self {
+    pub fn streaming(
+        status: u16,
+        headers: Vec<(String, String)>,
+        stream: Box<dyn Read + Send>,
+    ) -> Self {
         Response {
             status,
             headers,
@@ -341,8 +345,11 @@ mod tests {
         let mut client = TcpStream::connect(address).expect("connect");
         client
             .write_all(
-                format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n", super::MAX_REQUEST_BODY + 1)
-                    .as_bytes(),
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    super::MAX_REQUEST_BODY + 1
+                )
+                .as_bytes(),
             )
             .expect("send");
         let result = server.join().expect("server");
@@ -356,8 +363,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let request = read_request(&mut stream).expect("read");
-            let mut response =
-                Response::json(200, &format!("{{\"path\":\"{}\"}}", request.route));
+            let mut response = Response::json(200, &format!("{{\"path\":\"{}\"}}", request.route));
             response.write_to(&mut stream).expect("write");
             request
         });
