@@ -256,19 +256,3 @@ pub fn string_field(document: &Json, key: &str) -> Option<String> {
         _ => None,
     }
 }
-
-/// Reads the JSON object field `key` as a number, defaulting to zero.
-pub fn number_field(document: &Json, key: &str) -> f64 {
-    document
-        .get(key)
-        .and_then(|value| value.as_f64())
-        .unwrap_or(0.0)
-}
-
-/// Reads the JSON array field `key`.
-pub fn array_field<'a>(document: &'a Json, key: &str) -> Option<&'a Vec<Json>> {
-    match document.get(key) {
-        Some(Json::Array(items)) => Some(items),
-        _ => None,
-    }
-}

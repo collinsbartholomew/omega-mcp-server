@@ -1,86 +1,186 @@
 //! Rust port of the `media-mcp` binary (Go: `omega/cmd/media-mcp/main.go`).
 //!
-//! This binary provides the MCP server for Omega production tools.
-//! It handles both HTTP and stdio transports, with middleware for
-//! output sanitization (control byte stripping and character capping).
+//! The binary loads its configuration, refuses to start when the MCP surface
+//! is disabled, wires the tool set to the production engine and the stores,
+//! and serves the MCP protocol over stdio (the default) or streamable HTTP on
+//! `127.0.0.1:<port>` behind `/mcp`. Every outgoing tool result goes through
+//! the sanitising middleware: control bytes stripped, text capped.
 
-use std::io::{self, BufRead, Write};
+mod backends;
+mod deps;
+mod http;
+mod tools;
 
-/// Default tool output cap (30,000 characters), matching Go's DefaultToolOutputCap.
-// DEFAULT_TOOL_OUTPUT_CAP is the tool-result cap the sanitising middleware
-// enforces; the middleware wiring lands with the tool handlers.
-#[allow(dead_code)]
-const DEFAULT_TOOL_OUTPUT_CAP: usize = 30_000;
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-/// Reads a line-delimited message from stdin.
-fn read_message() -> io::Result<String> {
-    let stdin = io::stdin();
-    let mut line = String::new();
-    stdin.lock().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+use omega_config::{self, Config};
+use omega_mcp::{Implementation, McpServer};
+use omega_production::Assembler;
+
+use backends::{ContinuityStoreImpl, JobStore, ModelCatalog};
+use deps::{
+    ContinuityStore, JobManager, MediaEngine, ModelSource, ProductionStore, sanitize_dsn_err,
+};
+use tools::ToolServer;
+
+/// The flag the signal handlers set and the idle loop polls: a std-only port
+/// has no `context.Context`, so the flag is the channel between the two.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// How long the idle loop waits before it looks at the flag again.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+// libc's `signal`, declared by hand because this crate takes no crates.io
+// dependencies. `std` links libc on unix already.
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "signal"]
+    fn signal(signum: i32, handler: Option<extern "C" fn(i32)>) -> Option<extern "C" fn(i32)>;
 }
 
-/// Writes a message to stdout.
-fn write_message(msg: &str) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    handle.write_all(msg.as_bytes())?;
-    handle.write_all(b"\n")?;
-    handle.flush()?;
-    Ok(())
+#[cfg(unix)]
+const SIGINT: i32 = 2;
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+
+/// The C entry point the signal table points at. Storing to an `AtomicBool` is
+/// async-signal-safe, which is the whole reason the flag exists.
+#[cfg(unix)]
+extern "C" fn request_shutdown(_signal: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-/// Initializes the MCP client with a handshake.
-fn do_handshake() -> bool {
-    // Write the initialize response
-    let init_response =
-        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#;
-
-    if let Err(e) = write_message(init_response) {
-        eprintln!("Failed to write init response: {}", e);
-        return false;
+/// Installs the SIGINT/SIGTERM handlers, which is Go's `signal.NotifyContext`.
+#[cfg(unix)]
+fn install_signal_handlers() {
+    // SAFETY: `signal` is libc's, which `std` already links on unix; the
+    // handler is a plain function that performs one atomic store.
+    unsafe {
+        signal(SIGINT, Some(request_shutdown));
+        signal(SIGTERM, Some(request_shutdown));
     }
-    true
 }
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
 
 fn main() {
-    eprintln!("Omega Media MCP server (Rust port)");
+    let cfg = match omega_config::load() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("invalid configuration: {}", err);
+            std::process::exit(1);
+        }
+    };
+    if !cfg.mcp.enabled {
+        // The MCP server is a config choice: when it is off the client must not
+        // launch it, and a launched server refuses instead of half-starting.
+        eprintln!("omega MCP server is disabled (mcp.enabled=false); nothing to serve");
+        return;
+    }
 
-    // Perform the MCP handshake
-    if !do_handshake() {
+    install_signal_handlers();
+    eprintln!(
+        "Starting Omega Media MCP server ({} {}, {} transport)",
+        cfg.mcp.name, cfg.mcp.version, cfg.mcp.transport
+    );
+
+    // The production tools answer from the database. Without one they report
+    // that the data is unavailable instead of returning placeholders, which is
+    // the state this binary serves in: the store is in-memory.
+    let store: Arc<dyn ProductionStore> = Arc::new(omega_production::InMemoryStore::new());
+    let continuity = match std::env::var("OMEGA_CONTINUITY_STORE").as_deref() {
+        // "none" leaves the continuity tools reporting that the data is not
+        // configured, which is what the Go nil-handle case did.
+        Ok("none") => ContinuityStoreImpl::empty(),
+        _ => ContinuityStoreImpl::in_memory(),
+    };
+    let continuity: Arc<dyn ContinuityStore> = Arc::new(continuity);
+    let models: Arc<dyn ModelSource> = ModelCatalog::load(&model_catalogue_path()).shared();
+    let jobs: Arc<dyn JobManager> = JobStore::new().shared();
+    let engine: Arc<dyn MediaEngine> = Arc::new(Assembler::new());
+
+    let tools = Arc::new(
+        ToolServer::new(jobs, models)
+            .with_engine(Arc::clone(&engine))
+            .with_production(Arc::clone(&store))
+            .with_continuity(Arc::clone(&continuity)),
+    );
+
+    let mut server = McpServer::new(
+        Implementation::new(&cfg.mcp.name, &cfg.mcp.version),
+        cfg.mcp.tool_output_cap.max(0) as usize,
+    );
+    tools::register_tools(&mut server, tools);
+
+    let served = match cfg.mcp.transport.as_str() {
+        "http" => http::serve(
+            &server,
+            "127.0.0.1",
+            cfg.server.port,
+            &std::env::var("OMEGA_API_KEYS").unwrap_or_default(),
+            &std::env::var("OMEGA_CORS_ORIGINS").unwrap_or_default(),
+        ),
+        _ => {
+            eprintln!("Server initialized. Ready to receive messages.");
+            serve_stdio(&server)
+        }
+    };
+    if let Err(err) = served {
+        if err.kind() == std::io::ErrorKind::Other {
+            return;
+        }
+        eprintln!("transport error: {}", err);
         std::process::exit(1);
     }
-
-    eprintln!("Server initialized. Ready to receive messages.");
-
-    // Simple message loop - in production this would handle full JSON-RPC
-    loop {
-        match read_message() {
-            Ok(msg) => {
-                if msg.is_empty() {
-                    continue;
-                }
-                // Echo the message for verification
-                if let Err(e) = write_message(&format!("received: {}", msg.len())) {
-                    eprintln!("Failed to write response: {}", e);
-                }
-            }
-            Err(e) => {
-                eprintln!("Error reading input: {}", e);
-                break;
-            }
-        }
-    }
-
     eprintln!("Server shutting down");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_cap() {
-        assert_eq!(DEFAULT_TOOL_OUTPUT_CAP, 30_000);
+/// Reads newline-delimited JSON-RPC frames and answers each one, until the
+/// reader ends or a signal asks the server to stop.
+fn serve_stdio(server: &McpServer) -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        line.clear();
+        // A signal interrupts the blocking read: the read is retried after the
+        // flag is honoured, so the loop notices the shutdown request.
+        let read = match stdin.lock().read_line(&mut line) {
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if read == 0 {
+            return Ok(());
+        }
+        if let Some(frame) = server.dispatch(&line) {
+            writeln!(stdout, "{}", frame)?;
+            stdout.flush()?;
+        }
+        std::thread::sleep(SHUTDOWN_POLL_INTERVAL / 5);
     }
+}
+
+/// The path the model catalogue is read from: the environment's choice, or the
+/// repository's default document.
+fn model_catalogue_path() -> String {
+    std::env::var("OMEGA_MODELS_FILE").unwrap_or_else(|_| "configs/models.json".to_string())
+}
+
+/// Writes a log line about a dependency that was not configured, the way the
+/// Go binary's "running without persistence" warnings did.
+#[allow(dead_code)]
+fn warn_unconfigured(_cfg: &Config, dependency: &str) {
+    eprintln!(
+        "Warning: {} is unavailable, running in-memory only: {}",
+        dependency,
+        sanitize_dsn_err(&format!("{} not configured", dependency))
+    );
 }
