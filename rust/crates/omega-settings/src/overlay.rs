@@ -286,20 +286,30 @@ mod tests {
 
         // set a known path
         let merged = overlaid(json_doc(r#"{"autoservices":{"interval":"5m"}}"#));
-        assert_eq!(merged.auto_services.interval, Duration(5 * 60 * 1_000_000_000));
+        assert_eq!(
+            merged.auto_services.interval,
+            Duration(5 * 60 * 1_000_000_000)
+        );
 
         // set a list element path
         let merged = overlaid(json_doc(
             r#"{"media_fix":{"db_roots":["/sessions/one","/sessions/two"]}}"#,
         ));
-        assert_eq!(merged.media_fix.db_roots, vec!["/sessions/one", "/sessions/two"]);
+        assert_eq!(
+            merged.media_fix.db_roots,
+            vec!["/sessions/one", "/sessions/two"]
+        );
 
         // set a free-form providers.accounts key
         let merged = overlaid(json_doc(
             r#"{"providers":{"accounts":{"NVIDIA_AGENT_1":"nvapi-1=sk-live"}}}"#,
         ));
         assert_eq!(
-            merged.providers.accounts.get("NVIDIA_AGENT_1").map(String::as_str),
+            merged
+                .providers
+                .accounts
+                .get("NVIDIA_AGENT_1")
+                .map(String::as_str),
             Some("nvapi-1=sk-live")
         );
 
@@ -313,7 +323,10 @@ mod tests {
         let mut doc = json_doc(r#"{"autoservices":{"interval":"5m"}}"#);
         delete_dotted(&mut doc, "media_fix.threshold");
         let merged = overlaid(doc);
-        assert_eq!(merged.auto_services.interval, Duration(5 * 60 * 1_000_000_000));
+        assert_eq!(
+            merged.auto_services.interval,
+            Duration(5 * 60 * 1_000_000_000)
+        );
         assert_eq!(merged.media_fix.threshold, 2);
 
         // restoreFamilyIdentity keeps the overlaid identity fields and anchors

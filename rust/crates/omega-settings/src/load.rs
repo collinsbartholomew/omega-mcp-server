@@ -366,7 +366,6 @@ fn set_mode(path: &str, mode: u32) -> Result<(), String> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,9 +392,16 @@ mod tests {
     fn load_uses_defaults_when_file_missing() {
         let dir = temp_dir("load-defaults");
         let lookup = home_lookup(&dir);
-        let path = dir.join("does-not-exist.json").to_str().expect("path").to_string();
+        let path = dir
+            .join("does-not-exist.json")
+            .to_str()
+            .expect("path")
+            .to_string();
         let loaded = load(&path, &lookup).expect("load");
-        assert_eq!(loaded.auto_services.interval, Duration(10 * 60 * 1_000_000_000));
+        assert_eq!(
+            loaded.auto_services.interval,
+            Duration(10 * 60 * 1_000_000_000)
+        );
         assert_eq!(loaded.auto_services.concurrency, 3);
         assert!(loaded.auto_services.probing_enabled);
         assert_eq!(loaded.providers.families.len(), 4);
@@ -412,12 +418,19 @@ mod tests {
             r#"{"autoservices":{"interval":"5m","concurrency":8},"media_fix":{"threshold":5}}"#,
         )
         .expect("load");
-        assert_eq!(loaded.auto_services.interval, Duration(5 * 60 * 1_000_000_000));
+        assert_eq!(
+            loaded.auto_services.interval,
+            Duration(5 * 60 * 1_000_000_000)
+        );
         assert_eq!(loaded.auto_services.concurrency, 8);
         assert_eq!(loaded.media_fix.threshold, 5);
         assert_eq!(loaded.media_fix.keep, 1);
 
-        let path = write_file(&dir, "settings.json", r#"{"autoservices":{"intervall":"5m"}}"#);
+        let path = write_file(
+            &dir,
+            "settings.json",
+            r#"{"autoservices":{"intervall":"5m"}}"#,
+        );
         let error = load(&path, &home_lookup(&dir)).expect_err("typo must be rejected");
         assert!(error.contains("unknown field"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);

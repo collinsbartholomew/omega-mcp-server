@@ -140,7 +140,8 @@ fn load_signing_key_round_trips() {
     {
         use std::io::Write as _;
         let mut file = std::fs::File::create(&key_path).expect("create key");
-        file.write_all(b64_encode(&private).as_bytes()).expect("write key");
+        file.write_all(b64_encode(&private).as_bytes())
+            .expect("write key");
     }
     let loaded = omega_updater::load_signing_key(key_path.to_str().unwrap()).expect("load key");
     assert_eq!(loaded, private);
@@ -168,7 +169,11 @@ fn verify_artifact_downloads_checks_and_verifies() {
         let path = request.split_whitespace().nth(1).unwrap_or("/");
         match path {
             "/artifact.tar.gz" => (200, body_for_server.clone(), "application/octet-stream"),
-            "/artifact.tar.gz.sig" => (200, signature_for_server.clone(), "application/octet-stream"),
+            "/artifact.tar.gz.sig" => (
+                200,
+                signature_for_server.clone(),
+                "application/octet-stream",
+            ),
             _ => (404, Vec::new(), "application/octet-stream"),
         }
     });
@@ -257,16 +262,21 @@ fn manifest_fixture_parses_all_fields() {
     let manifest = manifest::fetch_manifest(&agent, &format!("{base}/latest.json"), false)
         .expect("manifest parses");
     assert_eq!(manifest.version, "1.4.0");
-    assert_eq!(manifest.published_at.as_deref(), Some("2026-12-10T00:00:00Z"));
+    assert_eq!(
+        manifest.published_at.as_deref(),
+        Some("2026-12-10T00:00:00Z")
+    );
     assert_eq!(manifest.notes.as_deref(), Some("the notes"));
     assert_eq!(manifest.built_by.as_deref(), Some("omega-release 1.4.0"));
     let linux = &manifest.platforms["linux-amd64"];
     assert_eq!(linux.sha256.as_deref(), Some("abc123"));
     assert_eq!(linux.size, Some(12345));
-    assert!(linux
-        .url
-        .as_deref()
-        .is_some_and(|url| url.ends_with(&linux.name)));
+    assert!(
+        linux
+            .url
+            .as_deref()
+            .is_some_and(|url| url.ends_with(&linux.name))
+    );
     let windows = &manifest.platforms["windows-amd64"];
     // An explicit artifact URL is never rewritten.
     assert_eq!(
@@ -292,7 +302,8 @@ fn the_token_only_goes_to_github_hosts() {
     unsafe {
         std::env::set_var("OMEGA_UPDATE_TOKEN", "ghp_test_token");
     }
-    let github = http::authorization("https://github.com/owner/repo/releases/latest/download/latest.json");
+    let github =
+        http::authorization("https://github.com/owner/repo/releases/latest/download/latest.json");
     let api = http::authorization("https://api.github.com/repos/owner/repo/releases/latest");
     let other = http::authorization("https://mirror.example.com/latest.json");
     unsafe {
@@ -320,8 +331,7 @@ fn artifact_name_resolution_matches_the_manifest_url_directory() {
 }
 
 fn b64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let mut bits: u32 = 0;
@@ -364,6 +374,9 @@ fn compare_versions_matches_the_go_table() {
     for (a, b, want_sign) in cases {
         let got = compare_versions(a, b);
         let got_sign = got.signum();
-        assert_eq!(got_sign, want_sign, "compare_versions({a:?}, {b:?}) = {got}");
+        assert_eq!(
+            got_sign, want_sign,
+            "compare_versions({a:?}, {b:?}) = {got}"
+        );
     }
 }
