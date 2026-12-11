@@ -212,7 +212,10 @@ pub fn register_tools(server: &mut omega_mcp::McpServer, tools: Arc<ToolServer>)
         "list_models",
         schema(
             &[
-                ("category", "Filter by model category: image, video, audio, 3d"),
+                (
+                    "category",
+                    "Filter by model category: image, video, audio, 3d",
+                ),
                 ("approved", "Only return production-approved models"),
             ],
             &[],
@@ -372,7 +375,10 @@ pub fn register_tools(server: &mut omega_mcp::McpServer, tools: Arc<ToolServer>)
         server,
         &tools,
         "get_character_reference",
-        schema(&[("character_id", "The character to look up")], &["character_id"]),
+        schema(
+            &[("character_id", "The character to look up")],
+            &["character_id"],
+        ),
         get_character_reference,
     );
     register(
@@ -399,7 +405,10 @@ pub fn register_tools(server: &mut omega_mcp::McpServer, tools: Arc<ToolServer>)
         server,
         &tools,
         "assemble_timeline",
-        schema(&[("clip_ids", "The assets to assemble, in order")], &["clip_ids"]),
+        schema(
+            &[("clip_ids", "The assets to assemble, in order")],
+            &["clip_ids"],
+        ),
         assemble_timeline,
     );
     register(
@@ -433,7 +442,10 @@ fn list_models(tools: &ToolServer, input: &Json) -> Result<Json, String> {
                 ("provider".to_string(), Json::String(model.provider.clone())),
                 ("category".to_string(), Json::String(model.category.clone())),
                 ("name".to_string(), Json::String(model.name.clone())),
-                ("media_type".to_string(), Json::String(model.media_type.clone())),
+                (
+                    "media_type".to_string(),
+                    Json::String(model.media_type.clone()),
+                ),
                 ("approved".to_string(), Json::Bool(model.approved)),
                 ("healthy".to_string(), Json::Bool(model.healthy)),
                 ("asynchronous".to_string(), Json::Bool(model.asynchronous)),
@@ -448,7 +460,10 @@ fn list_models(tools: &ToolServer, input: &Json) -> Result<Json, String> {
             ])
         })
         .collect();
-    Ok(json::object(vec![("models".to_string(), Json::Array(models))]))
+    Ok(json::object(vec![(
+        "models".to_string(),
+        Json::Array(models),
+    )]))
 }
 
 fn generate_image(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -490,7 +505,13 @@ fn edit_image(tools: &ToolServer, input: &Json) -> Result<Json, String> {
         id: asset_ref,
         r#type: "image".to_string(),
     }];
-    Ok(accepted(tools.jobs.submit(&model_id, &prompt, &[], &assets, "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        &prompt,
+        &[],
+        &assets,
+        "",
+    )?))
 }
 
 fn generate_video(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -503,7 +524,13 @@ fn generate_video(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     if duration > 0 {
         params.push(("duration".to_string(), duration.to_string()));
     }
-    Ok(accepted(tools.jobs.submit(&model_id, &prompt, &params, &[], "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        &prompt,
+        &params,
+        &[],
+        "",
+    )?))
 }
 
 fn animate_image(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -514,7 +541,13 @@ fn animate_image(tools: &ToolServer, input: &Json) -> Result<Json, String> {
         id: asset_ref,
         r#type: "image".to_string(),
     }];
-    Ok(accepted(tools.jobs.submit(&model_id, &prompt, &[], &assets, "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        &prompt,
+        &[],
+        &assets,
+        "",
+    )?))
 }
 
 fn generate_speech(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -526,21 +559,39 @@ fn generate_speech(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     if let Some(voice_ref) = string_field(input, "voice_ref") {
         params.push(("voice_reference".to_string(), voice_ref));
     }
-    Ok(accepted(tools.jobs.submit(&model_id, &text, &params, &[], "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        &text,
+        &params,
+        &[],
+        "",
+    )?))
 }
 
 fn generate_sound_effect(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     let model_id = required(input, "model_id")?;
     let prompt = required(input, "prompt")?;
     validate_generation_input(&model_id, &prompt, 0, 0, 0)?;
-    Ok(accepted(tools.jobs.submit(&model_id, &prompt, &[], &[], "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        &prompt,
+        &[],
+        &[],
+        "",
+    )?))
 }
 
 fn generate_3d_asset(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     let model_id = required(input, "model_id")?;
     let prompt = required(input, "prompt")?;
     validate_generation_input(&model_id, &prompt, 0, 0, 0)?;
-    Ok(accepted(tools.jobs.submit(&model_id, &prompt, &[], &[], "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        &prompt,
+        &[],
+        &[],
+        "",
+    )?))
 }
 
 fn transcribe_audio(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -550,7 +601,13 @@ fn transcribe_audio(tools: &ToolServer, input: &Json) -> Result<Json, String> {
         id: asset_ref,
         r#type: "audio".to_string(),
     }];
-    Ok(accepted(tools.jobs.submit(&model_id, "", &[], &assets, "")?))
+    Ok(accepted(tools.jobs.submit(
+        &model_id,
+        "",
+        &[],
+        &assets,
+        "",
+    )?))
 }
 
 // ---------------------------------------------------------------------------
@@ -572,10 +629,7 @@ fn submit_job(tools: &ToolServer, input: &Json) -> Result<Json, String> {
 
 fn get_job_status(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     let job_id = required(input, "job_id")?;
-    Ok(job_answer(
-        &tools.jobs.get_status(&job_id)?,
-        &[],
-    )?)
+    Ok(job_answer(&tools.jobs.get_status(&job_id)?, &[])?)
 }
 
 fn cancel_job(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -732,7 +786,10 @@ fn check_continuity(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     let result = continuity.check_continuity(&shot_id, &next_shot_id)?;
     Ok(json::object(vec![
         ("shot_id".to_string(), Json::String(result.shot_id)),
-        ("next_shot_id".to_string(), Json::String(result.next_shot_id)),
+        (
+            "next_shot_id".to_string(),
+            Json::String(result.next_shot_id),
+        ),
         ("consistent".to_string(), Json::Bool(result.consistent)),
         (
             "issues".to_string(),
@@ -924,9 +981,15 @@ fn character_reference(reference: &omega_continuity::CharacterRef) -> Json {
             "age_appearance".to_string(),
             Json::String(reference.age_appearance.clone()),
         ),
-        ("clothing".to_string(), Json::String(reference.clothing.clone())),
+        (
+            "clothing".to_string(),
+            Json::String(reference.clothing.clone()),
+        ),
         ("locked".to_string(), Json::Bool(reference.locked)),
-        ("version".to_string(), Json::Number(reference.version.to_string())),
+        (
+            "version".to_string(),
+            Json::Number(reference.version.to_string()),
+        ),
     ])
 }
 
@@ -935,8 +998,14 @@ fn scene_spec(spec: &omega_continuity::SceneSpec) -> Json {
     json::object(vec![
         ("id".to_string(), Json::String(spec.id.clone())),
         ("shot_id".to_string(), Json::String(spec.shot_id.clone())),
-        ("start_state".to_string(), Json::String(spec.start_state.clone())),
-        ("end_state".to_string(), Json::String(spec.end_state.clone())),
+        (
+            "start_state".to_string(),
+            Json::String(spec.start_state.clone()),
+        ),
+        (
+            "end_state".to_string(),
+            Json::String(spec.end_state.clone()),
+        ),
         (
             "camera_position".to_string(),
             Json::String(spec.camera_position.clone()),
@@ -1045,7 +1114,9 @@ mod tests {
         let (tools, _) = with_continuity();
         let answer = register_asset(
             &tools,
-            &document(r#"{"asset_ref":"clip-1.mp4","type":"video","metadata":"{\"source\":\"test\"}"}"#),
+            &document(
+                r#"{"asset_ref":"clip-1.mp4","type":"video","metadata":"{\"source\":\"test\"}"}"#,
+            ),
         )
         .expect("the asset registers");
         let asset_id = answer.get("asset_id").and_then(Json::as_str).unwrap_or("");
@@ -1060,7 +1131,11 @@ mod tests {
             &document(r#"{"asset_ref":"clip-2.mp4","type":"video"}"#),
         )
         .expect("the asset registers");
-        let id = id.get("asset_id").and_then(Json::as_str).unwrap().to_string();
+        let id = id
+            .get("asset_id")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
         let answer = approve_asset(
             &tools,
             &document(&format!(r#"{{"asset_id":"{}","approved":"true"}}"#, id)),
@@ -1073,8 +1148,11 @@ mod tests {
             answer
         );
 
-        let err = approve_asset(&tools, &document(r#"{"asset_id":"nope","approved":"true"}"#))
-            .expect_err("a missing asset fails");
+        let err = approve_asset(
+            &tools,
+            &document(r#"{"asset_id":"nope","approved":"true"}"#),
+        )
+        .expect_err("a missing asset fails");
         assert!(err.contains("not found"), "{}", err);
     }
 
@@ -1106,7 +1184,10 @@ mod tests {
         );
         match answer {
             Ok(answer) => {
-                let timeline_id = answer.get("timeline_id").and_then(Json::as_str).unwrap_or("");
+                let timeline_id = answer
+                    .get("timeline_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
                 assert!(timeline_id.starts_with("tl_"), "{}", timeline_id);
                 assert_eq!(
                     answer.get("status"),
@@ -1116,11 +1197,7 @@ mod tests {
             Err(err) => {
                 // Without ffmpeg the engine says so; the timeline was still
                 // created and marked failed.
-                assert!(
-                    err.contains("assembling timeline"),
-                    "{}",
-                    err
-                );
+                assert!(err.contains("assembling timeline"), "{}", err);
             }
         }
         let _ = tools;
@@ -1129,8 +1206,11 @@ mod tests {
     #[test]
     fn export_video_refuses_a_format_the_exporter_does_not_produce() {
         let (tools, _) = with_continuity();
-        let err = export_video(&tools, &document(r#"{"timeline_id":"tl_1","format":"avi"}"#))
-            .expect_err("an unsupported container is refused");
+        let err = export_video(
+            &tools,
+            &document(r#"{"timeline_id":"tl_1","format":"avi"}"#),
+        )
+        .expect_err("an unsupported container is refused");
         assert!(err.contains("unsupported export format"), "{}", err);
         assert!(err.contains("mp4, mov or mkv"), "{}", err);
     }
@@ -1150,15 +1230,30 @@ mod tests {
         let tools = ToolServer::new(JobStore::new().shared(), ModelCatalog::empty().shared());
         let err = get_character_reference(&tools, &document(r#"{"character_id":"hero"}"#))
             .expect_err("no continuity store means no reference");
-        assert!(err.contains("get_character_reference needs the character references"), "{}", err);
+        assert!(
+            err.contains("get_character_reference needs the character references"),
+            "{}",
+            err
+        );
 
         let err = assemble_timeline(&tools, &document(r#"{"clip_ids":["one"]}"#))
             .expect_err("no store means no timeline");
-        assert!(err.contains("assemble_timeline needs the asset library"), "{}", err);
+        assert!(
+            err.contains("assemble_timeline needs the asset library"),
+            "{}",
+            err
+        );
 
-        let err = export_video(&tools, &document(r#"{"timeline_id":"tl_1","format":"mp4"}"#))
-            .expect_err("no store means no export");
-        assert!(err.contains("export_video needs the timeline store"), "{}", err);
+        let err = export_video(
+            &tools,
+            &document(r#"{"timeline_id":"tl_1","format":"mp4"}"#),
+        )
+        .expect_err("no store means no export");
+        assert!(
+            err.contains("export_video needs the timeline store"),
+            "{}",
+            err
+        );
     }
 
     #[test]
@@ -1195,12 +1290,20 @@ mod tests {
             &document(r#"{"model_id":"nvidia.flux.1-dev","prompt":"a lighthouse"}"#),
         )
         .expect("the job is queued");
-        let job_id = answer.get("job_id").and_then(Json::as_str).unwrap().to_string();
+        let job_id = answer
+            .get("job_id")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
 
         let status = get_job_status(&tools, &document(&format!(r#"{{"job_id":"{}"}}"#, job_id)))
             .expect("the status answers");
         assert!(
-            !status.get("status").and_then(Json::as_str).unwrap_or("").is_empty(),
+            !status
+                .get("status")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .is_empty(),
             "{:?}",
             status
         );
@@ -1232,8 +1335,11 @@ mod tests {
         assert!(err.contains("duration must be between"), "{}", err);
 
         let long = "x".repeat(MAX_PROMPT_LENGTH + 1);
-        let err = generate_speech(&tools, &document(&format!(r#"{{"model_id":"m","prompt":"{}"}}"#, long)))
-            .expect_err("an over-long prompt is refused");
+        let err = generate_speech(
+            &tools,
+            &document(&format!(r#"{{"model_id":"m","prompt":"{}"}}"#, long)),
+        )
+        .expect_err("an over-long prompt is refused");
         assert!(err.contains("maximum length"), "{}", err);
     }
 

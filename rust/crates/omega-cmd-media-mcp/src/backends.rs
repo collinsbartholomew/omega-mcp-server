@@ -10,9 +10,7 @@ use std::sync::Mutex;
 
 use omega_continuity::{CharacterRef, ContinuityCheckResult, Manager, SceneSpec};
 use omega_jobs::{GenerationRequest, InMemoryOrchestrator, Job};
-use omega_production::{
-    Asset, Clip, Export, InMemoryStore, Timeline,
-};
+use omega_production::{Asset, Clip, Export, InMemoryStore, Timeline};
 use omega_settings::json::{self, Json};
 
 use crate::deps::{
@@ -88,7 +86,8 @@ impl ProductionStore for InMemoryStore {
     }
 
     fn create_timeline(&self, timeline: &mut Timeline) -> Result<(), String> {
-        omega_production::StoreBackend::create_timeline(self, timeline).map_err(|err| err.to_string())
+        omega_production::StoreBackend::create_timeline(self, timeline)
+            .map_err(|err| err.to_string())
     }
 
     fn set_timeline_status(&self, timeline_id: &str, status: &str) -> Result<(), String> {
@@ -97,7 +96,8 @@ impl ProductionStore for InMemoryStore {
     }
 
     fn get_timeline(&self, timeline_id: &str) -> Result<Timeline, String> {
-        omega_production::StoreBackend::get_timeline(self, timeline_id).map_err(|err| err.to_string())
+        omega_production::StoreBackend::get_timeline(self, timeline_id)
+            .map_err(|err| err.to_string())
     }
 
     fn record_export(&self, export: &Export) -> Result<(), String> {
@@ -217,12 +217,13 @@ impl JobManager for JobStore {
                 ..Default::default()
             })
             .collect();
-        request.idempotency_key = (!idempotency_key.is_empty()).then(|| idempotency_key.to_string());
+        request.idempotency_key =
+            (!idempotency_key.is_empty()).then(|| idempotency_key.to_string());
 
-        let job = self.orchestrator.submit(Job::new(
-            crate::deps::new_id("job"),
-            model_id.to_string(),
-        ).tap(|job| job.request = Some(request)));
+        let job = self.orchestrator.submit(
+            Job::new(crate::deps::new_id("job"), model_id.to_string())
+                .tap(|job| job.request = Some(request)),
+        );
         Ok(job_view(&job?))
     }
 

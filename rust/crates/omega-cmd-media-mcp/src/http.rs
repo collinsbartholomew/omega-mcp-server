@@ -11,7 +11,13 @@ use omega_bridge::http::{self, Request, Response};
 use omega_mcp::McpServer;
 
 /// Serves the MCP surface over HTTP until the listener is closed.
-pub fn serve(server: &McpServer, bind: &str, port: u16, api_keys: &str, cors_origins: &str) -> std::io::Result<()> {
+pub fn serve(
+    server: &McpServer,
+    bind: &str,
+    port: u16,
+    api_keys: &str,
+    cors_origins: &str,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind((bind, port))?;
     for stream in listener.incoming() {
         match stream {

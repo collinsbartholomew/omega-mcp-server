@@ -10,9 +10,7 @@
 
 use std::collections::HashMap;
 
-use omega_continuity::{
-    CharacterRef, ContinuityCheckResult, SceneSpec,
-};
+use omega_continuity::{CharacterRef, ContinuityCheckResult, SceneSpec};
 use omega_production::{Asset, Clip, Export, Timeline};
 
 /// The JSON value every tool answer and every document travels in.
