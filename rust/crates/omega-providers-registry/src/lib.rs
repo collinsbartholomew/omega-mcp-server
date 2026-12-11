@@ -1,18 +1,14 @@
 //! Rust port of Go package `omega/internal/providers/registry`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
+//! The port is partial: [`types`] (the registry data model) is in place; the
+//! loader (`loader.go`) is not ported yet. Porting notes live in
 //! RUST-PORT-PLAN.md at the repository root.
 //!
-//! ## Go files to port
-//! - `internal/providers/registry/types.go`
-//! - `internal/providers/registry/loader.go`
+//! ## Go files
+//! - `internal/providers/registry/types.go` (ported)
+//! - `internal/providers/registry/loader.go` (not ported)
 
 mod types;
-
-/// Placeholder until the port of this crate lands.
-#[allow(dead_code)]
-pub fn placeholder() {}
 
 /// Re-exported type aliases and the Registry struct.
 pub use types::{

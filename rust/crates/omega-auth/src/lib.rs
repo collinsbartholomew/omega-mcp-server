@@ -21,8 +21,3 @@ pub mod credentials;
 pub mod digest;
 pub mod env;
 pub mod store;
-
-/// Placeholder kept so the crate has a public surface even before every
-/// module is ported.
-#[allow(dead_code)]
-pub fn placeholder() {}

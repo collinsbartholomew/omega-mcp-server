@@ -14,8 +14,3 @@ pub mod logger;
 pub mod rate;
 pub mod requestid;
 pub mod timeout;
-
-/// Placeholder kept so the crate has a public surface even before every
-/// middleware is ported.
-#[allow(dead_code)]
-pub fn placeholder() {}
