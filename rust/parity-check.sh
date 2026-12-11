@@ -5,7 +5,7 @@
 set -eu
 
 GO_BIN=${GO_BIN:-/usr/bin/omega-auto-services}
-RUST_BIN=${RUST_BIN:-rust/target/debug/auto-services}
+RUST_BIN=${RUST_BIN:-$(dirname "$0")/target/debug/auto-services}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
