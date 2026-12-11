@@ -518,28 +518,27 @@ impl Server {
             return self.config.allow_anonymous;
         }
         for (name, value) in &request.headers {
-            if name.eq_ignore_ascii_case("Authorization") {
-                if let Some(token) = value.strip_prefix("Bearer ") {
-                    return constant_time_eq(token, &self.config.auth_token)
-                        || self.anonymous_allowed();
-                }
+            if name.eq_ignore_ascii_case("Authorization")
+                && let Some(token) = value.strip_prefix("Bearer ")
+            {
+                return constant_time_eq(token, &self.config.auth_token)
+                    || self.anonymous_allowed();
             }
         }
         for name in ["x-goog-api-key", "x-api-key"] {
-            if let Some(value) = request.header(name) {
-                if constant_time_eq(value, &self.config.auth_token) || self.anonymous_allowed() {
-                    return true;
-                }
+            if let Some(value) = request.header(name)
+                && (constant_time_eq(value, &self.config.auth_token) || self.anonymous_allowed())
+            {
+                return true;
             }
         }
         // The query credential is accepted only on the Gemini surface; every
         // other surface authenticates through headers alone.
-        if request.route.starts_with("/v1beta/") {
-            if let Some(key) = request.query_value("key") {
-                if constant_time_eq(key, &self.config.auth_token) || self.anonymous_allowed() {
-                    return true;
-                }
-            }
+        if request.route.starts_with("/v1beta/")
+            && let Some(key) = request.query_value("key")
+            && (constant_time_eq(key, &self.config.auth_token) || self.anonymous_allowed())
+        {
+            return true;
         }
         self.anonymous_allowed()
     }

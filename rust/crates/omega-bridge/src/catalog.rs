@@ -138,10 +138,12 @@ impl StateFileCache {
         let metadata = fs::metadata(path).ok()?;
         let modified = metadata.modified().ok();
         let size = metadata.len();
-        if let Some(cached) = self.entries.get(path) {
-            if cached.size == size && cached.mod_time == modified {
-                return Some(cached.clone());
-            }
+        if let Some(cached) = self
+            .entries
+            .get(path)
+            .filter(|cached| cached.size == size && cached.mod_time == modified)
+        {
+            return Some(cached.clone());
         }
         let body = fs::read(path).ok()?;
         let entry = CachedState {

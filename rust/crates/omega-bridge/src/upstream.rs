@@ -298,14 +298,18 @@ impl<R: Read> SseLines<R> {
 /// (`{"error":{"message":...}}` or `{"message":...}`) when it parses, the raw
 /// text otherwise, or `upstream HTTP <status>` for an empty body that somehow
 /// made it here.
+/// Extracts a provider error message out of an error body: the OpenAI shape
+/// (`{"error":{"message":...}}` or `{"message":...}`) when it parses, the raw
+/// text otherwise, or `upstream HTTP <status>` for an empty body that somehow
+/// made it here.
 pub(crate) fn upstream_error_message(body: &[u8], status: u16) -> String {
     let text = String::from_utf8_lossy(body).trim().to_string();
     if let Some(value) = crate::catalog::parse_json_value(body) {
-        if let Some(message) = value
-            .get("error")
+        let nested = value.get("error");
+        let message = nested
             .and_then(|error| error.get("message").and_then(|m| m.as_string()))
-            .or_else(|| value.get("message").and_then(|m| m.as_string()))
-        {
+            .or_else(|| value.get("message").and_then(|m| m.as_string()));
+        if let Some(message) = message {
             return message.to_string();
         }
     }

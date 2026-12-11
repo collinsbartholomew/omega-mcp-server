@@ -80,7 +80,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
             "connection closed",
         )));
     }
-    let mut parts = request_line.trim_end().split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let (path, query) = split_query(&target);
