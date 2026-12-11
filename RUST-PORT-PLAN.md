@@ -864,60 +864,67 @@ current truth is §12; if this section and §12 disagree, §12 wins.
 
 ---
 
-## 12. Port status (measured 2026-12-11, ~05:00–05:50 WAT)
+## 12. Port status (measured 2026-12-11; last full verification ~12:05 WAT)
 
-Supersedes the 2026-12-10 snapshot entirely. The tree is under active
-concurrent edits (omega-bridge sources were modified 04:31–05:06 on 2026-12-11
-while this was being measured), so every number below carries a timestamp and
-must be re-measured before being relied on.
+Supersedes the 2026-12-10 snapshot entirely. Numbers below carry timestamps;
+the tree is still under concurrent edits, so re-measure before relying on them.
 
 ### Headline
 
-**The workspace compiles.** `cargo build --workspace --offline` exits 0 with
-zero errors as of ~05:13 WAT (it failed at ~05:02 with six `E0425` errors in
-`omega-bridge` mid-rewrite; `responses_surface.rs` landed ~05:06 and the crate
-now builds). Build warnings: 8 code warnings (omega-memory ×7 — unused imports
-`RwLock`/`BufRead`/`BufReader`/`std::time::SystemTime`, dead `section_titles`/
-`section_prefixes`/`section_order`, unread fields `mu`/`root`/`cfg`; omega-mcp-feedclient ×1 — unused variable `body`) plus 6 "unused dependency" manifest warnings for omega-cmd-media-mcp (declared deps it does not use yet).
+**All gates are clean as of ~12:00 WAT on 2026-12-11** (verified this machine):
+`cargo build --workspace --offline` exit 0 with **zero** errors and **zero**
+warnings; `cargo clippy --workspace --all-targets --offline` exit 0 with **zero**
+warnings; `cargo fmt --check` clean (0 diffs); `cargo test --workspace
+--offline --no-fail-fast` — **73 test targets, 580 passed / 0 failed**;
+`grep -r 'pub fn placeholder' crates/` returns nothing — **zero placeholders**.
+The last red crates (omega-memory ×3 redact tests, omega-packaging
+`test_write_checksums`) were fixed by cleo/madeline and are green; omega-feed
+and omega-cmd-auto-services are real ports, not stubs.
+
+Reference points, for the record: ~05:02 the build failed (omega-bridge E0425 ×6);
+~05:13 it built, ~05:15 bridge was 63/63, ~08:40 tests were 73 targets / 532
+passed / 0 failed but fmt still showed 24 blocks (all in omega-memory/src/lib.rs).
+
+### Parity gate (running)
+
+The Go↔Rust parity gate is running. One known divergence so far: the Rust
+version string reads `devel` while the Go binary reports `1.4.0` — i.e. the
+release-stamping limb (`OMEGA_VERSION`) is not being set at link/build time for
+the Rust artifacts (Go behaves the same way when unstamped; this is a
+build-stamping gap, not a logic difference). Being tracked with athena. No
+other divergences reported as of this writing.
 
 ### Test results (`cargo test --workspace --offline`)
 
-Measured 2026-12-11 ~08:40 with `--no-fail-fast`, after cleo (omega-memory) and
-madeline (omega-packaging) landed their fixes: **all 73 test targets green —
-532 passed / 0 failed** (exit 0). Earlier same-morning failures, now resolved:
+**73 targets, 580 passed / 0 failed** (exit 0), measured ~12:00 WAT
+2026-12-11, `--no-fail-fast`. Formerly failing targets now green:
 
-- **omega-memory** — `tests::test_redact_nvapi`, `tests::test_redact_sk_key`,
-  `tests::test_redact_thk_live` failed (hand-rolled redact vs Go redaction).
-  **Fixed by cleo**; crate now green.
-- **omega-packaging** — `build::tests::test_write_checksums` failed (3 vs 2
-  checksum lines). **Fixed by madeline**; crate now green.
-
-Both were reported to cleo and madeline at ~05:40 (message landed in their
-session ec3d2432 at 05:51). Reference points: bridge 63/63, media-mcp 1/1,
-other 38 targets ≈ 464 passed as of ~04:10–05:50.
+omego-memory (`tests::test_redact_nvapi`, `test_redact_sk_key`,
+`test_redact_thk_live` — hand-rolled redact vs Go redaction) — **fixed by
+cleo**. omega-packaging (`build::tests::test_write_checksums`, 3 vs 2 checksum
+lines) — **fixed by madeline**. Both were reported to cleo and madeline at
+~05:40 (message landed in their session ec3d2432 at 05:51). Reference points:
+bridge 63/63, media-mcp 1/1, other 38 targets ≈ 464 passed as of ~04:10–05:50;
+~08:40 re-measure was 73 targets / 532 passed / 0 failed.
 
 ### Lint & format
 
-- `cargo clippy --workspace --all-targets --offline`: **not clean**; `-D warnings`
-  fails. Attempted ~05:20 — the run was truncated mid-lint because the tree was
-  being edited concurrently. Confirmed so far: ~12 unique warnings outside the
-  bridge (omega-memory ×7, omega-providers-registry ×3 — two needless-borrow,
-  one manual strip-prefix; omega-mcp-feedclient ×1) plus `clippy::collapsible_if`
-  lints inside omega-bridge. Operator-reported count for a complete run: **38
-  warnings**. Treat any single count as unstable until the tree quiesces.
-- `cargo fmt --check`: **24 diff blocks** (exit 1), measured ~08:35 — all in
-  `omega-memory/src/lib.rs` (cleo's in-flight file). Down from 84 at ~05:10.
-  (Reported elsewhere as "fmt=0"; that does not reproduce here — tree is still
-  moving. Re-run after the dust settles.)
+- `cargo clippy --workspace --all-targets --offline`: **clean** — exit 0, zero
+  warnings, measured ~12:00 WAT 2026-12-11 (earlier in the day: ~12 unique
+  warnings plus `collapsible_if` lints in omega-bridge, and a full run that was
+  truncated mid-lint by concurrent edits; an operator-reported full-run count
+  of 38 warnings). All fixed or restructured since.
+- `cargo fmt --check`: **clean** — 0 diff blocks, exit 0, measured ~12:00 WAT
+  (was 24 blocks, all in omega-memory/src/lib.rs, at ~08:35; 84 at ~05:10).
 
 ### Per-crate state (40 crates; LOC via `find crates -name '*.rs' | xargs cat | wc -l`)
 
 | State | Crates |
 |---|---|
 | Done & green | omega-version (3t), omega-runtime (5), omega-fsx (6), omega-fslock (8+3), omega-logging (19), omega-settings (42), omega-config (3), omega-auth (27), omega-middleware (12), omega-health (7), omega-circuit (7), omega-jobs (8), omega-continuity (5), omega-database (14), omega-storage (2), omega-quality (14), omega-production (45), omega-mcp (48), omega-mcp-feedclient (6), omega-updater (42+10), omega-installer (9), omega-setup (3), omega-cmd-setup (3), omega-cmd-packager (0 tests, real), omega-cmd-release-manifest (4), omega-cmd-updater (0 tests, real), omega-cmd-verify-endpoints (0 tests, real), omega-metrics (real, 0 tests), omega-cmd-api / omega-cmd-worker (minimal, not full ports), omega-cmd-media-mcp (1 test; 6 unused declared deps), omega-provider-nvidia (adapter ported, 0 tests), omega-providers-adapters (interface ported, 0 tests), omega-autosvc (89 tests, real), omega-bridge (63/63 green, mid-rewrite) |
-| In progress | **omega-bridge** (hot; 63/63 green, mid-rewrite), **omega-providers-registry** (partial: `types.rs` ported, `loader.go` not; `placeholder()` retained; 4 tests pass). omega-memory and omega-packaging: **green as of ~08:40** (cleo / madeline fixes) |
-| Stubs | **omega-feed**, **omega-cmd-auto-services** (placeholder-only binaries, exit 2) |
-| Placeholder kept alongside real code | omega-auth, omega-middleware |
+| In progress | **omega-bridge** (hot; 63/63 green, mid-rewrite), **omega-providers-registry** (partial: `types.rs` ported, `loader.go` not; 4 tests pass). omega-memory and omega-packaging: **green as of ~08:40** (cleo / madeline fixes) |
+| Stubs | **none remaining** — omega-feed and omega-cmd-auto-services are real ports as of ~12:00 (feed: keypool/proxy/server/middleware modules; auto-services: wired CLI with documented gaps) |
+| Placeholder kept alongside real code | **none** — zero `pub fn placeholder` in the tree (verified ~12:00) |
 
 ### Deviations from the plan (carried forward + new)
 
@@ -970,11 +977,10 @@ tar, tempfile, anyhow.
 
 ### Not verified / known-unknowns
 
-- Clippy total (tree still moving; see above).
-- `cargo fmt` drift is real (84 blocks) but not itemized.
+- ~~Clippy total~~ and ~~fmt drift~~ — both measured clean at ~12:00 WAT; gates
+  must be re-checked after any further edits (tree still moving).
 - omega-cmd-media-mcp's 6 declared-but-unused dependencies.
 - Whether `ring`-based rustls passes the same BYO-certificate tests the Go
   client passes (no rustls test exists yet).
-- omega-memory fmt drift (24 blocks) will clear once cleo's file is formatted.
-- Build warnings (omega-memory ×7, omega-mcp-feedclient ×1, media-mcp 6 unused
-  deps) may have shifted; re-measure on a quiet tree.
+- The parity gate's coverage of surfaces beyond the version string (in flight;
+  tracked with athena).
