@@ -328,6 +328,63 @@ fn push_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+/// The writer half of the reader above: the bridge parses provider bodies and
+/// client requests into this value and has to put them back on a wire, so both
+/// directions live beside each other rather than pulling a JSON crate for one.
+impl JsonValue {
+    /// to_json renders the value; an object keeps the order it was parsed with,
+    /// which is the order the Go code marshals the same shape in.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Number(value) => out.push_str(&format!("{value}")),
+            JsonValue::String(value) => push_string(out, value),
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(entries) => {
+                out.push('{');
+                for (index, (name, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    push_string(out, name);
+                    out.push(':');
+                    value.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// set replaces (or inserts) one object key, so a body can be rewritten in
+    /// place without rebuilding it field by field.
+    pub fn set(&mut self, key: &str, value: JsonValue) {
+        if let Some(entries) = self.as_object_mut() {
+            if let Some(slot) = entries.iter_mut().find(|(name, _)| name == key) {
+                slot.1 = value;
+                return;
+            }
+            entries.push((key.to_string(), value));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

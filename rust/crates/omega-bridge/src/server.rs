@@ -11,8 +11,13 @@
 use crate::catalog::{
     CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, parse_json_value,
 };
+use crate::gemini::responses_error;
 use crate::http::{self, Request, Response};
 use crate::sanitize::sanitize_tool_call_arguments;
+use crate::upstream::{
+    self, UpstreamBody, UpstreamResponse, copy_client_headers, limit_scope, relayable_body,
+    retry_after_from, retry_after_seconds,
+};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -75,6 +80,161 @@ impl AccountState {
         let until = self.cooldown_until.load(Ordering::Relaxed);
         until != 0 && until > now
     }
+}
+
+/// A decoded, model-resolved chat-completions call, shared by every surface that
+/// speaks the chat wire underneath (Chat, Responses and Gemini). The Responses
+/// and Gemini surfaces translate their own request into it first, so model
+/// resolution, conversation validation and body rewriting stay on one path.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatCall {
+    /// The sanitized chat body, still naming the id the client used.
+    pub body: Vec<u8>,
+    /// The model id as the client asked for it (family-qualified or bare).
+    pub model: String,
+    /// The id the provider accepts.
+    pub bare: String,
+    /// The family that selects the account rotation.
+    pub family: String,
+    /// Whether the client asked for a stream.
+    pub stream: bool,
+}
+
+/// A request the bridge refused or could not route, before any upstream call.
+/// Each surface renders it in its own envelope and keeps the status.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatFailure {
+    pub status: u16,
+    pub message: String,
+    /// The envelope's error type, for the surfaces that carry one.
+    pub err_type: String,
+    /// The envelope's error code, for the surfaces that carry one.
+    pub code: String,
+}
+
+impl ChatFailure {
+    fn invalid(message: impl Into<String>) -> Self {
+        ChatFailure {
+            status: 400,
+            message: message.into(),
+            err_type: "invalid_request_error".to_string(),
+            code: "invalid_request".to_string(),
+        }
+    }
+}
+
+/// Why a call could not be routed: every eligible account refused it (with the
+/// earliest retry hint), or the family has no account for the model at all.
+#[derive(Clone, Debug)]
+pub(crate) enum ForwardError {
+    /// Every eligible account answered a limit; the widest Retry-After travels.
+    Limited { retry_after: Duration },
+    /// The family has no account able to serve the model right now.
+    Unavailable(String),
+}
+
+/// The chat-completions usage object, in both the buffered answer and the
+/// final stream chunk shape. Every surface reads it and re-emits it in its own
+/// vocabulary, so it lives beside the chat path they share.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChatUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+}
+
+impl ChatUsage {
+    pub(crate) fn from_value(value: &JsonValue) -> Self {
+        let number = |key: &str| value.get(key).and_then(|v| v.as_i64()).unwrap_or_default();
+        ChatUsage {
+            prompt_tokens: number("prompt_tokens"),
+            completion_tokens: number("completion_tokens"),
+            total_tokens: number("total_tokens"),
+        }
+    }
+}
+
+/// One tool-call fragment inside a stream chunk: a provider streams the name
+/// and the arguments as they arrive, so a fragment is whatever this chunk had.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChatToolCallFragment {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One chunk of a chat-completions SSE stream. It is the shape every provider
+/// sends, and the Responses and Gemini surfaces both translate it, so the
+/// decode lives here rather than in each of them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChatChunk {
+    pub content: String,
+    pub tool_calls: Vec<ChatToolCallFragment>,
+    pub finish_reason: String,
+    pub usage: Option<ChatUsage>,
+}
+
+impl ChatChunk {
+    /// parse decodes one SSE payload; a payload that is not a chunk (a comment
+    /// line, a malformed body) reads as nothing, the way the Go code ignores an
+    /// unmarshalable event rather than tearing the stream down.
+    pub(crate) fn parse(payload: &str) -> Option<Self> {
+        let value = parse_json_value(payload.as_bytes())?;
+        let mut chunk = ChatChunk::default();
+        if let Some(usage) = value.get("usage") {
+            if usage.as_object().is_some() {
+                chunk.usage = Some(ChatUsage::from_value(usage));
+            }
+        }
+        for choice in list_at(&value, "choices") {
+            if let Some(delta) = choice.get("delta") {
+                chunk.content = delta
+                    .get("content")
+                    .and_then(|content| content.as_string())
+                    .unwrap_or_default()
+                    .to_string();
+                for call in list_at(delta, "tool_calls") {
+                    chunk.tool_calls.push(ChatToolCallFragment {
+                        index: call.get("index").and_then(|v| v.as_i64()).unwrap_or_default()
+                            as usize,
+                        id: call
+                            .get("id")
+                            .and_then(|v| v.as_string())
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: call
+                            .get("function")
+                            .and_then(|function| function.get("name"))
+                            .and_then(|v| v.as_string())
+                            .unwrap_or_default()
+                            .to_string(),
+                        arguments: call
+                            .get("function")
+                            .and_then(|function| function.get("arguments"))
+                            .and_then(|v| v.as_string())
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_string()) {
+                if !reason.is_empty() {
+                    chunk.finish_reason = reason.to_string();
+                }
+            }
+        }
+        Some(chunk)
+    }
+}
+
+/// list_at reads one array out of an object, tolerating a field that is not one.
+fn list_at<'a>(value: &'a JsonValue, key: &str) -> Vec<&'a JsonValue> {
+    value
+        .get(key)
+        .and_then(|field| field.as_array())
+        .map(|items| items.iter().collect())
+        .unwrap_or_default()
 }
 
 /// The bridge server.
@@ -293,50 +453,20 @@ impl Server {
     }
 
     fn handle_chat(&self, request: &Request) -> Response {
-        let Some(payload) = parse_json_value(&request.body) else {
-            return Response::json(
-                400,
-                &format!(
-                    "{{\"error\":\"invalid request body: {}\"}}",
-                    json_escape("the body is not valid JSON")
-                ),
-            );
-        };
-        let Some(model) = payload.get("model").and_then(|value| value.as_string()) else {
-            return Response::json(400, r#"{"error":"model is required"}"#);
-        };
-        if model.is_empty() {
-            return Response::json(400, r#"{"error":"model is required"}"#);
-        }
-        if let Some(reason) = invalid_conversation(&payload) {
-            return Response::json(400, &format!("{{\"error\":\"{}\"}}", json_string(&reason)));
-        }
-        // The conversation's tool-call arguments are normalised to the object
-        // string the providers accept, for the same reason: a forwarded shape
-        // the provider refuses is a wasted call and a confusing error.
-        let _sanitized_body =
-            sanitize_tool_call_arguments(std::str::from_utf8(&request.body).unwrap_or(""));
-        let Some((entry, upstream)) = self.resolve(model) else {
-            if let Some((roster, since)) = self.roster_entry(model) {
-                return Response::json(
-                    503,
-                    &format!(
-                        "{{\"error\":\"model {} is known but not being served right now (last served {}s ago); it will return when the account recovers\"}}",
-                        json_escape(&roster.id),
-                        since.as_secs()
-                    ),
-                );
+        let call = match self.prepare_chat(&request.body) {
+            Ok(call) => call,
+            Err(failure) => {
+                let mut body = format!("{{\"error\":\"{}\"}}", json_escape(&failure.message));
+                if failure.status == 404 {
+                    // An unknown model still says what is served: a client that
+                    // misconfigured a base_url needs the route list, not just
+                    // the refusal.
+                    body.push_str(&format!(",\"routes\":{}", routes_json()));
+                }
+                return Response::json(failure.status, &body);
             }
-            return Response::json(
-                404,
-                &format!(
-                    "{{\"error\":\"unknown model {}\",\"routes\":{}}}",
-                    json_escape(model),
-                    routes_json()
-                ),
-            );
         };
-        let _ = (entry, upstream);
+        let _ = (call.family, call.bare, call.stream);
         // The upstream call is the M4 boundary: this port carries the routing
         // and validation surface, and the provider transport lands with the
         // provider crates. Until then the bridge answers what it can decide
@@ -345,7 +475,7 @@ impl Server {
             503,
             &format!(
                 "{{\"error\":\"no eligible account for {}\"}}",
-                json_string(model)
+                json_string(&call.model)
             ),
         )
     }
@@ -414,11 +544,7 @@ impl Server {
     }
 
     pub fn note_failure(&self, account_id: &str) {
-        let until = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default()
-            + self.config.cooldown.as_secs();
+        let until = now_secs() + self.config.cooldown.as_secs();
         if let Some(account) = self.account_index.read().unwrap().get(account_id) {
             account.cooldown_until.store(until, Ordering::Relaxed);
         }
@@ -450,6 +576,204 @@ impl Server {
             })
     }
 
+    /// prepare_chat decodes and resolves a chat-completions body. Every surface
+    /// that reaches a provider translates its own request into this shape
+    /// first, so model resolution, conversation validation and body rewriting
+    /// stay on one path, exactly as the Go `prepareChat` does.
+    pub(crate) fn prepare_chat(&self, body: &[u8]) -> Result<ChatCall, ChatFailure> {
+        // A body that is not JSON at all must not read as a missing model: the
+        // caller has to fix the body, not the model field, and the two fixes
+        // are different.
+        let Some(payload) = parse_json_value(body) else {
+            return Err(ChatFailure::invalid(
+                "invalid request body: the body is not valid JSON",
+            ));
+        };
+        let model = payload
+            .get("model")
+            .and_then(|value| value.as_string())
+            .unwrap_or_default()
+            .to_string();
+        if model.is_empty() {
+            return Err(ChatFailure::invalid("model is required"));
+        }
+        // A structurally invalid conversation is rejected here, before any
+        // upstream call: the provider would burn a quota slot before refusing
+        // it with its own wording, and the caller learns the wrong thing from
+        // that.
+        if let Some(reason) = invalid_conversation(&payload) {
+            return Err(ChatFailure::invalid(reason));
+        }
+        // The conversation's tool-call arguments are normalised to the object
+        // string the providers accept, for the same reason: a forwarded shape
+        // the provider refuses is a wasted call and a confusing error.
+        let body = sanitize_tool_call_arguments(std::str::from_utf8(body).unwrap_or(""));
+        let Some((entry, bare)) = self.resolve(&model) else {
+            // A model the bridge has served before is not unknown: it is gated
+            // right now (a benched account, a probe in flight), which is a
+            // retryable condition rather than the operator's typo.
+            if let Some((roster, since)) = self.roster_entry(&model) {
+                return Err(ChatFailure {
+                    status: 503,
+                    message: format!(
+                        "model {} is known but not being served right now (last served {}s ago); it will return when the account recovers",
+                        roster.id,
+                        since.as_secs()
+                    ),
+                    err_type: "server_error".to_string(),
+                    code: "model_unavailable".to_string(),
+                });
+            }
+            return Err(ChatFailure {
+                status: 404,
+                message: format!("unknown model {model}"),
+                err_type: "invalid_request_error".to_string(),
+                code: "model_not_found".to_string(),
+            });
+        };
+        Ok(ChatCall {
+            body: body.into_bytes(),
+            model,
+            bare,
+            family: entry.family,
+            stream: payload
+                .get("stream")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        })
+    }
+
+    /// forward_chat posts one prepared call through the family's account
+    /// rotation. An account that answers a limit is benched and the next one
+    /// gets its turn; a provider's own answer for a model no account can serve
+    /// is relayed rather than replaced by a synthetic one, so the client sees
+    /// why the model is unavailable.
+    ///
+    /// The account id in the answer is empty when the response is a relayed
+    /// provider answer: no account earned a success for it.
+    pub(crate) fn forward_chat(
+        &self,
+        call: &ChatCall,
+        headers: &[(String, String)],
+    ) -> Result<(String, UpstreamResponse), ForwardError> {
+        let order = self.eligible_accounts(&call.family);
+        if order.is_empty() {
+            return Err(ForwardError::Unavailable(format!(
+                "no eligible account for {}",
+                call.bare
+            )));
+        }
+        // The served id carries exactly one family prefix; the provider accepts
+        // its own id, so the model field is rewritten before the call leaves.
+        let body = rewrite_model(&call.body, &call.bare);
+        // The client's credentials must not travel upstream: the bridge
+        // replaces them with the account's.
+        let mut forwarded = copy_client_headers(headers);
+        forwarded.push(("Content-Type".to_string(), "application/json".to_string()));
+        let mut last: Option<UpstreamResponse> = None;
+        let mut limited = false;
+        let mut widest = Duration::ZERO;
+        for account in &order {
+            let url = format!(
+                "{}/chat/completions",
+                account.account.base_url.trim_end_matches('/')
+            );
+            let mut request_headers = forwarded.clone();
+            request_headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", account.account.key),
+            ));
+            let response = match upstream::post(&url, &body, &request_headers, call.stream) {
+                Ok(response) => response,
+                // A transport failure is the host not answering at all, which
+                // is an account-level bench, not the caller's error.
+                Err(_) => {
+                    self.bench_account(&account.account.id, 0, self.config.cooldown);
+                    continue;
+                }
+            };
+            match limit_scope(response.status) {
+                upstream::LimitScope::None => return Ok((account.account.id.clone(), response)),
+                scope => {
+                    let after = response.retry_after();
+                    if after > widest {
+                        widest = after;
+                    }
+                    // The provider's own trouble is not a limit on the key: it
+                    // stands down for seconds, not for the whole cooldown, so
+                    // the account returns to the rotation almost immediately.
+                    // A real limit benches for its Retry-After or the
+                    // configured cooldown.
+                    let bench = if upstream::is_provider_trouble(response.status) {
+                        upstream::short_stand_down(after)
+                    } else {
+                        self.config.cooldown
+                    };
+                    self.bench_account(&account.account.id, response.status, bench);
+                    if matches!(scope, upstream::LimitScope::Account) {
+                        limited = true;
+                    }
+                    // The provider's own answer survives so a caller that must
+                    // see the truth (every account busy) is answered with the
+                    // truth.
+                    last = Some(response);
+                }
+            }
+        }
+        if let Some(response) = last {
+            // The widest Retry-After across the rotation: a client that backs
+            // off should wait for the account that recovers last.
+            set_retry_after(&mut response.headers, widest);
+            let body = relayable_body(response.status, take_body(response.body)).0;
+            return Ok((
+                String::new(),
+                UpstreamResponse {
+                    status: response.status,
+                    headers: response.headers,
+                    body: UpstreamBody::Buffered(body),
+                },
+            ));
+        }
+        if limited {
+            return Err(ForwardError::Limited { retry_after: widest });
+        }
+        Err(ForwardError::Unavailable(format!(
+            "no eligible account for {}",
+            call.bare
+        )))
+    }
+
+    /// eligible_accounts lists the family's accounts that are not cooling down,
+    /// least-used first: the rotation the Go bridge runs by default. The Rust
+    /// port has no per-model bench yet, so a 404/410 on one model benches the
+    /// account as a whole.
+    fn eligible_accounts(&self, family: &str) -> Vec<Arc<AccountState>> {
+        let now = now_secs();
+        let index = self.account_index.read().unwrap();
+        let mut accounts: Vec<Arc<AccountState>> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|account| account.family == family)
+            .filter_map(|account| index.get(&account.id).cloned())
+            .filter(|state| !state.cooldown_lifts(now))
+            .collect();
+        accounts.sort_by_key(|state| state.usage.load(Ordering::Relaxed));
+        accounts
+    }
+
+    /// bench_account stands an account down after a provider-side limit. A
+    /// client error must not punish the account: it is the caller's to fix.
+    fn bench_account(&self, account_id: &str, status: u16, bench: Duration) {
+        if limit_scope(status) == upstream::LimitScope::None {
+            return;
+        }
+        let until = now_secs() + bench.as_secs();
+        if let Some(account) = self.account_index.read().unwrap().get(account_id) {
+            account.cooldown_until.store(until, Ordering::Relaxed);
+        }
+    }
+
     /// Run serves until the listener closes. The listener binds before the
     /// catalog is built, so a restart answers requests while the state files
     /// are being parsed rather than refusing them.
@@ -475,6 +799,58 @@ impl Server {
     pub fn started(&self) -> bool {
         self.started.read().unwrap().is_some()
     }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// rewrite_model replaces the model field of a chat body with the id the
+/// provider accepts, leaving every other field exactly as the client sent it.
+fn rewrite_model(body: &[u8], model: &str) -> Vec<u8> {
+    match parse_json_value(body) {
+        Some(mut payload) => {
+            payload.set("model", JsonValue::String(model.to_string()));
+            payload.to_json().into_bytes()
+        }
+        None => body.to_vec(),
+    }
+}
+
+/// take_body drains an upstream body into bytes. A live stream never reaches
+/// this path (a 2xx event stream is relayed as it arrives, not benched), so the
+/// bound guards a case that should not happen rather than a working one.
+fn take_body(body: UpstreamBody) -> Vec<u8> {
+    use std::io::Read as _;
+    match body {
+        UpstreamBody::Buffered(bytes) => bytes,
+        UpstreamBody::Stream(mut reader) => {
+            let mut bytes = Vec::new();
+            let _ = reader.take(32 << 20).read_to_end(&mut bytes);
+            bytes
+        }
+    }
+}
+
+/// set_retry_after makes a relayed provider answer carry the widest Retry-After
+/// seen across the rotation, not just the one the last account happened to
+/// send: a client that backs off should wait for the account that recovers
+/// last.
+fn set_retry_after(headers: &mut Vec<(String, String)>, widest: Duration) {
+    if widest.is_zero() {
+        return;
+    }
+    if upstream::retry_after_from(headers) >= widest {
+        return;
+    }
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("retry-after"));
+    headers.push((
+        "Retry-After".to_string(),
+        upstream::retry_after_seconds(widest).to_string(),
+    ));
 }
 
 /// post_only answers 405 with Allow for a non-POST request. Chat and Messages
@@ -520,7 +896,7 @@ fn routes_json() -> String {
 /// invalid_conversation reports why a conversation is unusable, before any
 /// upstream call: a provider would burn a quota slot before refusing it with
 /// its own wording, and the caller learns the wrong thing from that.
-fn invalid_conversation(payload: &JsonValue) -> Option<String> {
+pub(crate) fn invalid_conversation(payload: &JsonValue) -> Option<String> {
     let messages = match payload.get("messages") {
         Some(JsonValue::Array(items)) => items,
         // A messages field that is not an array is the caller's bug, and the
@@ -563,7 +939,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -579,7 +955,7 @@ fn json_escape(value: &str) -> String {
     out
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -595,6 +971,73 @@ fn json_string(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A loopback provider for tests. The bridge talks to a real upstream over
+/// TCP, so a translation or rotation assertion stands one up on 127.0.0.1
+/// rather than reaching for the network: it answers one request with the
+/// response it was given and records what the bridge sent.
+#[cfg(test)]
+pub(crate) struct Loopback {
+    url: String,
+    captured: std::sync::mpsc::Receiver<Request>,
+}
+
+#[cfg(test)]
+impl Loopback {
+    fn spawn(status: u16, content_type: &str, body: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if let Ok(request) = http::read_request(&mut stream) {
+                    let _ = sender.send(request);
+                }
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    http::reason_phrase(status),
+                    content_type,
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Loopback {
+            url: format!("http://{address}"),
+            captured: receiver,
+        }
+    }
+
+    /// json answers one request with a 200 JSON body.
+    pub(crate) fn json(body: &'static str) -> Self {
+        Self::spawn(200, "application/json", body)
+    }
+
+    /// status answers one request with the given status and a JSON body.
+    pub(crate) fn status(status: u16, body: &'static str) -> Self {
+        Self::spawn(status, "application/json", body)
+    }
+
+    /// event_stream answers one request with a 200 SSE body.
+    pub(crate) fn event_stream(body: &'static str) -> Self {
+        Self::spawn(200, "text/event-stream", body)
+    }
+
+    /// url is the base URL a test account points at.
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// captured returns the request the bridge sent, headers and body included.
+    pub(crate) fn captured(&self) -> Request {
+        self.captured
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the provider saw the request")
+    }
 }
 
 #[cfg(test)]
@@ -700,14 +1143,14 @@ mod tests {
         let mut request = get("/v1beta/models?key=tok");
         request.headers.clear();
         request.query.push(("key".to_string(), "tok".to_string()));
-        // The Gemini route is not registered in this slice of the port, so the
-        // credential check itself is what this asserts: the request reaches
-        // the router authorized.
-        let authorized = server().authorized(&request);
+        // Google's own contract puts the credential in the query string, so the
+        // Gemini surface accepts it there and every other surface does not.
         assert!(
-            !authorized,
-            "a query credential must not authorise the OpenAI surface"
+            server().authorized(&request),
+            "the Gemini surface must accept a ?key= credential"
         );
+        // The route itself answers, rather than 401.
+        assert_eq!(server().route(&request).status, 200);
     }
 
     #[test]

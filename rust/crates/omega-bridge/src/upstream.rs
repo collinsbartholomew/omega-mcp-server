@@ -7,7 +7,7 @@
 //! must not pin a connection forever) and an untimed one for SSE streams
 //! (a stream runs exactly as long as the model keeps producing tokens).
 
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -103,7 +103,8 @@ fn parse_http_date(raw: &str) -> Option<u64> {
     let mut parts = raw.split([',', ' ']).filter(|part| !part.is_empty());
     let _weekday = parts.next()?;
     let day: u64 = parts.next()?.parse().ok()?;
-    let month = MONTHS.iter().position(|m| *m == parts.next()?)? as u64 + 1;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u64 + 1;
     let year: i64 = parts.next()?.parse().ok()?;
     let time = parts.next()?;
     let mut hms = time.split(':');
@@ -247,7 +248,7 @@ pub(crate) fn post(
         upstream.body = UpstreamBody::Stream(Box::new(response.into_body().into_reader()));
         return Ok(upstream);
     }
-    let mut body = response.into_body().into_with_config().limit(MAX_BUFFERED_BODY);
+    let body = response.into_body().into_with_config().limit(MAX_BUFFERED_BODY);
     let bytes = body.read_to_vec().map_err(|err| err.to_string())?;
     upstream.body = UpstreamBody::Buffered(bytes);
     Ok(upstream)
