@@ -92,9 +92,12 @@ pub fn sync_timer_name(units: &HashMap<String, String>, service: &str) -> String
 /// archive per platform, and this file names everything.
 pub fn write_checksums(dir: &str) -> io::Result<()> {
     let entries = fs::read_dir(dir)?;
+    let mut entries: Vec<_> = entries.collect::<Result<_, _>>()?;
+    // Go's os.ReadDir returns entries sorted by file name; match it so the
+    // manifest is byte-identical across runs and machines.
+    entries.sort_by_key(|entry| entry.file_name());
     let mut lines = Vec::new();
     for entry in entries {
-        let entry = entry?;
         if entry.file_type()?.is_dir() {
             continue;
         }
@@ -240,7 +243,18 @@ mod tests {
 
     #[test]
     fn test_write_checksums() {
-        let dir = std::env::temp_dir().join("test_checksums_pkg");
+        // Unique directory per run: a shared path leaks a stale packages.sha256
+        // into the next run's manifest (the writer hashes every non-directory
+        // entry, Go included).
+        let unique = format!(
+            "test_checksums_pkg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
         fs::create_dir_all(&dir).ok();
 
         let file1 = dir.join("test1.deb");
