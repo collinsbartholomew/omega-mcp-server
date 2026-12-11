@@ -30,7 +30,7 @@ impl ModelCategory {
     pub const AUDIO: ModelCategory = ModelCategory("audio");
     pub const THREED: ModelCategory = ModelCategory("3d");
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0
     }
 }
 impl From<&'static str> for ModelCategory {
@@ -49,7 +49,7 @@ impl AccessType {
     pub const DOWNLOADABLE: AccessType = AccessType("downloadable");
     pub const PENDING: AccessType = AccessType("pending");
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0
     }
 }
 impl From<&'static str> for AccessType {
@@ -74,7 +74,7 @@ impl Capability {
     pub const TEXT_TO_3D: Capability = Capability("text_to_3d");
     pub const IMAGE_TO_3D: Capability = Capability("image_to_3d");
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0
     }
 }
 impl From<&'static str> for Capability {

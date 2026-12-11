@@ -104,7 +104,7 @@ impl Client {
         Err(format!("HTTP GET {} not implemented (std-only)", url))
     }
 
-    fn post(&self, path: &str, body: &str) -> Result<String, String> {
+    fn post(&self, path: &str, _body: &str) -> Result<String, String> {
         let url = format!("{}{}", self.base_url, path);
         Err(format!("HTTP POST {} not implemented (std-only)", url))
     }
