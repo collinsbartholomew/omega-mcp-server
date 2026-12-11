@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::keypool::{KeyEntry, KeyHealth, KeyPool, KeyStats};
+use super::keypool::{KeyEntry, KeyPool, KeyStats};
 
 /// How long an upstream call may take before it is abandoned.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);

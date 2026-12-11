@@ -1,14 +1,22 @@
 //! Rust port of Go package `omega/internal/feed`.
 //!
-//! Skeleton stub only: no behaviour is implemented yet. The Go files
-//! this crate must absorb are listed below; the porting notes live in
-//! RUST-PORT-PLAN.md at the repository root.
+//! The model feed is the local endpoint the Omega production tools discover
+//! models and provider keys from:
+//! - the key pool with its health transitions and round-robin selection
+//!   (`keypool`),
+//! - the reverse proxy that rotates a key when the upstream limits it
+//!   (`proxy`),
+//! - the HTTP endpoints, the bearer auth and the rate-limit/CORS middleware
+//!   (`server`, `middleware`).
 //!
-//! ## Go files to port
-//! - `internal/feed/server.go`
-//! - `internal/feed/keypool.go`
-//! - `internal/feed/proxy.go`
+//! The HTTP layer is the std-only reader/writer the bridge crate provides, and
+//! the upstream client is the same ureq/rustls the bridge already pulls.
 
-/// Placeholder until the port of this crate lands.
-#[allow(dead_code)]
-pub fn placeholder() {}
+pub mod keypool;
+pub mod middleware;
+pub mod proxy;
+pub mod server;
+
+pub use keypool::{KeyConfig, KeyEntry, KeyHealth, KeyPool, KeyStats};
+pub use proxy::{ProxyStats, ReverseProxy, UpstreamResponse, feed_retry_after, url_query_params};
+pub use server::{AgentInfo, KeyInfo, ModelFeedServer, ModelFeedStats, ModelInfo, join_upstream_path};
