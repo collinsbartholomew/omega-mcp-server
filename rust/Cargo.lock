@@ -406,6 +406,11 @@ dependencies = [
 [[package]]
 name = "omega-cmd-auto-services"
 version = "0.1.0"
+dependencies = [
+ "omega-autosvc",
+ "omega-logging",
+ "omega-runtime",
+]
 
 [[package]]
 name = "omega-cmd-media-mcp"

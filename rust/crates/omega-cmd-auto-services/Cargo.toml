@@ -9,3 +9,8 @@ license.workspace = true
 [[bin]]
 name = "auto-services"
 path = "src/main.rs"
+
+[dependencies]
+omega-autosvc = { path = "../omega-autosvc" }
+omega-logging = { path = "../omega-logging" }
+omega-runtime = { path = "../omega-runtime" }
