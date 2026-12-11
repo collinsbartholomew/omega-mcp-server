@@ -1,0 +1,933 @@
+//! Rust port of Go file `internal/bridge/gemini.go` - the Gemini-compatible
+//! surface, so Gemini-only clients (Antigravity CLI) can use the managed
+//! accounts by pointing GOOGLE_GEMINI_BASE_URL at the bridge.
+//!
+//! Requests are translated to the chat wire the rest of the bridge already
+//! speaks, and answers (SSE streams included) are translated back into the
+//! Gemini shape incrementally, so a client sees the answer as it forms.
+//!
+//! The one Responses-envelope piece the router needs lives here as well: the
+//! router answers an unauthorized or wrong-method Responses request before the
+//! Responses module is reached, and the envelope both mounts share is one
+//! function rather than two spellings of it.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read};
+
+use crate::catalog::{CatalogEntry, JsonValue, object_get, parse_json_value};
+use crate::http::{Request, Response};
+use crate::server::{
+    ChatCall, ChatChunk, ChatUsage, ForwardError, Server, limit_message, reader_of,
+    retry_after_header, take_body,
+};
+use crate::upstream::{relayable_body, upstream_error_message, UpstreamBody};
+
+/// responses_error renders the Responses error envelope. Retry-After is kept
+/// for the 429s so a client backs off through the rotation instead of
+/// hammering a benched account.
+pub(crate) fn responses_error(
+    status: u16,
+    message: &str,
+    kind: &str,
+    code: &str,
+    retry: u64,
+) -> Response {
+    let mut response = Response::json(
+        status,
+        &JsonValue::obj(vec![(
+            "error",
+            JsonValue::obj(vec![
+                ("message", JsonValue::str(message)),
+                ("type", JsonValue::str(kind)),
+                ("param", JsonValue::Null),
+                ("code", JsonValue::str(code)),
+            ]),
+        )])
+        .to_json(),
+    );
+    if retry > 0 {
+        response
+            .headers
+            .push(("Retry-After".to_string(), retry.to_string()));
+    }
+    response
+}
+
+/// gemini_error mirrors the Gemini error envelope so client SDKs can parse it.
+fn gemini_error(status: u16, message: &str, code: &str) -> Response {
+    Response::json(
+        status,
+        &JsonValue::obj(vec![(
+            "error",
+            JsonValue::obj(vec![
+                ("code", JsonValue::num(status as i64)),
+                ("message", JsonValue::str(message)),
+                ("status", JsonValue::str(code)),
+            ]),
+        )])
+        .to_json(),
+    )
+}
+
+/// gemini_code maps an upstream status onto a Gemini error status string.
+fn gemini_code(status: u16) -> &'static str {
+    match status {
+        429 => "RESOURCE_EXHAUSTED",
+        404 => "NOT_FOUND",
+        400..500 => "INVALID_ARGUMENT",
+        _ => "INTERNAL",
+    }
+}
+
+fn str_at(entries: &[(String, JsonValue)], key: &str) -> String {
+    object_get(entries, key)
+        .and_then(|value| value.as_string())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// One part of a Gemini content turn. The Go shape keeps raw JSON for the
+/// structured fields, so a part is exactly one of these; `Unknown` is the Go
+/// switch's default branch, which is refused rather than dropped.
+enum Part {
+    Text(String),
+    /// mimeType, base64 data.
+    Inline(String, String),
+    /// name, arguments.
+    Call(String, Option<JsonValue>),
+    /// name, response payload.
+    Reply(String, Option<JsonValue>),
+    Unknown,
+}
+
+fn parse_part(value: &JsonValue) -> Part {
+    let Some(object) = value.as_object() else {
+        return Part::Unknown;
+    };
+    if let Some(text) = object_get(object, "text").and_then(|v| v.as_string()) {
+        if !text.is_empty() {
+            return Part::Text(text.to_string());
+        }
+    }
+    if let Some(data) = object_get(object, "inlineData").and_then(|v| v.as_object()) {
+        return Part::Inline(str_at(data, "mimeType"), str_at(data, "data"));
+    }
+    if let Some(call) = object_get(object, "functionCall").and_then(|v| v.as_object()) {
+        return Part::Call(str_at(call, "name"), object_get(call, "args").cloned());
+    }
+    if let Some(reply) = object_get(object, "functionResponse").and_then(|v| v.as_object()) {
+        return Part::Reply(
+            str_at(reply, "name"),
+            object_get(reply, "response").cloned(),
+        );
+    }
+    Part::Unknown
+}
+
+struct Content {
+    role: String,
+    parts: Vec<Part>,
+}
+
+struct Sampling {
+    max_output_tokens: Option<i64>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    stop_sequences: Vec<String>,
+}
+
+/// The generateContent body, in the fields the bridge translates. Unknown
+/// fields are ignored by the reader rather than rejected, so newer clients
+/// keep working.
+struct Gemini {
+    contents: Vec<Content>,
+    system: Option<Content>,
+    sampling: Option<Sampling>,
+    /// tools[].functionDeclarations.
+    tools: Vec<Vec<(String, String, Option<JsonValue>)>>,
+    tool_mode: String,
+}
+
+fn parse_gemini(body: &[u8]) -> Option<Gemini> {
+    let root = parse_json_value(body)?;
+    let object = root.as_object()?;
+    let parts_of = |field: Option<&JsonValue>| -> Vec<Part> {
+        field
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().map(parse_part).collect())
+            .unwrap_or_default()
+    };
+    let content = |value: &JsonValue| -> Option<Content> {
+        Some(Content {
+            role: str_at(value.as_object()?, "role"),
+            parts: parts_of(value
+                .as_object()
+                .and_then(|entries| object_get(entries, "parts"))),
+        })
+    };
+    let tool_mode = tool_config_mode(object);
+    Some(Gemini {
+        contents: object_get(object, "contents")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(content).collect())
+            .unwrap_or_default(),
+        system: object_get(object, "systemInstruction").and_then(content),
+        sampling: object_get(object, "generationConfig").and_then(|value| {
+            let entries = value.as_object()?;
+            Some(Sampling {
+                max_output_tokens: object_get(entries, "maxOutputTokens").and_then(|v| v.as_i64()),
+                temperature: object_get(entries, "temperature").and_then(|v| v.as_f64()),
+                top_p: object_get(entries, "topP").and_then(|v| v.as_f64()),
+                stop_sequences: object_get(entries, "stopSequences")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| item.as_string().unwrap_or_default().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+        }),
+        tools: object_get(object, "tools")
+            .and_then(|value| value.as_array())
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool.as_object())
+                    .filter_map(|entries| {
+                        object_get(entries, "functionDeclarations")?.as_array().cloned()
+                    })
+                    .map(|declarations| {
+                        declarations
+                            .iter()
+                            .filter_map(|declaration| declaration.as_object())
+                            .map(|entries| {
+                                (
+                                    str_at(entries, "name"),
+                                    str_at(entries, "description"),
+                                    object_get(entries, "parameters").cloned(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        tool_mode,
+    })
+}
+
+/// tool_config_mode reads toolConfig.functionCallingConfig.mode, the knob that
+/// decides whether the model must call a function.
+fn tool_config_mode(object: &[(String, JsonValue)]) -> String {
+    object_get(object, "toolConfig")
+        .and_then(|tool| tool.as_object())
+        .and_then(|tool| object_get(tool, "functionCallingConfig"))
+        .and_then(|config| config.as_object())
+        .map(|config| str_at(config, "mode"))
+        .unwrap_or_default()
+}
+/// The chat body under construction: the messages, plus the synthetic call ids
+/// a Gemini function call received so the matching functionResponse becomes a
+/// tool message naming the right tool_call_id.
+#[derive(Default)]
+struct ChatBody {
+    messages: Vec<JsonValue>,
+    call_ids: std::collections::HashMap<String, String>,
+    call_seq: usize,
+}
+
+impl ChatBody {
+    fn append(&mut self, role: &str, parts: &[Part]) -> Result<(), String> {
+        let mut texts: Vec<String> = Vec::new();
+        let mut images: Vec<JsonValue> = Vec::new();
+        let mut calls: Vec<JsonValue> = Vec::new();
+        for part in parts {
+            match part {
+                Part::Text(text) => texts.push(text.clone()),
+                Part::Inline(mime, data) => {
+                    if !mime.starts_with("image/") {
+                        return Err(format!("unsupported inline mime type {mime:?}"));
+                    }
+                    images.push(JsonValue::obj(vec![
+                        ("type", JsonValue::str("image_url")),
+                        (
+                            "image_url",
+                            JsonValue::obj(vec![(
+                                "url",
+                                JsonValue::str(format!("data:{mime};base64,{data}")),
+                            )]),
+                        ),
+                    ]));
+                }
+                Part::Call(name, args) => {
+                    self.call_seq += 1;
+                    let id = format!("call_{}_{}", slug(name), self.call_seq);
+                    self.call_ids.insert(name.clone(), id.clone());
+                    calls.push(JsonValue::obj(vec![
+                        ("id", JsonValue::str(id)),
+                        ("type", JsonValue::str("function")),
+                        (
+                            "function",
+                            JsonValue::obj(vec![
+                                ("name", JsonValue::str(name.as_str())),
+                                ("arguments", JsonValue::str(arguments(args.as_ref()))),
+                            ]),
+                        ),
+                    ]));
+                }
+                Part::Reply(name, payload) => {
+                    // A tool result becomes a tool message naming the call it
+                    // answers; without one the upstream would see the JSON as a
+                    // user message.
+                    let id = self
+                        .call_ids
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "call_unknown".to_string());
+                    self.messages.push(JsonValue::obj(vec![
+                        ("role", JsonValue::str("tool")),
+                        ("tool_call_id", JsonValue::str(id)),
+                        ("name", JsonValue::str(name.as_str())),
+                        ("content", JsonValue::str(arguments(payload.as_ref()))),
+                    ]));
+                }
+                Part::Unknown => {
+                    return Err(
+                        "unsupported part: no text, inlineData, functionCall or functionResponse"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        let text = texts.join("");
+        if !calls.is_empty() {
+            let mut message = vec![
+                ("role", JsonValue::str(role)),
+                ("tool_calls", JsonValue::Array(calls)),
+            ];
+            if !text.is_empty() {
+                message.push(("content", JsonValue::str(text)));
+            }
+            self.messages.push(JsonValue::obj(message));
+            return Ok(());
+        }
+        if text.is_empty() && images.is_empty() {
+            return Ok(());
+        }
+        if images.is_empty() {
+            self.messages.push(JsonValue::obj(vec![
+                ("role", JsonValue::str(role)),
+                ("content", JsonValue::str(text)),
+            ]));
+            return Ok(());
+        }
+        let mut content = images;
+        if !text.is_empty() {
+            content.push(JsonValue::obj(vec![
+                ("type", JsonValue::str("text")),
+                ("text", JsonValue::str(text)),
+            ]));
+        }
+        self.messages.push(JsonValue::obj(vec![
+            ("role", JsonValue::str(role)),
+            ("content", JsonValue::Array(content)),
+        ]));
+        Ok(())
+    }
+}
+
+/// arguments is the JSON text a function payload travels as: the chat wire
+/// carries it as a string, and an absent payload is an empty object.
+fn arguments(payload: Option<&JsonValue>) -> String {
+    match payload {
+        None | Some(JsonValue::Null) => "{}".to_string(),
+        Some(value) => {
+            if let Some(text) = value.as_string() {
+                if text.is_empty() {
+                    return "{}".to_string();
+                }
+                return text.to_string();
+            }
+            value.to_json()
+        }
+    }
+}
+
+/// slug makes a function name safe for a synthetic tool_call id.
+fn slug(name: &str) -> String {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if slug.is_empty() {
+        "fn".to_string()
+    } else {
+        slug
+    }
+}
+
+/// gemini_to_openai converts a Gemini generateContent body to an OpenAI chat
+/// body, mapping explicit generation config (including zero values), inline
+/// images and tool-role turns.
+fn gemini_to_openai(model: &str, request: &Gemini, stream: bool) -> Result<String, String> {
+    let mut body = ChatBody::default();
+    if let Some(system) = &request.system {
+        body.append("system", &system.parts)?;
+    }
+    for content in &request.contents {
+        let role = match content.role.as_str() {
+            "" | "user" => "user",
+            "model" => "assistant",
+            // Function results already became tool messages inside append;
+            // anything left is a plain tool answer.
+            "tool" => "user",
+            other => other,
+        };
+        body.append(role, &content.parts)?;
+    }
+    if body.messages.is_empty() {
+        return Err("no contents".to_string());
+    }
+    let mut payload = vec![
+        ("model", JsonValue::str(model)),
+        ("messages", JsonValue::Array(body.messages)),
+    ];
+    if stream {
+        payload.push(("stream", JsonValue::Bool(true)));
+        payload.push((
+            "stream_options",
+            JsonValue::obj(vec![("include_usage", JsonValue::Bool(true))]),
+        ));
+    }
+    if let Some(sampling) = &request.sampling {
+        if let Some(max) = sampling.max_output_tokens {
+            payload.push(("max_tokens", JsonValue::num(max)));
+        }
+        if let Some(temperature) = sampling.temperature {
+            payload.push(("temperature", JsonValue::Number(temperature)));
+        }
+        if let Some(top_p) = sampling.top_p {
+            payload.push(("top_p", JsonValue::Number(top_p)));
+        }
+        if !sampling.stop_sequences.is_empty() {
+            payload.push((
+                "stop",
+                JsonValue::Array(
+                    sampling
+                        .stop_sequences
+                        .iter()
+                        .map(|stop| JsonValue::str(stop.as_str()))
+                        .collect(),
+                ),
+            ));
+        }
+    }
+    let tools = gemini_tools(&request.tools);
+    if !tools.is_empty() {
+        payload.push(("tools", JsonValue::Array(tools)));
+    }
+    if let Some(choice) = gemini_tool_choice(&request.tool_mode) {
+        payload.push(("tool_choice", JsonValue::str(choice)));
+    }
+    Ok(JsonValue::Object(payload).to_json())
+}
+
+/// gemini_tools maps tools[].functionDeclarations onto the OpenAI function-tool
+/// shape. A declaration whose parameters are absent is passed through with an
+/// empty object schema, which every provider accepts.
+fn gemini_tools(groups: &[Vec<(String, String, Option<JsonValue>)>]) -> Vec<JsonValue> {
+    groups
+        .iter()
+        .flatten()
+        .filter(|(name, _, _)| !name.is_empty())
+        .map(|(name, description, parameters)| {
+            let mut function = vec![
+                ("name", JsonValue::str(name.as_str())),
+                ("description", JsonValue::str(description.as_str())),
+            ];
+            match parameters {
+                Some(parameters) if !matches!(parameters, JsonValue::Null) => {
+                    function.push(("parameters", parameters.clone()))
+                }
+                _ => function.push((
+                    "parameters",
+                    JsonValue::obj(vec![
+                        ("type", JsonValue::str("object")),
+                        ("properties", JsonValue::Object(Vec::new())),
+                    ]),
+                )),
+            }
+            JsonValue::obj(vec![
+                ("type", JsonValue::str("function")),
+                ("function", JsonValue::obj(function)),
+            ])
+        })
+        .collect()
+}
+
+fn gemini_tool_choice(mode: &str) -> Option<&'static str> {
+    match mode.trim().to_uppercase().as_str() {
+        "AUTO" => Some("auto"),
+        "ANY" => Some("required"),
+        "NONE" => Some("none"),
+        _ => None,
+    }
+}
+
+/// gemini_finish maps a chat finish reason onto the Gemini vocabulary.
+fn gemini_finish(reason: &str) -> &'static str {
+    match reason {
+        "length" => "MAX_TOKENS",
+        "content_filter" => "SAFETY",
+        _ => "STOP",
+    }
+}
+
+/// gemini_args turns the OpenAI tool-call arguments (a JSON *string* on the
+/// wire) into the JSON *object* Gemini's functionCall.args expects. A provider
+/// that emits invalid JSON yields {} rather than a broken candidate.
+fn gemini_args(value: Option<&JsonValue>) -> JsonValue {
+    let text = match value {
+        None | Some(JsonValue::Null) => return JsonValue::Object(Vec::new()),
+        Some(JsonValue::String(text)) => text.trim().to_string(),
+        Some(other) => return other.clone(),
+    };
+    if text.is_empty() {
+        return JsonValue::Object(Vec::new());
+    }
+    parse_json_value(text.as_bytes()).unwrap_or_else(|_| JsonValue::Object(Vec::new()))
+}
+
+fn usage_metadata(usage: ChatUsage) -> JsonValue {
+    JsonValue::obj(vec![
+        ("promptTokenCount", JsonValue::num(usage.prompt_tokens)),
+        ("candidatesTokenCount", JsonValue::num(usage.completion_tokens)),
+        ("totalTokenCount", JsonValue::num(usage.total_tokens)),
+    ])
+}
+
+/// openai_to_gemini converts a non-streaming OpenAI response to a Gemini
+/// response.
+fn openai_to_gemini(body: &[u8], model: &str) -> String {
+    let parsed = parse_json_value(body);
+    let choice = parsed.as_ref().and_then(|value| first_of(value, "choices"));
+    let mut text = String::new();
+    let mut finish = "STOP";
+    let mut parts: Vec<JsonValue> = Vec::new();
+    if let Some(choice) = choice {
+        if let Some(message) = choice.get("message") {
+            text = message
+                .get("content")
+                .and_then(|content| content.as_string())
+                .unwrap_or_default()
+                .to_string();
+            if !text.is_empty() {
+                parts.push(JsonValue::obj(vec![("text", JsonValue::str(text.as_str()))]));
+            }
+            // tool_calls become functionCall parts; dropping them made Gemini
+            // clients see a tool-using model answer with plain text only.
+            if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
+                for call in calls {
+                    let function = call.get("function");
+                    parts.push(JsonValue::obj(vec![(
+                        "functionCall",
+                        JsonValue::obj(vec![
+                            (
+                                "name",
+                                JsonValue::str(
+                                    function
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(|n| n.as_string())
+                                        .unwrap_or_default(),
+                                ),
+                            ),
+                            (
+                                "args",
+                                gemini_args(function.and_then(|f| f.get("arguments"))),
+                            ),
+                        ]),
+                    )]));
+                }
+            }
+        }
+        finish = gemini_finish(
+            choice
+                .get("finish_reason")
+                .and_then(|reason| reason.as_string())
+                .unwrap_or_default(),
+        );
+    }
+    let usage = parsed
+        .as_ref()
+        .and_then(|value| value.get("usage"))
+        .map(ChatUsage::from_value)
+        .unwrap_or_default();
+    JsonValue::obj(vec![
+        (
+            "candidates",
+            JsonValue::Array(vec![JsonValue::obj(vec![
+                (
+                    "content",
+                    JsonValue::obj(vec![
+                        ("role", JsonValue::str("model")),
+                        ("parts", JsonValue::Array(parts)),
+                    ]),
+                ),
+                ("finishReason", JsonValue::str(finish)),
+                ("index", JsonValue::num(0)),
+            ])]),
+        ),
+        ("usageMetadata", usage_metadata(usage)),
+        ("modelVersion", JsonValue::str(model)),
+    ])
+    .to_json()
+}
+
+fn first_of(value: &JsonValue, key: &str) -> Option<&JsonValue> {
+    value.get(key)?.as_array()?.first()
+}
+
+/// The model metadata the Gemini model list and the model route both serve.
+fn model_envelope(entry: &CatalogEntry) -> JsonValue {
+    let methods = || {
+        JsonValue::Array(vec![
+            JsonValue::str("generateContent"),
+            JsonValue::str("streamGenerateContent"),
+        ])
+    };
+    JsonValue::obj(vec![
+        ("name", JsonValue::str(format!("models/{}", entry.id))),
+        (
+            "displayName",
+            JsonValue::str(if entry.label.is_empty() {
+                entry.model.as_str()
+            } else {
+                entry.label.as_str()
+            }),
+        ),
+        ("inputTokenLimit", JsonValue::num(entry.context)),
+        ("outputTokenLimit", JsonValue::num(8192)),
+        ("supportedGenerationMethods", methods()),
+    ])
+}
+
+/// StreamGemini translates an OpenAI SSE stream into Gemini events as they
+/// arrive. It writes each event as it is read (never buffering the whole
+/// answer), emits usageMetadata on the chunk that carries it, and ends on the
+/// finish reason per the Gemini streaming contract (no [DONE] sentinel).
+struct StreamGemini {
+    reader: BufReader<Box<dyn Read + Send>>,
+    out: VecDeque<u8>,
+    finished: bool,
+    model: String,
+    tool_parts: BTreeMap<usize, (String, String)>,
+    tool_seen: bool,
+    finish_reason: String,
+}
+
+impl StreamGemini {
+    fn new(reader: Box<dyn Read + Send>, model: String) -> Self {
+        StreamGemini {
+            reader: BufReader::new(reader),
+            out: VecDeque::new(),
+            finished: false,
+            model,
+            tool_parts: BTreeMap::new(),
+            tool_seen: false,
+            finish_reason: String::new(),
+        }
+    }
+
+    /// pump reads one upstream line and queues whatever Gemini events it
+    /// becomes.
+    fn pump(&mut self) -> std::io::Result<()> {
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line)?;
+        if read == 0 {
+            self.write_finish();
+            self.finished = true;
+            return Ok(());
+        }
+        let Some(payload) = line.strip_prefix("data: ") else {
+            return Ok(());
+        };
+        let payload = payload.trim_end();
+        if payload == "[DONE]" {
+            self.write_finish();
+            self.finished = true;
+            return Ok(());
+        }
+        let Some(chunk) = ChatChunk::parse(payload) else {
+            return Ok(());
+        };
+        for choice in &chunk.choices {
+            // Tool-call fragments are accumulated across chunks and emitted as
+            // one complete functionCall part at the end of the stream; text
+            // flushes per chunk so clients see the answer as it forms.
+            for call in &choice.tool_calls {
+                let part = self
+                    .tool_parts
+                    .entry(call.index)
+                    .or_insert_with(|| (String::new(), String::new()));
+                if !call.name.is_empty() {
+                    part.0.push_str(&call.name);
+                }
+                if !call.arguments.is_empty() {
+                    part.1.push_str(&call.arguments);
+                }
+                self.tool_seen = true;
+            }
+            if !choice.content.is_empty() {
+                let content = JsonValue::obj(vec![
+                    ("role", JsonValue::str("model")),
+                    (
+                        "parts",
+                        JsonValue::Array(vec![JsonValue::obj(vec![(
+                            "text",
+                            JsonValue::str(choice.content.as_str()),
+                        )])]),
+                    ),
+                ]);
+                self.emit(
+                    &JsonValue::obj(vec![
+                        ("content", content),
+                        ("index", JsonValue::num(0)),
+                    ]),
+                    None,
+                );
+            }
+            if !choice.finish_reason.is_empty() {
+                self.finish_reason = choice.finish_reason.clone();
+            }
+        }
+        // The usage-only chunk (stream_options.include_usage) has no choices:
+        // emitting it is the only way a Gemini client ever sees usageMetadata
+        // on a streamed answer.
+        if let (Some(usage), true) = (chunk.usage, chunk.choices.is_empty()) {
+            let finish = gemini_finish(&self.finish_reason).to_string();
+            let candidate = JsonValue::obj(vec![
+                ("index", JsonValue::num(0)),
+                ("finishReason", JsonValue::str(finish.as_str())),
+                (
+                    "content",
+                    JsonValue::obj(vec![
+                        ("role", JsonValue::str("model")),
+                        ("parts", JsonValue::Array(Vec::new())),
+                    ]),
+                ),
+            ]);
+            self.emit(&candidate, Some(usage));
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, candidate: &JsonValue, usage: Option<ChatUsage>) {
+        let model = self.model.clone();
+        let mut event = vec![
+            ("candidates", JsonValue::Array(vec![candidate.clone()])),
+            ("modelVersion", JsonValue::str(model.as_str())),
+        ];
+        if let Some(usage) = usage {
+            event.push(("usageMetadata", usage_metadata(usage)));
+        }
+        self.out
+            .extend(format!("data: {}\n\n", JsonValue::Object(event).to_json()).into_bytes());
+    }
+
+    fn write_finish(&mut self) {
+        let candidate = if self.tool_seen {
+            let parts: Vec<JsonValue> = self
+                .tool_parts
+                .iter()
+                .map(|(_, (name, args))| {
+                    JsonValue::obj(vec![
+                        (
+                            "functionCall",
+                            JsonValue::obj(vec![
+                                ("name", JsonValue::str(name.as_str())),
+                                (
+                                    "args",
+                                    gemini_args(Some(&JsonValue::str(args.as_str()))),
+                                ),
+                            ]),
+                        ),
+                    ])
+                })
+                .collect();
+            JsonValue::obj(vec![
+                ("index", JsonValue::num(0)),
+                (
+                    "content",
+                    JsonValue::obj(vec![
+                        ("role", JsonValue::str("model")),
+                        ("parts", JsonValue::Array(parts)),
+                    ]),
+                ),
+                ("finishReason", JsonValue::str("STOP")),
+            ])
+        } else {
+            // An empty finish chunk: the content part arrived with the finish
+            // reason, so a bare role part keeps the candidate well-formed.
+            let finish = gemini_finish(&self.finish_reason).to_string();
+            JsonValue::obj(vec![
+                ("index", JsonValue::num(0)),
+                (
+                    "content",
+                    JsonValue::obj(vec![
+                        ("role", JsonValue::str("model")),
+                        ("parts", JsonValue::Array(Vec::new())),
+                    ]),
+                ),
+                ("finishReason", JsonValue::str(finish.as_str())),
+            ])
+        };
+        self.emit(&candidate, None);
+    }
+}
+
+impl Read for StreamGemini {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.out.is_empty() {
+            if self.finished {
+                return Ok(0);
+            }
+            self.pump()?;
+        }
+        let count = buf.len().min(self.out.len());
+        for (slot, byte) in buf.iter_mut().zip(self.out.drain(..count)) {
+            *slot = byte;
+        }
+        Ok(count)
+    }
+}
+
+impl Server {
+    /// handle_gemini_models serves GET /v1beta/models.
+    pub fn handle_gemini_models(&self, request: &Request) -> Response {
+        let entries = self.catalog_for(&self.model_scope(request));
+        Response::json(
+            200,
+            &JsonValue::obj(vec![(
+                "models",
+                JsonValue::Array(entries.iter().map(model_envelope).collect()),
+            )])
+            .to_json(),
+        )
+    }
+
+    /// handle_gemini_model serves the model metadata and the generateContent
+    /// method, in its buffered and streamed forms.
+    pub fn handle_gemini_model(&self, request: &Request) -> Response {
+        let mut model = request
+            .route
+            .strip_prefix("/v1beta/models/")
+            .unwrap_or(request.route.as_str())
+            .to_string();
+        let alt_sse = request.query_value("alt") == Some("sse");
+        let mut method = "generateContent".to_string();
+        if let Some(index) = model.rfind(':') {
+            method = model[index + 1..].to_string();
+            model.truncate(index);
+        }
+        if method != "generateContent" && method != "streamGenerateContent" && !alt_sse {
+            return gemini_error(
+                404,
+                &format!("unsupported method {method}"),
+                "NOT_FOUND",
+            );
+        }
+        if alt_sse {
+            method = "streamGenerateContent".to_string();
+        }
+        let Some((entry, bare)) = self.resolve(&model) else {
+            return gemini_error(404, &format!("unknown model {model}"), "NOT_FOUND");
+        };
+        if request.method == "GET" {
+            return Response::json(200, &model_envelope(&entry).to_json());
+        }
+        if request.method != "POST" {
+            return gemini_error(405, "method not allowed", "FAILED_PRECONDITION");
+        }
+        let Some(gemini) = parse_gemini(&request.body) else {
+            return gemini_error(
+                400,
+                "invalid Gemini request: the body is not valid JSON",
+                "INVALID_ARGUMENT",
+            );
+        };
+        let stream = method == "streamGenerateContent";
+        let chat_body = match gemini_to_openai(&bare, &gemini, stream) {
+            Ok(body) => body,
+            Err(message) => return gemini_error(400, &message, "INVALID_ARGUMENT"),
+        };
+        let call = ChatCall {
+            body: chat_body.into_bytes(),
+            model: entry.id.clone(),
+            bare: bare.clone(),
+            family: entry.family.clone(),
+            stream,
+        };
+        let (account, upstream) = match self.forward_chat(&call, &request.headers) {
+            Ok(forwarded) => forwarded,
+            Err(ForwardError::Limited { retry_after }) => {
+                let mut response = gemini_error(
+                    429,
+                    &limit_message(retry_after),
+                    "RESOURCE_EXHAUSTED",
+                );
+                if let Some(seconds) = retry_after_header(retry_after) {
+                    response
+                        .headers
+                        .push(("Retry-After".to_string(), seconds.to_string()));
+                }
+                return response;
+            }
+            Err(ForwardError::Unavailable(message)) => {
+                return gemini_error(503, &message, "INTERNAL")
+            }
+        };
+        if !(200..300).contains(&upstream.status) {
+            // The provider's own status and its Retry-After reach the client: an
+            // overload it can wait out must not read as a dead endpoint.
+            let after = retry_after_header(upstream.retry_after());
+            let body = relayable_body(upstream.status, take_body(upstream.body)).0;
+            let mut response = gemini_error(
+                upstream.status,
+                &upstream_error_message(&body, upstream.status),
+                gemini_code(upstream.status),
+            );
+            if let Some(seconds) = after {
+                response
+                    .headers
+                    .push(("Retry-After".to_string(), seconds.to_string()));
+            }
+            return response;
+        }
+        if !account.is_empty() {
+            self.note_success(&account);
+        }
+        if stream {
+            return Response::streaming(
+                200,
+                vec![
+                    ("Content-Type".to_string(), "text/event-stream".to_string()),
+                    ("X-Accel-Buffering".to_string(), "no".to_string()),
+                ],
+                Box::new(StreamGemini::new(
+                    reader_of(upstream.body),
+                    entry.id.clone(),
+                )),
+            );
+        }
+        Response::json(200, &openai_to_gemini(&take_body(upstream.body), &entry.id))
+    }
+}

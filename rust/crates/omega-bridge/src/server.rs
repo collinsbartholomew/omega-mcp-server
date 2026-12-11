@@ -728,7 +728,7 @@ impl Server {
                 }
             }
         }
-        if let Some(response) = last {
+        if let Some(mut response) = last {
             // The widest Retry-After across the rotation: a client that backs
             // off should wait for the account that recovers last.
             set_retry_after(&mut response.headers, widest);
@@ -835,7 +835,7 @@ pub(crate) fn take_body(body: UpstreamBody) -> Vec<u8> {
     use std::io::Read as _;
     match body {
         UpstreamBody::Buffered(bytes) => bytes,
-        UpstreamBody::Stream(mut reader) => {
+        UpstreamBody::Stream(reader) => {
             let mut bytes = Vec::new();
             let _ = reader.take(32 << 20).read_to_end(&mut bytes);
             bytes
