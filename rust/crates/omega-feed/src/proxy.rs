@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use super::keypool::{KeyEntry, KeyPool, KeyStats};
 
@@ -85,10 +85,19 @@ impl ReverseProxy {
             }
 
             let mut request_headers: Vec<(String, String)> = vec![
-                ("Authorization".to_string(), format!("Bearer {}", key_entry.key)),
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", key_entry.key),
+                ),
                 ("Accept".to_string(), "application/json".to_string()),
-                ("User-Agent".to_string(), "omega-auto-services-proxy/1.0".to_string()),
-                ("X-Forwarded-For".to_string(), "omega-auto-services".to_string()),
+                (
+                    "User-Agent".to_string(),
+                    "omega-auto-services-proxy/1.0".to_string(),
+                ),
+                (
+                    "X-Forwarded-For".to_string(),
+                    "omega-auto-services".to_string(),
+                ),
             ];
             // The caller's headers, minus the ones the proxy owns.
             for (name, value) in headers {
@@ -98,7 +107,8 @@ impl ReverseProxy {
                 request_headers.push((name.clone(), value.clone()));
             }
 
-            let response = self.send(method, &target_url, body, &request_headers);
+            let response =
+                self.send_attempt(method, &target_url, body, &request_headers, &key_entry.id);
             let response = match response {
                 Ok(response) => response,
                 Err(err) => {
@@ -115,7 +125,8 @@ impl ReverseProxy {
             }
 
             if status == 429 {
-                self.key_pool.report_rate_limited(&key_entry.id, Duration::from_secs(10));
+                self.key_pool
+                    .report_rate_limited(&key_entry.id, Duration::from_secs(10));
             } else {
                 self.key_pool
                     .report_failure(&key_entry.id, status, &format!("HTTP {}", status));
@@ -129,38 +140,53 @@ impl ReverseProxy {
             }
         }
 
-        Err(format!("all keys exhausted for agent {}: {}", agent_id, last_err))
+        Err(format!(
+            "all keys exhausted for agent {}: {}",
+            agent_id, last_err
+        ))
     }
 
-    /// Sends one request to the upstream and reads its answer.
-    fn send(
+    /// Sends one attempt upstream and reads its answer. The key that fronted it
+    /// is reported back so the caller can record what happened to it.
+    pub fn send_attempt(
         &self,
         method: &str,
         url: &str,
         body: &[u8],
         headers: &[(String, String)],
+        key_id: &str,
     ) -> Result<UpstreamResponse, String> {
+        let _ = key_id;
         let config = ureq::config::Config::builder()
             .http_status_as_error(false)
             .timeout_global(Some(CALL_TIMEOUT))
             .build();
         let agent = ureq::Agent::new_with_config(config);
 
-        let mut request = match method.to_ascii_uppercase().as_str() {
-            "GET" => agent.get(url),
-            "PUT" => agent.put(url),
-            "DELETE" => agent.delete(url),
-            "PATCH" => agent.patch(url),
-            _ => agent.post(url),
-        };
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
         // A consumed body cannot be replayed, so every attempt sends the bytes
-        // it was given rather than a drained reader.
-        let response = if body.is_empty() {
+        // it was given rather than a drained reader; a method that carries no
+        // body sends none at all.
+        let method_upper = method.to_ascii_uppercase();
+        let response = if matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE" | "OPTIONS") {
+            let mut request = match method_upper.as_str() {
+                "DELETE" => agent.delete(url),
+                "OPTIONS" => agent.options(url),
+                "HEAD" => agent.head(url),
+                _ => agent.get(url),
+            };
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
             request.call()
         } else {
+            let mut request = match method_upper.as_str() {
+                "PUT" => agent.put(url),
+                "PATCH" => agent.patch(url),
+                _ => agent.post(url),
+            };
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
             request.send(body)
         }
         .map_err(|err| err.to_string())?;
@@ -183,11 +209,7 @@ impl ReverseProxy {
 
     /// The key an agent was given, if it still has one.
     fn agent_key(&self, agent_id: &str) -> Option<String> {
-        self.agent_keys
-            .lock()
-            .unwrap()
-            .get(agent_id)
-            .cloned()
+        self.agent_keys.lock().unwrap().get(agent_id).cloned()
     }
 
     /// Pins a key to an agent.
@@ -291,25 +313,12 @@ pub fn feed_retry_after(header: &str) -> Duration {
     }
 }
 
-/// A monotonically increasing clock for the tests that need one.
-pub(crate) fn now() -> SystemTime {
-    SystemTime::now()
-}
-
-/// Seconds since the epoch, for the tests that compare timestamps.
-pub(crate) fn epoch_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|span| span.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keypool::{KeyConfig, KeyHealth};
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;
 
@@ -390,7 +399,9 @@ mod tests {
         assert_eq!(response.status, 200);
         assert!(String::from_utf8_lossy(&response.body).contains("\"status\":200"));
         assert_eq!(
-            pool.get_key_by_id("key-1").expect("the key is listed").success_count,
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .success_count,
             1
         );
     }
@@ -408,20 +419,33 @@ mod tests {
         let pool = pool_with(&[("key-1", "key1-value"), ("key-2", "key2-value")]);
         let proxy = ReverseProxy::new(Arc::clone(&pool), format!("http://{}", address));
         let response = proxy
-            .proxy_request("agent-1", "POST", "/v1/chat/completions", br#"{"prompt":"hi"}"#, &[])
+            .proxy_request(
+                "agent-1",
+                "POST",
+                "/v1/chat/completions",
+                br#"{"prompt":"hi"}"#,
+                &[],
+            )
             .expect("the failover answers");
 
         assert_eq!(response.status, 200);
         // The limited key is benched and the answering one is the agent's now.
         assert_eq!(
-            pool.get_key_by_id("key-1").expect("the key is listed").health,
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
             KeyHealth::RateLimited
         );
         assert_eq!(
-            pool.get_key_by_id("key-2").expect("the key is listed").success_count,
+            pool.get_key_by_id("key-2")
+                .expect("the key is listed")
+                .success_count,
             1
         );
-        assert_eq!(proxy.peek_agent_key("agent-1").map(|key| key.id), Some("key-2".to_string()));
+        assert_eq!(
+            proxy.peek_agent_key("agent-1").map(|key| key.id),
+            Some("key-2".to_string())
+        );
     }
 
     #[test]
@@ -479,7 +503,11 @@ mod tests {
             url_query_params("/v1/feed/models?agent_id=a%2D1").expect("parsed"),
             vec![("agent_id".to_string(), "a-1".to_string())]
         );
-        assert!(url_query_params("/v1/feed/models").expect("parsed").is_empty());
+        assert!(
+            url_query_params("/v1/feed/models")
+                .expect("parsed")
+                .is_empty()
+        );
     }
 
     /// Ports `TestFeedRetryAfter`.
@@ -508,15 +536,10 @@ mod tests {
         assert!(err.contains("all keys exhausted"), "{}", err);
         // A transport error degrades the key, it does not kill it.
         assert_eq!(
-            pool.get_key_by_id("key-1").expect("the key is listed").health,
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
             KeyHealth::Degraded
         );
-    }
-
-    /// The clock helpers stay honest for the tests that use them.
-    #[test]
-    fn the_clock_helpers_report_a_time() {
-        assert!(now() <= SystemTime::now());
-        assert!(epoch_seconds() > 0);
     }
 }

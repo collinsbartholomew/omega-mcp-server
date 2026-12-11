@@ -481,6 +481,11 @@ version = "0.1.0"
 [[package]]
 name = "omega-feed"
 version = "0.1.0"
+dependencies = [
+ "omega-bridge",
+ "omega-settings",
+ "ureq",
+]
 
 [[package]]
 name = "omega-fslock"

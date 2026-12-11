@@ -19,4 +19,6 @@ pub mod server;
 
 pub use keypool::{KeyConfig, KeyEntry, KeyHealth, KeyPool, KeyStats};
 pub use proxy::{ProxyStats, ReverseProxy, UpstreamResponse, feed_retry_after, url_query_params};
-pub use server::{AgentInfo, KeyInfo, ModelFeedServer, ModelFeedStats, ModelInfo, join_upstream_path};
+pub use server::{
+    AgentInfo, KeyInfo, ModelFeedServer, ModelFeedStats, ModelInfo, join_upstream_path,
+};

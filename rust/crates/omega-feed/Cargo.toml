@@ -11,3 +11,11 @@ name = "omega_feed"
 path = "src/lib.rs"
 
 [dependencies]
+# The shared JSON reader/writer the feed's endpoints speak.
+omega-settings = { path = "../omega-settings" }
+# The std HTTP/1.1 layer the feed serves and the tests drive, so this crate
+# takes no new HTTP machinery.
+omega-bridge = { path = "../omega-bridge" }
+# The upstream client the proxy rotates keys over: the same ureq/rustls the
+# bridge already pulls, so the workspace does not gain a second TLS stack.
+ureq = { version = "3.3.0", default-features = true }

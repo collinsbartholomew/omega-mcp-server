@@ -2,11 +2,11 @@
 //!
 //! The key pool holds the provider keys the feed serves: their health, the
 //! rate-limit cooldowns, and the round-robin selection that spreads the load.
-//! A key's state is guarded by its own lock, as in Go, so a report on one key
-//! never blocks a selection over the others.
+//! Every key carries its own lock, as in Go, so a report on one key never
+//! blocks a selection over the others.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 /// What a key's last answers say about it.
@@ -61,16 +61,10 @@ pub struct KeyEntry {
     pub agent_assignments: HashMap<String, SystemTime>,
 }
 
-/// The pool's per-key state, guarded as one unit.
-#[derive(Default)]
-struct EntryState {
-    entry: KeyEntry,
-}
-
-/// A key's insert order and its round-robin position.
+/// The pool's map, its insert order and its rotation counters.
 #[derive(Default)]
 struct PoolInner {
-    keys: HashMap<String, EntryState>,
+    keys: HashMap<String, Arc<Mutex<KeyEntry>>>,
     order: Vec<String>,
     round_robin_index: usize,
     cooldown: Duration,
@@ -98,11 +92,7 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
-    pub fn new(
-        id: impl Into<String>,
-        key: impl Into<String>,
-        base_url: impl Into<String>,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             key: key.into(),
@@ -122,20 +112,18 @@ impl KeyPool {
         for config in keys {
             inner.keys.insert(
                 config.id.clone(),
-                EntryState {
-                    entry: KeyEntry {
-                        id: config.id.clone(),
-                        key: config.key.clone(),
-                        health: KeyHealth::Healthy,
-                        base_url: config.base_url.clone(),
-                        failure_count: 0,
-                        success_count: 0,
-                        rate_limit_until: None,
-                        last_used_at: None,
-                        last_error: String::new(),
-                        agent_assignments: HashMap::new(),
-                    },
-                },
+                Arc::new(Mutex::new(KeyEntry {
+                    id: config.id.clone(),
+                    key: config.key.clone(),
+                    health: KeyHealth::Healthy,
+                    base_url: config.base_url.clone(),
+                    failure_count: 0,
+                    success_count: 0,
+                    rate_limit_until: None,
+                    last_used_at: None,
+                    last_error: String::new(),
+                    agent_assignments: HashMap::new(),
+                })),
             );
             inner.order.push(config.id.clone());
         }
@@ -144,41 +132,44 @@ impl KeyPool {
         }
     }
 
+    /// The entry with the given id, keyed under its own lock.
+    fn entry(&self, key_id: &str) -> Option<Arc<Mutex<KeyEntry>>> {
+        self.inner.read().unwrap().keys.get(key_id).cloned()
+    }
+
+    /// Every entry, in insert order.
+    fn entries(&self) -> Vec<Arc<Mutex<KeyEntry>>> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .order
+            .iter()
+            .filter_map(|id| inner.keys.get(id).cloned())
+            .collect()
+    }
+
     /// Hands a healthy key to an agent, round-robin across the healthy ones.
     ///
     /// A rate-limited key whose cooldown has passed is recovered first, so the
     /// next selection sees it. Returns `None` when no key takes traffic.
     pub fn get_healthy_key(&self, agent_id: &str) -> Option<KeyEntry> {
         let now = SystemTime::now();
-        let mut inner = self.inner.write().unwrap();
 
         // Recover the keys whose cooldown has passed.
-        for id in &inner.order {
-            if let Some(state) = inner.keys.get_mut(id) {
-                let recovered = state.entry.health == KeyHealth::RateLimited
-                    && state
-                        .entry
-                        .rate_limit_until
-                        .is_some_and(|until| now >= until);
-                if recovered {
-                    state.entry.health = KeyHealth::Healthy;
-                    state.entry.failure_count = 0;
-                    eprintln!("key recovered from rate limit: key={}", state.entry.id);
-                }
+        for entry in self.entries() {
+            let mut entry = entry.lock().unwrap();
+            let recovered = entry.health == KeyHealth::RateLimited
+                && entry.rate_limit_until.is_some_and(|until| now >= until);
+            if recovered {
+                entry.health = KeyHealth::Healthy;
+                entry.failure_count = 0;
+                eprintln!("key recovered from rate limit: key={}", entry.id);
             }
         }
 
-        let healthy: Vec<String> = inner
-            .order
-            .iter()
-            .filter(|id| {
-                inner
-                    .keys
-                    .get(id.as_str())
-                    .map(|state| state.entry.health.takes_traffic())
-                    .unwrap_or(false)
-            })
-            .cloned()
+        let healthy: Vec<Arc<Mutex<KeyEntry>>> = self
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.lock().unwrap().health.takes_traffic())
             .collect();
 
         if healthy.is_empty() {
@@ -186,42 +177,44 @@ impl KeyPool {
             return None;
         }
 
-        let start = inner.round_robin_index % healthy.len();
-        let selected = healthy[start].clone();
-        inner.round_robin_index = (inner.round_robin_index + 1) % healthy.len();
+        let (start, selected) = {
+            let mut inner = self.inner.write().unwrap();
+            let start = inner.round_robin_index % healthy.len();
+            let selected = healthy[start].clone();
+            inner.round_robin_index = (inner.round_robin_index + 1) % healthy.len();
+            (start, selected)
+        };
+        let _ = start;
 
-        let state = inner.keys.get_mut(&selected)?;
-        state.entry.last_used_at = Some(now);
+        let mut entry = selected.lock().unwrap();
+        entry.last_used_at = Some(now);
         if !agent_id.is_empty() {
-            state
-                .entry
+            entry
                 .agent_assignments
-                .insert(agent_id.to_string(), now);
+                .insert(agent_id.to_string(), SystemTime::now());
         }
-        Some(state.entry.clone())
+        Some(entry.clone())
     }
 
     /// The key with the given id, whether or not it is healthy.
     pub fn get_key_by_id(&self, key_id: &str) -> Option<KeyEntry> {
-        let inner = self.inner.read().unwrap();
-        inner.keys.get(key_id).map(|state| state.entry.clone())
+        self.entry(key_id)
+            .map(|entry| entry.lock().unwrap().clone())
     }
 
     /// Records a successful call: the failure count resets and a degraded key
     /// recovers.
     pub fn report_success(&self, key_id: &str) {
-        let inner = self.inner.read().unwrap();
-        let Some(state) = inner.keys.get(key_id) else {
+        let Some(entry) = self.entry(key_id) else {
             return;
         };
-        // A successful call resets the failures and heals a degraded key.
-        let mut state = state;
-        state.entry.failure_count = 0;
-        if state.entry.health == KeyHealth::Degraded {
-            state.entry.health = KeyHealth::Healthy;
-            eprintln!("key recovered to healthy: key={}", state.entry.id);
+        let mut entry = entry.lock().unwrap();
+        entry.failure_count = 0;
+        if entry.health == KeyHealth::Degraded {
+            entry.health = KeyHealth::Healthy;
+            eprintln!("key recovered to healthy: key={}", entry.id);
         }
-        state.entry.success_count += 1;
+        entry.success_count += 1;
     }
 
     /// Records a failed call and moves the key's health accordingly.
@@ -229,61 +222,55 @@ impl KeyPool {
     /// A status of zero is a transport error: it may degrade the key but must
     /// never take it out of rotation permanently.
     pub fn report_failure(&self, key_id: &str, status_code: u16, detail: &str) {
-        let inner = self.inner.read().unwrap();
-        let Some(state) = inner.keys.get(key_id) else {
+        let Some(entry) = self.entry(key_id) else {
             return;
         };
-        let mut state = state;
-        state.entry.failure_count += 1;
-        state.entry.last_error = format!("HTTP {}: {}", status_code, detail);
+        let max_failures = self.inner.read().unwrap().max_failures;
+        let cooldown = self.inner.read().unwrap().cooldown;
+        let mut entry = entry.lock().unwrap();
+        entry.failure_count += 1;
+        entry.last_error = format!("HTTP {}: {}", status_code, detail);
 
-        let max_failures = inner.max_failures;
         match status_code {
             401 | 403 => {
-                state.entry.health = KeyHealth::AuthFailed;
-                eprintln!(
-                    "key auth failed: key={} status={}",
-                    state.entry.id, status_code
-                );
+                entry.health = KeyHealth::AuthFailed;
+                eprintln!("key auth failed: key={} status={}", entry.id, status_code);
             }
             429 => {
-                let now = SystemTime::now();
-                state.entry.health = KeyHealth::RateLimited;
-                state.entry.rate_limit_until = Some(now + inner.cooldown);
-                eprintln!(
-                    "key rate limited: key={} cooldown={:?}",
-                    state.entry.id, inner.cooldown
-                );
+                entry.health = KeyHealth::RateLimited;
+                entry.rate_limit_until = Some(SystemTime::now() + cooldown);
+                eprintln!("key rate limited: key={} cooldown={:?}", entry.id, cooldown);
             }
             0 => {
-                if state.entry.health != KeyHealth::Degraded {
-                    state.entry.health = KeyHealth::Degraded;
+                // A transport error says nothing about the key itself.
+                if entry.health != KeyHealth::Degraded {
+                    entry.health = KeyHealth::Degraded;
                 }
             }
             code if code >= 500 => {
-                if state.entry.failure_count >= max_failures {
-                    state.entry.health = KeyHealth::Dead;
+                if entry.failure_count >= max_failures {
+                    entry.health = KeyHealth::Dead;
                     eprintln!(
                         "key marked dead after repeated server errors: key={} failures={}",
-                        state.entry.id, state.entry.failure_count
+                        entry.id, entry.failure_count
                     );
                 } else {
-                    state.entry.health = KeyHealth::Degraded;
+                    entry.health = KeyHealth::Degraded;
                     eprintln!(
                         "key degraded: key={} failures={}",
-                        state.entry.id, state.entry.failure_count
+                        entry.id, entry.failure_count
                     );
                 }
             }
             _ => {
-                if state.entry.failure_count >= max_failures {
-                    state.entry.health = KeyHealth::Dead;
+                if entry.failure_count >= max_failures {
+                    entry.health = KeyHealth::Dead;
                     eprintln!(
                         "key marked dead after repeated failures: key={} failures={}",
-                        state.entry.id, state.entry.failure_count
+                        entry.id, entry.failure_count
                     );
                 } else {
-                    state.entry.health = KeyHealth::Degraded;
+                    entry.health = KeyHealth::Degraded;
                 }
             }
         }
@@ -291,53 +278,44 @@ impl KeyPool {
 
     /// Records a rate limit with the retry delay the upstream asked for.
     pub fn report_rate_limited(&self, key_id: &str, retry_after: Duration) {
-        let inner = self.inner.read().unwrap();
-        let Some(state) = inner.keys.get(key_id) else {
+        let Some(entry) = self.entry(key_id) else {
             return;
         };
-        let mut state = state;
-        state.entry.health = KeyHealth::RateLimited;
-        state.entry.rate_limit_until = Some(SystemTime::now() + retry_after);
-        state.entry.failure_count += 1;
+        let mut entry = entry.lock().unwrap();
+        entry.health = KeyHealth::RateLimited;
+        entry.rate_limit_until = Some(SystemTime::now() + retry_after);
+        entry.failure_count += 1;
         eprintln!(
             "key rate limited (retry-after): key={} retry_after={:?}",
-            state.entry.id, retry_after
+            entry.id, retry_after
         );
     }
 
     /// The pool's keys in insert order, for the stats endpoints.
     pub fn get_stats(&self) -> Vec<KeyStats> {
-        let inner = self.inner.read().unwrap();
-        inner
-            .order
+        self.entries()
             .iter()
-            .filter_map(|id| inner.keys.get(id))
-            .map(|state| KeyStats {
-                id: state.entry.id.clone(),
-                health: state.entry.health,
-                failure_count: state.entry.failure_count,
-                success_count: state.entry.success_count,
-                last_used_at: state.entry.last_used_at,
-                last_error: state.entry.last_error.clone(),
-                rate_limit_until: state.entry.rate_limit_until,
-                agent_count: state.entry.agent_assignments.len(),
+            .map(|entry| {
+                let entry = entry.lock().unwrap();
+                KeyStats {
+                    id: entry.id.clone(),
+                    health: entry.health,
+                    failure_count: entry.failure_count,
+                    success_count: entry.success_count,
+                    last_used_at: entry.last_used_at,
+                    last_error: entry.last_error.clone(),
+                    rate_limit_until: entry.rate_limit_until,
+                    agent_count: entry.agent_assignments.len(),
+                }
             })
             .collect()
     }
 
     /// How many keys still take traffic.
     pub fn get_healthy_count(&self) -> usize {
-        let inner = self.inner.read().unwrap();
-        inner
-            .order
+        self.entries()
             .iter()
-            .filter(|id| {
-                inner
-                    .keys
-                    .get(id.as_str())
-                    .map(|state| state.entry.health.takes_traffic())
-                    .unwrap_or(false)
-            })
+            .filter(|entry| entry.lock().unwrap().health.takes_traffic())
             .count()
     }
 
@@ -348,68 +326,56 @@ impl KeyPool {
 
     /// Forces a key back to healthy: the operator's escape hatch.
     pub fn force_recover_key(&self, key_id: &str) -> bool {
-        let inner = self.inner.read().unwrap();
-        let Some(state) = inner.keys.get(key_id) else {
+        let Some(entry) = self.entry(key_id) else {
             return false;
         };
-        let mut state = state;
-        state.entry.health = KeyHealth::Healthy;
-        state.entry.failure_count = 0;
-        state.entry.rate_limit_until = None;
-        state.entry.last_error = String::new();
-        eprintln!("key force-recovered: key={}", state.entry.id);
+        let mut entry = entry.lock().unwrap();
+        entry.health = KeyHealth::Healthy;
+        entry.failure_count = 0;
+        entry.rate_limit_until = None;
+        entry.last_error = String::new();
+        eprintln!("key force-recovered: key={}", entry.id);
         true
     }
 
     /// Assigns a key to an agent for its exclusive use.
     pub fn assign_key_to_agent(&self, key_id: &str, agent_id: &str) -> Result<(), String> {
-        let inner = self.inner.read().unwrap();
-        let Some(state) = inner.keys.get(key_id) else {
+        let Some(entry) = self.entry(key_id) else {
             return Err(format!("key {} not found in pool", key_id));
         };
-        let mut state = state;
+        let mut entry = entry.lock().unwrap();
         let now = SystemTime::now();
-        state.entry.last_used_at = Some(now);
-        state.entry.agent_assignments.insert(agent_id.to_string(), now);
+        entry.last_used_at = Some(now);
+        entry.agent_assignments.insert(agent_id.to_string(), now);
         eprintln!("key assigned to agent: key={} agent={}", key_id, agent_id);
         Ok(())
     }
 
     /// Drops an agent's assignments from every key.
     pub fn release_key_from_agent(&self, agent_id: &str) {
-        let inner = self.inner.read().unwrap();
-        for id in &inner.order {
-            if let Some(state) = inner.keys.get(id) {
-                let mut state = state;
-                state.entry.agent_assignments.remove(agent_id);
-            }
+        for entry in self.entries() {
+            let mut entry = entry.lock().unwrap();
+            entry.agent_assignments.remove(agent_id);
         }
     }
 
     /// The keys assigned to an agent, in insert order.
     pub fn get_keys_for_agent(&self, agent_id: &str) -> Vec<KeyEntry> {
-        let inner = self.inner.read().unwrap();
-        inner
-            .order
+        self.entries()
             .iter()
-            .filter_map(|id| inner.keys.get(id))
-            .filter(|state| state.entry.agent_assignments.contains_key(agent_id))
-            .map(|state| state.entry.clone())
+            .map(|entry| entry.lock().unwrap().clone())
+            .filter(|entry| entry.agent_assignments.contains_key(agent_id))
             .collect()
     }
 
     /// Drops every agent assignment older than `max_age`.
     pub fn cleanup_old_assignments(&self, max_age: Duration) {
-        let inner = self.inner.read().unwrap();
         let cutoff = SystemTime::now() - max_age;
-        for id in &inner.order {
-            if let Some(state) = inner.keys.get(id) {
-                let mut state = state;
-                state
-                    .entry
-                    .agent_assignments
-                    .retain(|_, assigned_at| *assigned_at >= cutoff);
-            }
+        for entry in self.entries() {
+            let mut entry = entry.lock().unwrap();
+            entry
+                .agent_assignments
+                .retain(|_, assigned_at| *assigned_at >= cutoff);
         }
     }
 
@@ -480,7 +446,9 @@ mod tests {
         for _ in 0..3 {
             pool.report_failure("key-1", 500, "server error");
         }
-        let entry = pool.get_key_by_id("key-1").expect("the key is still listed");
+        let entry = pool
+            .get_key_by_id("key-1")
+            .expect("the key is still listed");
         assert_eq!(entry.health, KeyHealth::Dead, "{:?}", entry.health);
         assert!(
             pool.get_healthy_key("agent-1").is_none(),
@@ -517,7 +485,11 @@ mod tests {
         pool.report_failure("key-1", 401, "unauthorized");
         let entry = pool.get_key_by_id("key-1").expect("the key is listed");
         assert_eq!(entry.health, KeyHealth::AuthFailed);
-        assert!(entry.last_error.contains("HTTP 401"), "{}", entry.last_error);
+        assert!(
+            entry.last_error.contains("HTTP 401"),
+            "{}",
+            entry.last_error
+        );
     }
 
     #[test]
@@ -535,7 +507,9 @@ mod tests {
         let pool = pool();
         pool.report_failure("key-1", 503, "unavailable");
         assert_eq!(
-            pool.get_key_by_id("key-1").expect("the key is listed").health,
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
             KeyHealth::Degraded
         );
         pool.report_success("key-1");
@@ -551,7 +525,9 @@ mod tests {
         pool.report_failure("key-1", 401, "unauthorized");
         assert!(pool.force_recover_key("key-1"));
         assert_eq!(
-            pool.get_key_by_id("key-1").expect("the key is listed").health,
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
             KeyHealth::Healthy
         );
         assert!(!pool.force_recover_key("key-nope"), "an unknown key fails");
@@ -560,8 +536,10 @@ mod tests {
     #[test]
     fn assignments_follow_the_agent_that_was_given_them() {
         let pool = pool();
-        pool.assign_key_to_agent("key-1", "agent-1").expect("assigned");
-        pool.assign_key_to_agent("key-2", "agent-1").expect("assigned");
+        pool.assign_key_to_agent("key-1", "agent-1")
+            .expect("assigned");
+        pool.assign_key_to_agent("key-2", "agent-1")
+            .expect("assigned");
         assert_eq!(pool.get_keys_for_agent("agent-1").len(), 2);
         pool.release_key_from_agent("agent-1");
         assert!(pool.get_keys_for_agent("agent-1").is_empty());
@@ -574,12 +552,22 @@ mod tests {
     #[test]
     fn stale_assignments_are_cleaned_up() {
         let pool = pool();
-        pool.assign_key_to_agent("key-1", "agent-1").expect("assigned");
-        pool.cleanup_old_assignments(Duration::from_secs(60));
+        pool.assign_key_to_agent("key-1", "agent-1")
+            .expect("assigned");
+        assert_eq!(pool.get_keys_for_agent("agent-1").len(), 1);
+        std::thread::sleep(Duration::from_millis(10));
+        // A max age shorter than the assignment's age drops it.
+        pool.cleanup_old_assignments(Duration::from_millis(1));
         assert!(
             pool.get_keys_for_agent("agent-1").is_empty(),
             "an assignment from before the cutoff is dropped"
         );
+
+        // A max age longer than the assignment's age keeps it.
+        pool.assign_key_to_agent("key-1", "agent-1")
+            .expect("assigned");
+        pool.cleanup_old_assignments(Duration::from_secs(60));
+        assert_eq!(pool.get_keys_for_agent("agent-1").len(), 1);
     }
 
     #[test]
@@ -593,5 +581,16 @@ mod tests {
         assert_eq!(stats[1].success_count, 1);
         assert_eq!(pool.get_healthy_count(), 3);
         assert_eq!(pool.get_total_count(), 3);
+    }
+
+    #[test]
+    fn an_unknown_key_is_invisible_to_the_pool() {
+        let pool = pool();
+        assert!(pool.get_key_by_id("key-nope").is_none());
+        // Reporting on a key that is not there changes nothing.
+        pool.report_success("key-nope");
+        pool.report_failure("key-nope", 500, "boom");
+        pool.report_rate_limited("key-nope", Duration::from_secs(1));
+        assert_eq!(pool.get_stats().len(), 3);
     }
 }

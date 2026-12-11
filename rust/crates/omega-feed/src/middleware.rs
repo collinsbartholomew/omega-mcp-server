@@ -7,14 +7,15 @@
 //! middleware performs.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use omega_bridge::http::{Request, Response};
 use omega_settings::json::{self, Json};
 
-/// The handler a middleware wraps: it reads one request and answers it.
-pub type Handler = Box<dyn Fn(&Request) -> Response + Send + Sync>;
+/// The handler a middleware wraps: it reads one request and answers it. The
+/// lifetime is spelled out so a middleware's own state can be shared into it.
+pub type Handler = Box<dyn for<'a> Fn(&'a Request) -> Response + Send + Sync>;
 
 /// How many clients a limiter tracks before it sheds load.
 const MAX_CLIENTS: usize = 10_000;
@@ -43,7 +44,9 @@ impl TokenBucket {
     /// Takes a token if one has accrued, refilling at `rate` per second.
     fn allow(&mut self) -> bool {
         let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last_access).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_access)
+            .as_secs_f64();
         self.last_access = now;
 
         self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
@@ -77,19 +80,23 @@ impl RateLimiter {
     }
 
     /// Answers `429` with a retry hint when the client has no token left.
-    pub fn middleware(&self, next: Handler) -> Handler {
+    ///
+    /// The limiter is shared by reference: the wrapped handler owns it, so the
+    /// middleware's own state outlives any single call.
+    pub fn middleware(self: Arc<Self>, next: Handler) -> Handler {
+        let limiter = Arc::clone(&self);
         Box::new(move |request: &Request| {
             let client = client_ip(request);
 
             let allowed = {
-                let mut clients = self.clients.lock().unwrap();
+                let mut clients = limiter.clients.lock().unwrap();
                 if clients.len() >= MAX_CLIENTS && !clients.contains_key(&client) {
                     // The map is capped: shedding load beats growing forever.
                     None
                 } else {
                     let bucket = clients
                         .entry(client.clone())
-                        .or_insert_with(|| TokenBucket::new(self.rate, self.burst));
+                        .or_insert_with(|| TokenBucket::new(limiter.rate, limiter.burst));
                     Some(bucket.allow())
                 }
             };
@@ -107,7 +114,10 @@ impl RateLimiter {
                     let mut response = Response::json(
                         429,
                         &json::marshal_compact(&json::object(vec![
-                            ("error".to_string(), Json::String("rate limit exceeded".to_string())),
+                            (
+                                "error".to_string(),
+                                Json::String("rate limit exceeded".to_string()),
+                            ),
                             ("retry_after".to_string(), Json::Number("1".to_string())),
                         ])),
                     );
@@ -163,13 +173,18 @@ impl CorsMiddleware {
 
     /// Adds the headers, answers a preflight with `204`, and defers everything
     /// else to the wrapped handler.
-    pub fn handler(&self, next: Handler) -> Handler {
+    pub fn handler(self: Arc<Self>, next: Handler) -> Handler {
+        let cors = Arc::clone(&self);
         Box::new(move |request: &Request| {
             let origin = request.header("Origin").unwrap_or_default().to_string();
 
-            let allow_origin = if self.allow_all {
+            let allow_origin = if cors.allow_all {
                 "*".to_string()
-            } else if !origin.is_empty() && self.allowed_origins.iter().any(|allowed| allowed == &origin)
+            } else if !origin.is_empty()
+                && cors
+                    .allowed_origins
+                    .iter()
+                    .any(|allowed| allowed == &origin)
             {
                 origin.clone()
             } else {
@@ -210,7 +225,11 @@ impl CorsMiddleware {
                 );
             }
             if self.max_age > 0 {
-                with_header(&mut response, "Access-Control-Max-Age", &self.max_age.to_string());
+                with_header(
+                    &mut response,
+                    "Access-Control-Max-Age",
+                    &self.max_age.to_string(),
+                );
             }
             response
         })

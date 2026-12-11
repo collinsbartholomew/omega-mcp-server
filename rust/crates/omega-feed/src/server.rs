@@ -101,6 +101,11 @@ impl ModelFeedServer {
         self.port
     }
 
+    /// The address the feed advertises to the agents it serves.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     /// Registers an agent, replacing any registration it already had.
     pub fn register_agent(&self, agent_id: &str, capabilities: &str) -> AgentInfo {
         let now = SystemTime::now();
@@ -118,7 +123,10 @@ impl ModelFeedServer {
             .lock()
             .unwrap()
             .insert(agent_id.to_string(), agent.clone());
-        eprintln!("agent registered: agent={} capabilities={}", agent_id, capabilities);
+        eprintln!(
+            "agent registered: agent={} capabilities={}",
+            agent_id, capabilities
+        );
         agent
     }
 
@@ -216,13 +224,7 @@ impl ModelFeedServer {
 
     /// Every registered agent, in registration order.
     pub fn get_agent_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .agents
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let mut ids: Vec<String> = self.agents.lock().unwrap().keys().cloned().collect();
         ids.sort();
         ids
     }
@@ -253,9 +255,20 @@ impl ModelFeedServer {
             "/v1/feed/heartbeat" if authed => {
                 method(request, "POST").unwrap_or_else(|| self.handle_heartbeat(request))
             }
-            "/v1/feed/release" if authed => method(request, "POST")
-                .or_else(|| method(request, "DELETE"))
-                .unwrap_or_else(|| self.handle_release_agent(request)),
+            "/v1/feed/release" if authed => {
+                let accepted = if request.method == "POST" || request.method == "DELETE" {
+                    None
+                } else {
+                    Some(Response::json(
+                        405,
+                        &json::marshal_compact(&json::object(vec![(
+                            "error".to_string(),
+                            Json::String("method not allowed".to_string()),
+                        )])),
+                    ))
+                };
+                accepted.unwrap_or_else(|| self.handle_release_agent(request))
+            }
             "/v1/feed/stats" if authed => {
                 method(request, "GET").unwrap_or_else(|| self.handle_stats(request))
             }
@@ -345,7 +358,10 @@ impl ModelFeedServer {
                     ("key_id".to_string(), Json::String(info.key_id)),
                     ("key".to_string(), Json::String(info.key)),
                     ("base_url".to_string(), Json::String(info.base_url)),
-                    ("health".to_string(), Json::String(info.health.as_str().to_string())),
+                    (
+                        "health".to_string(),
+                        Json::String(info.health.as_str().to_string()),
+                    ),
                 ])),
             ),
             Err(err) => {
@@ -401,7 +417,10 @@ impl ModelFeedServer {
             &json::marshal_compact(&json::object(vec![
                 ("agent_id".to_string(), Json::String(agent_id)),
                 ("status".to_string(), Json::String("alive".to_string())),
-                ("timestamp".to_string(), Json::Number(epoch_seconds().to_string())),
+                (
+                    "timestamp".to_string(),
+                    Json::Number(epoch_seconds().to_string()),
+                ),
             ])),
         )
     }
@@ -425,10 +444,22 @@ impl ModelFeedServer {
         Response::json(
             200,
             &json::marshal_compact(&json::object(vec![
-                ("registered_agents".to_string(), Json::Number(stats.registered_agents.to_string())),
-                ("healthy_keys".to_string(), Json::Number(stats.healthy_keys.to_string())),
-                ("total_keys".to_string(), Json::Number(stats.total_keys.to_string())),
-                ("key_stats".to_string(), Json::Array(self.key_stats_json(&stats.key_stats))),
+                (
+                    "registered_agents".to_string(),
+                    Json::Number(stats.registered_agents.to_string()),
+                ),
+                (
+                    "healthy_keys".to_string(),
+                    Json::Number(stats.healthy_keys.to_string()),
+                ),
+                (
+                    "total_keys".to_string(),
+                    Json::Number(stats.total_keys.to_string()),
+                ),
+                (
+                    "key_stats".to_string(),
+                    Json::Array(self.key_stats_json(&stats.key_stats)),
+                ),
             ])),
         )
     }
@@ -439,8 +470,14 @@ impl ModelFeedServer {
             200,
             &json::marshal_compact(&json::object(vec![
                 ("keys".to_string(), Json::Array(self.key_stats_json(&stats))),
-                ("healthy".to_string(), Json::Number(self.key_pool.get_healthy_count().to_string())),
-                ("total".to_string(), Json::Number(self.key_pool.get_total_count().to_string())),
+                (
+                    "healthy".to_string(),
+                    Json::Number(self.key_pool.get_healthy_count().to_string()),
+                ),
+                (
+                    "total".to_string(),
+                    Json::Number(self.key_pool.get_total_count().to_string()),
+                ),
             ])),
         )
     }
@@ -488,49 +525,55 @@ impl ModelFeedServer {
             };
 
             let headers = vec![
-                ("Authorization".to_string(), format!("Bearer {}", active.key)),
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", active.key),
+                ),
                 ("Accept".to_string(), "application/json".to_string()),
                 ("Content-Type".to_string(), "application/json".to_string()),
-                ("User-Agent".to_string(), "omega-auto-services-proxy/1.0".to_string()),
+                (
+                    "User-Agent".to_string(),
+                    "omega-auto-services-proxy/1.0".to_string(),
+                ),
             ];
             // A fresh body on every attempt: a consumed reader would send an
             // empty request and kill a good key.
             let attempt_body = request.body.clone();
-            let response = self
-                .proxy
-                .send_attempt("POST", &target, &attempt_body, &headers, &active.id);
+            let response =
+                self.proxy
+                    .send_attempt("POST", &target, &attempt_body, &headers, &active.id);
 
             match response {
                 Ok(upstream) if (200..300).contains(&upstream.status) => {
                     self.key_pool.report_success(&active.id);
                     return Response {
                         status: upstream.status,
-                        headers: vec![
-                            (
-                                "Content-Type".to_string(),
-                                upstream
-                                    .headers
-                                    .iter()
-                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                                    .map(|(_, value)| value.clone())
-                                    .unwrap_or_else(|| "application/json".to_string()),
-                            ),
-                        ],
+                        headers: vec![(
+                            "Content-Type".to_string(),
+                            upstream
+                                .headers
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                                .map(|(_, value)| value.clone())
+                                .unwrap_or_else(|| "application/json".to_string()),
+                        )],
                         body: upstream.body,
                         stream: None,
                     };
                 }
                 Ok(upstream) => {
                     if upstream.status == 429 {
-                        self.key_pool
-                            .report_rate_limited(&active.id, super::proxy::feed_retry_after(
+                        self.key_pool.report_rate_limited(
+                            &active.id,
+                            super::proxy::feed_retry_after(
                                 &upstream
                                     .headers
                                     .iter()
                                     .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
                                     .map(|(_, value)| value.clone())
                                     .unwrap_or_default(),
-                            ));
+                            ),
+                        );
                     } else {
                         self.key_pool.report_failure(
                             &active.id,
@@ -542,8 +585,10 @@ impl ModelFeedServer {
                         "HTTP {} from {}: {}",
                         upstream.status,
                         active.id,
-                        String::from_utf8_lossy(&upstream.body[..upstream.body.len().min(UPSTREAM_ERROR_CAP)])
-                            .trim()
+                        String::from_utf8_lossy(
+                            &upstream.body[..upstream.body.len().min(UPSTREAM_ERROR_CAP)]
+                        )
+                        .trim()
                     );
                     // A rejected key is not retried on another.
                     if upstream.status == 401 || upstream.status == 403 {
@@ -570,8 +615,14 @@ impl ModelFeedServer {
                     "service".to_string(),
                     Json::String("omega-auto-services-model-feed".to_string()),
                 ),
-                ("healthy_keys".to_string(), Json::Number(self.key_pool.get_healthy_count().to_string())),
-                ("total_keys".to_string(), Json::Number(self.key_pool.get_total_count().to_string())),
+                (
+                    "healthy_keys".to_string(),
+                    Json::Number(self.key_pool.get_healthy_count().to_string()),
+                ),
+                (
+                    "total_keys".to_string(),
+                    Json::Number(self.key_pool.get_total_count().to_string()),
+                ),
             ])),
         )
     }
@@ -579,8 +630,18 @@ impl ModelFeedServer {
     /// The known media models a key fronts.
     fn models_for_key(&self, key_id: &str, base_url: &str) -> Vec<ModelInfo> {
         [
-            ("nvidia/flux.1-dev", "FLUX.1-dev", "image", &["text_to_image"][..]),
-            ("nvidia/flux.1-schnell", "FLUX.1-schnell", "image", &["text_to_image"]),
+            (
+                "nvidia/flux.1-dev",
+                "FLUX.1-dev",
+                "image",
+                &["text_to_image"][..],
+            ),
+            (
+                "nvidia/flux.1-schnell",
+                "FLUX.1-schnell",
+                "image",
+                &["text_to_image"],
+            ),
             (
                 "nvidia/flux.2-klein-4b",
                 "FLUX.2 Klein 4B",
@@ -641,7 +702,10 @@ impl ModelFeedServer {
             id: (*id).to_string(),
             name: (*name).to_string(),
             category: (*category).to_string(),
-            capabilities: capabilities.iter().map(|value| (*value).to_string()).collect(),
+            capabilities: capabilities
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
             key_id: key_id.to_string(),
             base_url: base_url.to_string(),
             healthy: true,
@@ -659,7 +723,14 @@ impl ModelFeedServer {
                     ("category".to_string(), Json::String(model.category.clone())),
                     (
                         "capabilities".to_string(),
-                        Json::Array(model.capabilities.iter().cloned().map(Json::String).collect()),
+                        Json::Array(
+                            model
+                                .capabilities
+                                .iter()
+                                .cloned()
+                                .map(Json::String)
+                                .collect(),
+                        ),
                     ),
                     ("key_id".to_string(), Json::String(model.key_id.clone())),
                     ("base_url".to_string(), Json::String(model.base_url.clone())),
@@ -675,11 +746,26 @@ impl ModelFeedServer {
             .map(|stat| {
                 json::object(vec![
                     ("id".to_string(), Json::String(stat.id.clone())),
-                    ("health".to_string(), Json::String(stat.health.as_str().to_string())),
-                    ("failure_count".to_string(), Json::Number(stat.failure_count.to_string())),
-                    ("success_count".to_string(), Json::Number(stat.success_count.to_string())),
-                    ("last_error".to_string(), Json::String(stat.last_error.clone())),
-                    ("agent_count".to_string(), Json::Number(stat.agent_count.to_string())),
+                    (
+                        "health".to_string(),
+                        Json::String(stat.health.as_str().to_string()),
+                    ),
+                    (
+                        "failure_count".to_string(),
+                        Json::Number(stat.failure_count.to_string()),
+                    ),
+                    (
+                        "success_count".to_string(),
+                        Json::Number(stat.success_count.to_string()),
+                    ),
+                    (
+                        "last_error".to_string(),
+                        Json::String(stat.last_error.clone()),
+                    ),
+                    (
+                        "agent_count".to_string(),
+                        Json::Number(stat.agent_count.to_string()),
+                    ),
                 ])
             })
             .collect()
@@ -696,9 +782,7 @@ pub fn join_upstream_path(base_url: &str, path: &str) -> String {
     let rest = path.trim().trim_start_matches('/');
     let base_segments: Vec<&str> = trimmed.split('/').collect();
     let mut path_segments: Vec<&str> = rest.split('/').collect();
-    if path_segments.len() > 1
-        && base_segments.last() == path_segments.first()
-    {
+    if path_segments.len() > 1 && base_segments.last() == path_segments.first() {
         path_segments.remove(0);
     }
     format!("{}/{}", trimmed, path_segments.join("/"))
@@ -717,12 +801,18 @@ fn parse_capabilities(capabilities: &str) -> Vec<String> {
         .collect()
 }
 
-/// The method a route accepts, or `None` when the request used it.
+/// The method a route rejects: `Some` when the request used another one.
 fn method(request: &Request, expected: &str) -> Option<Response> {
     if request.method == expected {
-        Some(Response::json(405, r#"{"error":"method not allowed"}"#))
-    } else {
         None
+    } else {
+        Some(Response::json(
+            405,
+            &json::marshal_compact(&json::object(vec![(
+                "error".to_string(),
+                Json::String("method not allowed".to_string()),
+            )])),
+        ))
     }
 }
 
@@ -731,7 +821,7 @@ fn query(request: &Request, name: &str) -> Option<String> {
     request.query_value(name).map(str::to_string)
 }
 
-/// A JSON error body.
+/// A plain-text error body, the way Go's `http.Error` answers one.
 fn error(status: u16, message: &str) -> Response {
     Response::text(status, message)
 }
@@ -762,7 +852,13 @@ mod tests {
 
     const TOKEN: &str = "test-feed-token";
 
-    fn request(method: &str, route: &str, query: &[(&str, &str)], body: &str, token: bool) -> Request {
+    fn request(
+        method: &str,
+        route: &str,
+        query: &[(&str, &str)],
+        body: &str,
+        token: bool,
+    ) -> Request {
         Request {
             method: method.to_string(),
             path: route.to_string(),
@@ -792,7 +888,10 @@ mod tests {
             "test-key-1",
             "https://api.example.com",
         )]));
-        let proxy = Arc::new(ReverseProxy::new(Arc::clone(&pool), "https://api.example.com"));
+        let proxy = Arc::new(ReverseProxy::new(
+            Arc::clone(&pool),
+            "https://api.example.com",
+        ));
         let feed = ModelFeedServer::new(
             Arc::clone(&pool),
             Arc::clone(&proxy),
@@ -813,7 +912,10 @@ mod tests {
             "POST",
             "/v1/feed/register",
             &[],
-            &format!(r#"{{"agent_id":"{}","capabilities":"image,video"}}"#, agent_id),
+            &format!(
+                r#"{{"agent_id":"{}","capabilities":"image,video"}}"#,
+                agent_id
+            ),
             true,
         ));
         assert_eq!(response.status, 200, "{:?}", response);
@@ -867,7 +969,10 @@ mod tests {
         assert_eq!(stats.status, 401, "{:?}", stats);
 
         let wrong = feed.route(&Request {
-            headers: vec![("Authorization".to_string(), "Bearer wrong-token".to_string())],
+            headers: vec![(
+                "Authorization".to_string(),
+                "Bearer wrong-token".to_string(),
+            )],
             ..request("GET", "/v1/feed/stats", &[], "", false)
         });
         assert_eq!(wrong.status, 401, "{:?}", wrong);
@@ -883,7 +988,10 @@ mod tests {
             "test-key-1",
             "https://api.example.com",
         )]));
-        let proxy = Arc::new(ReverseProxy::new(Arc::clone(&pool), "https://api.example.com"));
+        let proxy = Arc::new(ReverseProxy::new(
+            Arc::clone(&pool),
+            "https://api.example.com",
+        ));
         let feed = ModelFeedServer::new(Arc::clone(&pool), proxy, "http://localhost", 8090, "");
         let response = feed.route(&request("GET", "/v1/feed/stats", &[], "", false));
         assert_eq!(response.status, 200, "{:?}", response);
@@ -961,7 +1069,9 @@ mod tests {
         ));
         assert_eq!(response.status, 200, "{:?}", response);
         assert_eq!(
-            pool.get_key_by_id("key-1").expect("the key is listed").health,
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
             KeyHealth::Healthy
         );
 
@@ -980,24 +1090,36 @@ mod tests {
     fn a_key_endpoint_auto_assigns_a_healthy_key() {
         let (_pool, _proxy, feed) = server();
         feed.register_agent("agent-1", "");
-        let info = feed.get_key_for_agent("agent-1").expect("a key is assigned");
+        let info = feed
+            .get_key_for_agent("agent-1")
+            .expect("a key is assigned");
         assert_eq!(info.key_id, "key-1");
         assert!(
             feed.get_agent_ids().contains(&"agent-1".to_string()),
             "the agent stays registered"
         );
-        assert!(feed.get_key_for_agent("nobody").is_err(), "an unknown agent fails");
+        assert!(
+            feed.get_key_for_agent("nobody").is_err(),
+            "an unknown agent fails"
+        );
     }
 
     #[test]
     fn the_key_endpoint_reports_an_empty_pool() {
         let pool = Arc::new(KeyPool::new(&[]));
-        let proxy = Arc::new(ReverseProxy::new(Arc::clone(&pool), "https://api.example.com"));
+        let proxy = Arc::new(ReverseProxy::new(
+            Arc::clone(&pool),
+            "https://api.example.com",
+        ));
         let feed = ModelFeedServer::new(Arc::clone(&pool), proxy, "http://localhost", 8090, TOKEN);
         feed.register_agent("agent-1", "");
-        let err = feed.get_key_for_agent("agent-1").expect_err("no key is available");
+        let err = feed
+            .get_key_for_agent("agent-1")
+            .expect_err("no key is available");
         assert!(err.contains("no healthy API keys available"), "{}", err);
-        let err = feed.get_available_models("agent-1").expect_err("no key is available");
+        let err = feed
+            .get_available_models("agent-1")
+            .expect_err("no key is available");
         assert!(err.contains("no healthy API keys available"), "{}", err);
     }
 
@@ -1024,7 +1146,13 @@ mod tests {
         feed.heartbeat("agent-1");
         feed.record_error("agent-1");
         feed.heartbeat("nobody");
-        let response = feed.route(&request("POST", "/v1/feed/heartbeat", &[("agent_id", "agent-1")], "", true));
+        let response = feed.route(&request(
+            "POST",
+            "/v1/feed/heartbeat",
+            &[("agent_id", "agent-1")],
+            "",
+            true,
+        ));
         assert_eq!(response.status, 200, "{:?}", response);
         assert_eq!(feed.get_stats().registered_agents, 1);
     }
@@ -1068,7 +1196,7 @@ mod tests {
     /// Ports `TestRateLimitingMiddleware`.
     #[test]
     fn the_rate_limiter_sheds_the_second_request() {
-        let limiter = crate::middleware::RateLimiter::new(1, 1);
+        let limiter = Arc::new(crate::middleware::RateLimiter::new(1, 1));
         let handler = limiter.middleware(Box::new(|request: &Request| {
             Response::text(200, &format!("answered {}", request.route))
         }));
@@ -1093,7 +1221,7 @@ mod tests {
     /// Ports `TestCORSMiddleware`.
     #[test]
     fn the_cors_middleware_answers_a_preflight_and_passes_a_request() {
-        let cors = crate::middleware::CorsMiddleware::new(
+        let cors = Arc::new(crate::middleware::CorsMiddleware::new(
             Vec::new(),
             true,
             vec!["GET".to_string(), "POST".to_string(), "OPTIONS".to_string()],
@@ -1101,7 +1229,7 @@ mod tests {
             vec!["X-Request-ID".to_string()],
             true,
             60,
-        );
+        ));
         let handler = cors.handler(Box::new(|_request: &Request| Response::text(200, "ok")));
 
         let preflight = handler(&Request {
@@ -1123,7 +1251,11 @@ mod tests {
             "{:?}",
             preflight.headers
         );
-        assert_eq!(String::from_utf8_lossy(&preflight.body), "", "a preflight carries no body");
+        assert_eq!(
+            String::from_utf8_lossy(&preflight.body),
+            "",
+            "a preflight carries no body"
+        );
 
         let regular = handler(&Request {
             headers: vec![("Origin".to_string(), "http://example.com".to_string())],
