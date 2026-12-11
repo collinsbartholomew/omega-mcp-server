@@ -861,3 +861,126 @@ as a public-surface stub alongside real ports), `omega-providers-registry`
 Kept only as a record of the state this plan was written against. The
 current truth is §12; if this section and §12 disagree, §12 wins.
 
+
+---
+
+## 12. Port status (measured 2026-12-11, ~05:00–05:50 WAT)
+
+Supersedes the 2026-12-10 snapshot entirely. The tree is under active
+concurrent edits (omega-bridge sources were modified 04:31–05:06 on 2026-12-11
+while this was being measured), so every number below carries a timestamp and
+must be re-measured before being relied on.
+
+### Headline
+
+**The workspace compiles.** `cargo build --workspace --offline` exits 0 with
+zero errors as of ~05:13 WAT (it failed at ~05:02 with six `E0425` errors in
+`omega-bridge` mid-rewrite; `responses_surface.rs` landed ~05:06 and the crate
+now builds). Build warnings: 8 code warnings (omega-memory ×7 — unused imports
+`RwLock`/`BufRead`/`BufReader`/`std::time::SystemTime`, dead `section_titles`/
+`section_prefixes`/`section_order`, unread fields `mu`/`root`/`cfg`; omega-mcp-feedclient ×1 — unused variable `body`) plus 6 "unused dependency" manifest warnings for omega-cmd-media-mcp (declared deps it does not use yet).
+
+### Test results (`cargo test --workspace --offline`)
+
+The runner aborts at the first failing target, so results are per-crate
+(`--no-fail-fast`). Measured 2026-12-11:
+
+| Scope | Result |
+|---|---|
+| omega-bridge (lib) | **63 passed / 0 failed** (~05:15). Was uncompilable at 05:02; was reported 60 pass / 3 fail mid-rewrite, since fixed. |
+| omega-cmd-media-mcp | 1 passed (`test_default_cap`) (~05:50) |
+| Everything else (measured ~04:10, memory/packaging re-verified ~05:40) | **464 passed / 4 failed** |
+
+The 4 failures:
+
+- **omega-memory** — `tests::test_redact_nvapi`, `tests::test_redact_sk_key`,
+  `tests::test_redact_thk_live` (src/lib.rs:424–438). The hand-rolled redact
+  does not match the Go redaction for `nvapi-`/`sk-`/`thk_live` patterns.
+  7 passed / 3 failed. **Owner: cleo** (notified 2026-12-11 ~05:40).
+- **omega-packaging** — `build::tests::test_write_checksums` (src/build.rs):
+  expected 2 checksum lines, got 3. 12 passed / 1 failed.
+  **Owner: madeline** (notified 2026-12-11 ~05:40).
+
+All other 38 targets green, including omega-autosvc 89, omega-mcp 48,
+omega-production 45, omega-settings 42, omega-updater 42 (+10 wire integration),
+omega-fslock 8 (+3 `release_on_kill`), omega-logging 19, omega-mcp-feedclient 6.
+Workspace total ≈ **528 passed / 4 failed**. Green suite does **not** exist yet.
+
+### Lint & format
+
+- `cargo clippy --workspace --all-targets --offline`: **not clean**; `-D warnings`
+  fails. Attempted ~05:20 — the run was truncated mid-lint because the tree was
+  being edited concurrently. Confirmed so far: ~12 unique warnings outside the
+  bridge (omega-memory ×7, omega-providers-registry ×3 — two needless-borrow,
+  one manual strip-prefix; omega-mcp-feedclient ×1) plus `clippy::collapsible_if`
+  lints inside omega-bridge. Operator-reported count for a complete run: **38
+  warnings**. Treat any single count as unstable until the tree quiesces.
+- `cargo fmt --check`: **84 diff blocks** (exit 1), measured ~05:10.
+
+### Per-crate state (40 crates; LOC via `find crates -name '*.rs' | xargs cat | wc -l`)
+
+| State | Crates |
+|---|---|
+| Done & green | omega-version (3t), omega-runtime (5), omega-fsx (6), omega-fslock (8+3), omega-logging (19), omega-settings (42), omega-config (3), omega-auth (27), omega-middleware (12), omega-health (7), omega-circuit (7), omega-jobs (8), omega-continuity (5), omega-database (14), omega-storage (2), omega-quality (14), omega-production (45), omega-mcp (48), omega-mcp-feedclient (6), omega-updater (42+10), omega-installer (9), omega-setup (3), omega-cmd-setup (3), omega-cmd-packager (0 tests, real), omega-cmd-release-manifest (4), omega-cmd-updater (0 tests, real), omega-cmd-verify-endpoints (0 tests, real), omega-metrics (real, 0 tests), omega-cmd-api / omega-cmd-worker (minimal, not full ports), omega-cmd-media-mcp (1 test; 6 unused declared deps), omega-provider-nvidia (adapter ported, 0 tests), omega-providers-adapters (interface ported, 0 tests), omega-autosvc (89 tests, real), omega-bridge (63/63 green, mid-rewrite) |
+| In progress / failing | **omega-memory** (3 redact tests fail — cleo), **omega-packaging** (1 checksum test fails — madeline), **omega-bridge** (hot; re-measure after it settles), **omega-providers-registry** (partial: `types.rs` ported, `loader.go` not; `placeholder()` retained; 4 tests pass) |
+| Stubs | **omega-feed**, **omega-cmd-auto-services** (placeholder-only binaries, exit 2) |
+| Placeholder kept alongside real code | omega-auth, omega-middleware |
+
+### Deviations from the plan (carried forward + new)
+
+Kept (rationale unchanged): ed25519-dalek (pure Rust, std-only, no rand_core —
+hand-rolled Ed25519 failed KAT), sha2 (hand-rolled SHA-256 failed KAT),
+omega-database (std-only hand-written SQLite format code, not rusqlite;
+PostgreSQL abandoned), omega-logging (hand-written, not tracing), omega-bridge
+(std-only hand-rolled HTTP/1.1 server — no hyper/tokio/reqwest), omega-storage
+(LocalStorage filesystem, not S3/SigV4), omega-packaging (hand-written
+CRC32/tar/ar/gzip-stored + sha2), omega-mcp (hand-rolled JSON-RPC, not rmcp),
+omega-auth (carries the env.go per-family key-resolution port plus bridge
+SHA-256/compare; `RequireAPIKey`/`RequireScope` handlers still not ported),
+omega-cmd-updater (extra binary beyond the original 8-binary plan).
+
+New / corrected:
+
+- **ureq is the HTTP client** for omega-bridge (upstream provider calls) and
+  omega-updater (downloads) — not the planned hyper/reqwest. Its default
+  features pull rustls → aws-lc-rs → **aws-lc-sys, which compiles C via
+  cc + cmake**. This violates §1 constraint 1 (pure Rust / no C) and the §1.4
+  cross-compile story. Fact-check: the `omega-updater/Cargo.toml` comment
+  claiming ureq's default is "pure Rust with no C linkage" is **false**.
+- **tar's default `xattr` feature** pulls `xattr` 1.6.1 — no C compiled
+  (raw syscalls; libc only on BSD targets) but an unnecessary FFI dependency;
+  drop it with `default-features = false`.
+- **Cargo.lock carries stale entries**: `ring 0.17.14` and `zlib-rs 0.6.9`
+  — `cargo tree --target all -i` shows nothing depends on either.
+- omega-providers-adapters' `serde_json` no-`default-features` breakage is
+  fixed (`serde_json = "1"`); it compiles and is no longer a blocker.
+
+### Dependency audit (2026-12-11)
+
+Direct non-path dependencies (9): anyhow, ed25519-dalek, flate2 (rust_backend/
+miniz_oxide), serde, serde_json, sha2, tar, tempfile (dev-only), ureq.
+Transitive lock: **96 third-party entries** (136 lock packages − 40 workspace).
+
+C-compiling (flag, with decision needed):
+
+| Crate | Path in tree | Why it matters | Decision needed |
+|---|---|---|---|
+| `aws-lc-sys` 0.47.0 (+ `aws-lc-rs` 1.19.0) | ureq → rustls (default `aws_lc_rs`) | Compiles AWS-LC C via cc + cmake; needs a C toolchain/cmake for all 6 cross targets; defeats §1 | (a) accept and document; (b) `ureq` with `rustls-no-provider` + explicit `rustls` with the `ring` feature (ring 0.17.14 **is** in the offline cache; still C/asm but no cmake — smaller, well-trodden); (c) drop ureq for hyper+rustls+ring (same issue). No pure-Rust rustls provider (rustls-rustcrypto) exists in the offline cargo cache, so (a) or (b) are the realistic options |
+| `cc`, `cmake`, `find-msvc-tools` | build-deps of aws-lc-sys | build-time toolchain | same as above |
+| `xattr` 1.6.1 | tar default feature | no C (raw syscalls; libc only on BSD) | drop via `tar = { default-features = false }` |
+| `ring` 0.17.14, `zlib-rs` 0.6.9 | — | in lock, nothing depends on them | prune with `cargo update`/re-resolve |
+| `libc`, `linux-raw-sys`, `windows-sys`, `wasi` | platform shims | FFI declarations, no C compiled | none |
+
+Pure Rust confirmed: serde/serde_json/serde_derive, sha2, ed25519-dalek →
+curve25519-dalek/fiat-crypto, flate2 → miniz_oxide → adler2/simd-adler32,
+tar, tempfile, anyhow.
+
+### Not verified / known-unknowns
+
+- Clippy total (tree still moving; see above).
+- `cargo fmt` drift is real (84 blocks) but not itemized.
+- omega-cmd-media-mcp's 6 declared-but-unused dependencies.
+- Whether `ring`-based rustls passes the same BYO-certificate tests the Go
+  client passes (no rustls test exists yet).
+- All numbers here predate cleo/madeline landing their fixes; re-measure
+  after they do.
