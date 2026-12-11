@@ -141,21 +141,6 @@ pub(crate) fn copy_client_headers(headers: &[(String, String)]) -> Vec<(String, 
         .collect()
 }
 
-/// Headers worth relaying to the client: content type, cache hints and the
-/// retry hint. Connection machinery is dropped.
-pub(crate) fn relayable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(name, _)| {
-            !matches!(
-                name.to_ascii_lowercase().as_str(),
-                "content-length" | "transfer-encoding" | "connection"
-            )
-        })
-        .cloned()
-        .collect()
-}
-
 /// The body of an upstream response: buffered (bounded) or a live stream.
 pub(crate) enum UpstreamBody {
     Buffered(Vec<u8>),

@@ -12,7 +12,7 @@
 //! function rather than two spellings of it.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 
 use crate::catalog::{CatalogEntry, JsonValue, object_get, parse_json_value};
 use crate::http::{Request, Response};
@@ -20,7 +20,7 @@ use crate::server::{
     ChatCall, ChatChunk, ChatUsage, ForwardError, Server, limit_message, reader_of,
     retry_after_header, take_body,
 };
-use crate::upstream::{relayable_body, upstream_error_message, UpstreamBody};
+use crate::upstream::{relayable_body, upstream_error_message};
 
 /// responses_error renders the Responses error envelope. Retry-After is kept
 /// for the 429s so a client backs off through the rotation instead of
@@ -438,7 +438,7 @@ fn gemini_to_openai(model: &str, request: &Gemini, stream: bool) -> Result<Strin
     if let Some(choice) = gemini_tool_choice(&request.tool_mode) {
         payload.push(("tool_choice", JsonValue::str(choice)));
     }
-    Ok(JsonValue::Object(payload).to_json())
+    Ok(JsonValue::Object(payload.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).to_json())
 }
 
 /// gemini_tools maps tools[].functionDeclarations onto the OpenAI function-tool
@@ -504,7 +504,7 @@ fn gemini_args(value: Option<&JsonValue>) -> JsonValue {
     if text.is_empty() {
         return JsonValue::Object(Vec::new());
     }
-    parse_json_value(text.as_bytes()).unwrap_or_else(|_| JsonValue::Object(Vec::new()))
+    parse_json_value(text.as_bytes()).unwrap_or(JsonValue::Object(Vec::new()))
 }
 
 fn usage_metadata(usage: ChatUsage) -> JsonValue {
@@ -520,22 +520,23 @@ fn usage_metadata(usage: ChatUsage) -> JsonValue {
 fn openai_to_gemini(body: &[u8], model: &str) -> String {
     let parsed = parse_json_value(body);
     let choice = parsed.as_ref().and_then(|value| first_of(value, "choices"));
-    let mut text = String::new();
-    let mut finish = "STOP";
+    let text = choice
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(|content| content.as_string())
+        .unwrap_or_default()
+        .to_string();
     let mut parts: Vec<JsonValue> = Vec::new();
-    if let Some(choice) = choice {
-        if let Some(message) = choice.get("message") {
-            text = message
-                .get("content")
-                .and_then(|content| content.as_string())
-                .unwrap_or_default()
-                .to_string();
-            if !text.is_empty() {
-                parts.push(JsonValue::obj(vec![("text", JsonValue::str(text.as_str()))]));
-            }
-            // tool_calls become functionCall parts; dropping them made Gemini
-            // clients see a tool-using model answer with plain text only.
-            if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
+    if !text.is_empty() {
+        parts.push(JsonValue::obj(vec![("text", JsonValue::str(text.as_str()))]));
+    }
+    // tool_calls become functionCall parts; dropping them made Gemini clients
+    // see a tool-using model answer with plain text only.
+    if let Some(calls) = choice
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("tool_calls"))
+        .and_then(|calls| calls.as_array())
+    {
                 for call in calls {
                     let function = call.get("function");
                     parts.push(JsonValue::obj(vec![(
@@ -558,14 +559,12 @@ fn openai_to_gemini(body: &[u8], model: &str) -> String {
                     )]));
                 }
             }
-        }
-        finish = gemini_finish(
-            choice
-                .get("finish_reason")
-                .and_then(|reason| reason.as_string())
-                .unwrap_or_default(),
-        );
-    }
+    let finish = gemini_finish(
+        choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(|reason| reason.as_string())
+            .unwrap_or_default(),
+    );
     let usage = parsed
         .as_ref()
         .and_then(|value| value.get("usage"))
@@ -592,7 +591,7 @@ fn openai_to_gemini(body: &[u8], model: &str) -> String {
     .to_json()
 }
 
-fn first_of(value: &JsonValue, key: &str) -> Option<&JsonValue> {
+fn first_of<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.get(key)?.as_array()?.first()
 }
 
@@ -625,7 +624,7 @@ fn model_envelope(entry: &CatalogEntry) -> JsonValue {
 /// answer), emits usageMetadata on the chunk that carries it, and ends on the
 /// finish reason per the Gemini streaming contract (no [DONE] sentinel).
 struct StreamGemini {
-    reader: BufReader<Box<dyn Read + Send>>,
+    lines: crate::upstream::SseLines<Box<dyn Read + Send>>,
     out: VecDeque<u8>,
     finished: bool,
     model: String,
@@ -637,7 +636,7 @@ struct StreamGemini {
 impl StreamGemini {
     fn new(reader: Box<dyn Read + Send>, model: String) -> Self {
         StreamGemini {
-            reader: BufReader::new(reader),
+            lines: crate::upstream::SseLines::new(reader),
             out: VecDeque::new(),
             finished: false,
             model,
@@ -647,26 +646,20 @@ impl StreamGemini {
         }
     }
 
-    /// pump reads one upstream line and queues whatever Gemini events it
+    /// pump reads one upstream event and queues whatever Gemini events it
     /// becomes.
     fn pump(&mut self) -> std::io::Result<()> {
-        let mut line = String::new();
-        let read = self.reader.read_line(&mut line)?;
-        if read == 0 {
+        let Some(payload) = self.lines.next_data()? else {
             self.write_finish();
             self.finished = true;
             return Ok(());
-        }
-        let Some(payload) = line.strip_prefix("data: ") else {
-            return Ok(());
         };
-        let payload = payload.trim_end();
         if payload == "[DONE]" {
             self.write_finish();
             self.finished = true;
             return Ok(());
         }
-        let Some(chunk) = ChatChunk::parse(payload) else {
+        let Some(chunk) = ChatChunk::parse(&payload) else {
             return Ok(());
         };
         for choice in &chunk.choices {
@@ -740,7 +733,7 @@ impl StreamGemini {
             event.push(("usageMetadata", usage_metadata(usage)));
         }
         self.out
-            .extend(format!("data: {}\n\n", JsonValue::Object(event).to_json()).into_bytes());
+            .extend(format!("data: {}\n\n", JsonValue::Object(event.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).to_json()).into_bytes());
     }
 
     fn write_finish(&mut self) {
@@ -929,5 +922,345 @@ impl Server {
             );
         }
         Response::json(200, &openai_to_gemini(&take_body(upstream.body), &entry.id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Request;
+    use crate::server::{Account, Config, Loopback, Server};
+    use std::time::Duration;
+
+    const BODY: &str = r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"#;
+
+    fn bridge(accounts: Vec<Account>) -> Server {
+        let mut server = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: String::new(),
+            accounts,
+            cooldown: Duration::from_secs(120),
+        });
+        server.set_catalog(vec![
+            CatalogEntry {
+                seen_at: None,
+                id: "nvidia/g:free".to_string(),
+                family: "nvidia".to_string(),
+                model: "g:free".to_string(),
+                free: true,
+                label: "G".to_string(),
+                context: 1000,
+                max_output: 0,
+                modalities: vec!["text".to_string()],
+            },
+            // A model without the free marker: the Gemini route reads its
+            // method from the last colon, which a :free id already spends.
+            CatalogEntry {
+                seen_at: None,
+                id: "nvidia/plain".to_string(),
+                family: "nvidia".to_string(),
+                model: "plain".to_string(),
+                free: false,
+                label: String::new(),
+                context: 512,
+                max_output: 0,
+                modalities: vec!["text".to_string()],
+            },
+        ]);
+        server
+    }
+
+    fn account(id: &str, url: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            family: "nvidia".to_string(),
+            base_url: url.to_string(),
+            key: format!("k{id}"),
+        }
+    }
+
+    fn request(method: &str, path: &str, body: &str) -> Request {
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            route: path.split('?').next().unwrap_or(path).to_string(),
+            query: Vec::new(),
+            headers: vec![("Authorization".to_string(), "Bearer tok".to_string())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn body_of(response: &Response) -> String {
+        String::from_utf8_lossy(&response.body).to_string()
+    }
+
+    #[test]
+    fn the_models_list_is_the_gemini_envelope() {
+        let response = bridge(Vec::new()).route(&request("GET", "/v1beta/models", ""));
+        assert_eq!(response.status, 200);
+        let body = body_of(&response);
+        assert!(body.contains(r#""name":"models/nvidia/g:free""#), "{body}");
+        assert!(body.contains(r#""displayName":"G""#), "{body}");
+        assert!(body.contains(r#""inputTokenLimit":1000"#), "{body}");
+        assert!(body.contains(r#""outputTokenLimit":8192"#), "{body}");
+        assert!(
+            body.contains(
+                r#""supportedGenerationMethods":["generateContent","streamGenerateContent"]"#
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_generate_content_call_is_translated_and_back() {
+        let upstream = Loopback::json(
+            r#"{"choices":[{"message":{"content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+        );
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 200, "{}", body_of(&response));
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/chat/completions");
+        // The account's key replaces the client's, which must not leak.
+        assert_eq!(sent.header("Authorization"), Some("Bearer k1"));
+        assert_eq!(sent.header("x-goog-api-key"), None);
+        let body = String::from_utf8_lossy(&sent.body).to_string();
+        assert!(body.contains(r#""model":"g:free""#), "{body}");
+        assert!(
+            body.contains(r#""messages":[{"role":"user","content":"ping"}]"#),
+            "{body}"
+        );
+        let answer = body_of(&response);
+        assert!(answer.contains(r#""text":"pong""#), "{answer}");
+        assert!(answer.contains(r#""finishReason":"STOP""#), "{answer}");
+        assert!(answer.contains(r#""totalTokenCount":5"#), "{answer}");
+        assert!(answer.contains(r#""modelVersion":"nvidia/g:free""#), "{answer}");
+    }
+
+    #[test]
+    fn an_unknown_gemini_model_answers_not_found() {
+        let response = bridge(Vec::new()).route(&request(
+            "POST",
+            "/v1beta/models/nvidia/nope:generateContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 404);
+        assert!(body_of(&response).contains(r#""status":"NOT_FOUND""#));
+    }
+
+    #[test]
+    fn an_unsupported_method_answers_not_found() {
+        let response = bridge(Vec::new()).route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:embedContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 404);
+        assert!(body_of(&response).contains("unsupported method embedContent"));
+    }
+
+    #[test]
+    fn a_get_on_a_model_answers_its_metadata() {
+        let response =
+            bridge(Vec::new()).route(&request("GET", "/v1beta/models/nvidia/plain", ""));
+        assert_eq!(response.status, 200);
+        let body = body_of(&response);
+        assert!(body.contains(r#""name":"models/nvidia/plain""#), "{body}");
+        assert!(body.contains(r#""supportedGenerationMethods""#), "{body}");
+    }
+
+    #[test]
+    fn a_put_on_a_model_is_method_not_allowed() {
+        let response =
+            bridge(Vec::new()).route(&request("PUT", "/v1beta/models/nvidia/plain", ""));
+        assert_eq!(response.status, 405);
+        assert!(body_of(&response).contains(r#""status":"FAILED_PRECONDITION""#));
+    }
+
+    #[test]
+    fn the_query_credential_authorises_the_gemini_route() {
+        let mut request = request("GET", "/v1beta/models?key=tok", "");
+        request.headers.clear();
+        request.query.push(("key".to_string(), "tok".to_string()));
+        let response = bridge(Vec::new()).route(&request);
+        assert_eq!(response.status, 200, "{}", body_of(&response));
+    }
+
+    #[test]
+    fn an_unparseable_gemini_body_is_invalid_argument() {
+        let upstream = Loopback::json("{}");
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            "not json",
+        ));
+        assert_eq!(response.status, 400);
+        assert!(body_of(&response).contains("invalid Gemini request"));
+        assert!(body_of(&response).contains(r#""status":"INVALID_ARGUMENT""#));
+    }
+
+    #[test]
+    fn contents_are_required_before_the_provider() {
+        let upstream = Loopback::json("{}");
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            r#"{"contents":[]}"#,
+        ));
+        assert_eq!(response.status, 400);
+        assert!(body_of(&response).contains("no contents"));
+    }
+
+    #[test]
+    fn an_upstream_error_is_relayed_in_the_gemini_envelope() {
+        let upstream = Loopback::status(
+            400,
+            r#"{"error":{"message":"bad request from provider"}}"#,
+        );
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 400, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""message":"bad request from provider""#), "{body}");
+        assert!(body.contains(r#""status":"INVALID_ARGUMENT""#), "{body}");
+    }
+
+    #[test]
+    fn the_rotation_tries_the_next_account_after_a_limit() {
+        let first = Loopback::status(429, r#"{"error":{"message":"slow down"}}"#);
+        let second = Loopback::json(
+            r#"{"choices":[{"message":{"content":"rotated"},"finish_reason":"stop"}]}"#,
+        );
+        let server = bridge(vec![
+            account("1", first.url()),
+            account("2", second.url()),
+        ]);
+        let response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 200, "{}", body_of(&response));
+        assert!(body_of(&response).contains(r#""text":"rotated""#));
+        // The limited account stood down; the other one carries the next call.
+        assert!(server.account_cooling("1"));
+        assert!(!server.account_cooling("2"));
+    }
+
+    #[test]
+    fn gemini_tools_and_tool_calls_survive_the_round_trip() {
+        let request = parse_gemini(
+            br#"{"contents":[
+                {"role":"user","parts":[{"text":"weather in Lagos?"}]},
+                {"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Lagos"}}}]},
+                {"role":"tool","parts":[{"functionResponse":{"name":"get_weather","response":{"temp":31}}}]}],
+              "tools":[{"functionDeclarations":[{"name":"get_weather","description":"current weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}],
+              "toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}"#,
+        )
+        .expect("the request parses");
+        let chat = gemini_to_openai("m", &request, false).expect("translates");
+        assert!(chat.contains(r#""tool_choice":"auto""#), "{chat}");
+        assert!(
+            chat.contains(r#""parameters":{"type":"object","properties":{"city":{"type":"string"}}}"#),
+            "{chat}"
+        );
+        assert!(
+            chat.contains(r#""role":"assistant","tool_calls":[{"id":"call_get-weather_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Lagos\"}"}}]"#),
+            "{chat}"
+        );
+        assert!(
+            chat.contains(r#""role":"tool","tool_call_id":"call_get-weather_1","name":"get_weather","content":"{\"temp\":31}""#),
+            "{chat}"
+        );
+
+        // The response direction: tool_calls become functionCall parts.
+        let gemini = openai_to_gemini(
+            br#"{"choices":[{"message":{"tool_calls":[{"id":"call_1","function":{"name":"get_weather","arguments":"{\"city\":\"Lagos\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "m",
+        );
+        assert!(
+            gemini.contains(r#""functionCall":{"name":"get_weather","args":{"city":"Lagos"}}"#),
+            "{gemini}"
+        );
+    }
+
+    #[test]
+    fn a_gemini_stream_is_translated_as_it_arrives() {
+        let upstream = Loopback::event_stream(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\n\
+             data: [DONE]\n\n",
+        );
+        let server = bridge(vec![account("1", upstream.url())]);
+        let mut response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:streamGenerateContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 200, "{}", body_of(&response));
+        assert!(response
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Content-Type" && value == "text/event-stream"));
+        let mut raw = Vec::new();
+        response
+            .stream
+            .take()
+            .expect("a stream")
+            .0
+            .read_to_end(&mut raw)
+            .expect("drain the stream");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        assert!(text.contains(r#""text":"Hel""#), "{text}");
+        assert!(text.contains(r#""text":"lo""#), "{text}");
+        assert!(text.contains(r#""totalTokenCount":3"#), "{text}");
+        assert!(text.contains(r#""finishReason":"STOP""#), "{text}");
+        // The Gemini streaming contract ends on the finish reason, not a
+        // sentinel.
+        assert!(!text.contains("[DONE]"), "{text}");
+    }
+
+    #[test]
+    fn a_tool_call_stream_is_emitted_as_one_complete_part() {
+        let upstream = Loopback::event_stream(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"get_\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"weather\",\"arguments\":\"\\\"Lagos\\\"}\"}}]}}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let server = bridge(vec![account("1", upstream.url())]);
+        let mut response = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:streamGenerateContent",
+            BODY,
+        ));
+        let mut raw = Vec::new();
+        response
+            .stream
+            .take()
+            .expect("a stream")
+            .0
+            .read_to_end(&mut raw)
+            .expect("drain the stream");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        // The fragments are accumulated and emitted once, as a whole call.
+        assert!(
+            text.contains(r#""functionCall":{"name":"get_weather","args":{"city":"Lagos"}}"#),
+            "{text}"
+        );
+        assert!(!text.contains(r#""text":"get_"#), "{text}");
     }
 }

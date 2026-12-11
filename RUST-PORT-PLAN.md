@@ -1,8 +1,8 @@
 # Omega MCP Server — Go → pure-Rust port plan
 
-Status: **planning / skeleton only**. No port logic has been written yet.
-The `rust/` directory contains a compiling workspace skeleton (doc comment +
-placeholder function per crate) so later waves have a stable target to fill in.
+Status: **port in progress; not yet green**. The `rust/` workspace holds 40
+crates with real port logic in most of them; a few crates are still stubs or
+in-flight rewrites. See §11 (history) and §12 (current, measured state).
 
 Source of truth for everything below is the Go tree in
 `/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/omega` (module `omega`,
@@ -64,7 +64,7 @@ Workspace root: `/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust/`
 
 ```
 rust/
-  Cargo.toml                 # [workspace] + [workspace.package]; the 39 members
+  Cargo.toml                 # [workspace] + [workspace.package]; the 40 members (31 libraries + 9 binaries)
   crates/
     # ---- shared primitives (no omega dependencies) ----
     omega-version/           # internal/version          (ldflags version identity)
@@ -108,6 +108,7 @@ rust/
     omega-cmd-worker/              # cmd/worker
     omega-cmd-verify-endpoints/    # cmd/verify-endpoints
     omega-cmd-release-manifest/    # cmd/release-manifest
+    omega-cmd-updater/             # cmd/auto-services `update` command group
     omega-cmd-packager/            # cmd/packager
     omega-cmd-setup/               # cmd/setup
 ```
@@ -847,127 +848,16 @@ Rough sizing: M1-M3 ≈ 2 500 lines of Rust; M4-M5 ≈ 4 000; M6 ≈ 5 000
 
 This section originally documented the skeleton workspace (a doc comment +
 `placeholder()` per crate, zero dependencies). That skeleton is long gone:
-the workspace is now **39 crates — 31 libraries mirroring `omega/internal/*`
-and 8 binaries mirroring `omega/cmd/*`** — and most of the crates carry real
+the workspace is now **40 crates — 31 libraries mirroring `omega/internal/*`
+and 9 binaries mirroring `omega/cmd/*`** — and most of the crates carry real
 port logic, several carry tests, and a handful declare third-party
-dependencies (§12 deviations).
+dependencies (§12 deviations and the §12 dependency audit). Five crates still
+carry a `placeholder()` function: `omega-auth` and `omega-middleware` (kept
+as a public-surface stub alongside real ports), `omega-providers-registry`
+(partial port: `types.rs` only), and `omega-feed` / `omega-cmd-auto-services`
+(true stubs — no port logic). The §3 tree originally omitted
+`omega-cmd-updater`; it is now listed.
 
 Kept only as a record of the state this plan was written against. The
 current truth is §12; if this section and §12 disagree, §12 wins.
 
-## 12. Port status (updated 2026-12-10, ~20:15 WAT)
-
-**The workspace does not compile right now.** `cargo build --workspace --offline`
-fails in `omega-production` (lib: `run_capture`/`SLEEP_PROBE_ARG` call-shape
-drift), `omega-updater` (lib: unwired `crate::http` / `crate::zip` /
-`artifact_signature_name` / `replace_file` / `omega_fsx` imports),
-`omega-bridge` (lib: `responses_error` and `handle_responses`/
-`handle_gemini_*` are referenced but not yet defined), `omega-installer` (lib:
-`darwin_*`/`windows_*` plan functions are referenced but not yet defined — only
-the linux plan exists), `omega-autosvc` (35+ lib errors mid-rewrite) and
-`omega-providers-adapters` (`serde_json` declared with `default-features = false`
-and no `std`/`alloc`, so it cannot compile). `omega-cmd-setup` and
-`omega-cmd-api` inherit these failures. `omega-config`, `omega-auth` and
-`omega-settings` are green again as of this update. The tree is being actively
-rewritten — treat every number below as a snapshot, not a steady state, and
-re-run before relying on it.
-
-### Milestone states
-
-| Milestone | Crates | State |
-|---|---|---|
-| M1 primitives (version, logging, fsx, fslock, settings, config, runtime) | omega-version, omega-logging, omega-fsx, omega-fslock, omega-settings, omega-config, omega-runtime | **Ported and green.** At the last clean snapshot the crates passed ~66 tests together (logging 19, settings 28, fslock 11, config 3, runtime 5, fsx 5, version 3): the slog-JSON shape with RFC3339Nano and redaction, the settings paths/home resolution (HOME then the account database), the duration parsing, the overlay used by `config set/unset`, the environment overrides, the validation, the watcher (content hash for same-size edits, per-test directories), the flock contract with the process-kill test. `omega-settings` (28 tests) and `omega-runtime` (5 tests) are green as of this update. |
-| M2 signing & packaging (updater sign/verify/manifest/apply, packaging, packager, release-manifest) | omega-updater, omega-packaging, omega-cmd-packager, omega-cmd-release-manifest | **Partially green.** `omega-packaging` is green (13 tests): the deb structure, the rpm spec/invocation, the checksum manifest, PackageVersion, the formula and unit-name derivation with the CLI (`omega-cmd-packager`, 0 tests). `omega-cmd-release-manifest` is green (4 tests). `omega-updater` is **not green**: `sign.rs` compiles clean (the known-answer fix landed), but `apply.rs`/`manifest.rs`/`verify.rs` carry in-flight errors and the `http`/`zip` modules are unwired; `apply`'s HTTP download/extraction is unfinished. |
-| M3+ (bridge, autosvc, providers, MCP, memory, feed, binaries, cross gate) | the remaining crates | **Not started, with significant in-flight progress.** Already ported with passing tests (last clean snapshot): omega-auth (27), omega-middleware (12), omega-circuit (7), omega-health (7), omega-jobs (8), omega-mcp (26), omega-continuity (5), omega-database (14), omega-quality (14), omega-setup (3), omega-storage (2), omega-production (7 — mid-edit now), omega-bridge (30 — mid-edit), omega-installer (9 — mid-edit), omega-bridge (30). Not started / skeleton: omega-memory, omega-metrics (has code, 0 tests), omega-feed, omega-mcp-feedclient, omega-providers-registry, omega-provider-nvidia, omega-providers-adapters (deterministic fail: `serde_json` declared with `default-features = false` and no `std`/`alloc`, so it cannot compile), omega-autosvc (mid-edit), omega-cmd-api, omega-cmd-auto-services, omega-cmd-verify-endpoints (stubs / minimal implementations). The bridge design decision (std-only hand-rolled HTTP, no hyper/tokio) was made at M6 time and is what the crates actually do. |
-
-### The std-only rule and the deviations (unchanged reasons, kept verbatim)
-
-Two deviations from the std-only rule, both because a hand-written
-implementation failed its known-answer test:
-
-- **Ed25519** was written from RFC 8032 first. It did not verify a signature
-  the shipped Go binary produced (the 51-bit limb packing read 6-byte limbs,
-  the subtraction ran off the end of the array, and the multiply's borrow
-  handling was guesswork). It is now `ed25519-dalek` (features `std` only,
-  no `rand_core`), pure Rust with no C, and the known-answer test against the
-  Go implementation's real signature is permanent.
-- **SHA-256** had the same story: infinite loop on an empty input and a wrong
-  multi-block digest. It is now the `sha2` crate (`sha2 = "0.10"`,
-  `default-features = false`, `features = ["std"]`) with the streaming call
-  shape preserved.
-
-Beyond those two (all documented in the crates' lib.rs):
-
-- `omega-updater` no longer uses the planned `reqwest`/`zip`+`tar` for downloads:
-  it now declares `ureq` (synchronous, rustls/aws-lc-rs — a C-backed
-  dependency the plan dismissed), `flate2` (miniz_oxide) and `tar`, plus
-  `serde_json`; its `http`/`zip` modules are in flight and unwired. The
-  `zip` crate itself is not yet used — the Windows archive path is unfinished.
-- `omega-database` is **not** a rusqlite port: it is std-only, with
-  hand-written SQLite file-format code (varints, headers, b-tree pages,
-  records) and a query layer for the shapes the media fixer actually runs.
-  PostgreSQL/pgx and the `sqlite`-feature gating in §4 row 9 were abandoned.
-- `omega-logging` is **not** a tracing/tracing-subscriber port: it is a
-  std-only hand-written JSON handler (RFC3339Nano, short source path, the
-  three redaction regexes, `***REDACTED***`). The planned `tracing` crate
-  was not adopted.
-- `omega-bridge` is **not** a hyper/tokio port: it is a std-only, hand-rolled
-  HTTP/1.1 server with the rotation/catalog/warmup logic — no `hyper`, no
-  `tokio`, no `reqwest`.
-- `omega-storage` is a **LocalStorage** (filesystem) port, not the planned
-  hand-rolled SigV4/S3 client; the `Storage` trait is the seam for the S3
-  backend later.
-- `omega-packaging` hand-writes CRC32 (IEEE poly), tar, ar, gzip (stored
-  DEFLATE blocks) and digests for the checksums via `sha2` — not
-  `crc32fast`/`flate2`/`zip`.
-- `omega-mcp` hand-rolled JSON-RPC, not `rmcp` (the plan's fallback, taken).
-- `omega-runtime` and `omega-fsx`/`omega-fslock` are std-only by design.
-- `omega-auth` bundles, in addition to the key store and middleware, the
-  SHA-256 digest/constant-time-compare/credentials from `internal/bridge/bridge.go`
-  and a port of `internal/autosvc/env.go` (per-family key resolution) in its
-  `env` module; no `middleware` module or `RequireAPIKey`/`RequireScope`
-  handlers exist yet — those land with the server plumbing milestone.
-
-### What was verified green at the last clean snapshot (~19:00 WAT 2026-12-10)
-
-Per-crate `cargo test -p <crate> --offline` results (total ~250 passing):
-
-| Crate | Tests | Crate | Tests |
-|---|---|---|---|
-| omega-auth | 27 | omega-jobs | 8 |
-| omega-bridge | 30 | omega-logging | 19 |
-| omega-circuit | 7 | omega-mcp | 26 |
-| omega-cmd-media-mcp | 1 | omega-middleware | 12 |
-| omega-config | 3 | omega-packaging | 13 |
-| omega-continuity | 5 | omega-quality | 14 |
-| omega-database | 14 | omega-runtime | 5 |
-| omega-fslock | 11 | omega-settings | 26 |
-| omega-fsx | 4 | omega-setup | 3 |
-| omega-health | 7 | omega-storage | 2 |
-| omega-installer | 9 | omega-version | 3 |
-| omega-cmd-release-manifest | 4 | omega-production | 7 |
-
-Crates with 0 tests: omega-feed, omega-mcp-feedclient, omega-memory,
-omega-metrics, omega-provider-nvidia, omega-providers-registry,
-omega-cmd-api, omega-cmd-auto-services, omega-cmd-packager,
-omega-cmd-setup, omega-cmd-verify-endpoints, omega-cmd-worker.
-
-**Not green / failing at snapshot time:** `omega-production` (2 lib errors),
-`omega-updater` (9 lib errors — unwired `http`/`zip`/`replace` modules plus
-`omega_fsx` import and a `&PathBuf`-vs-`&str` mismatch in `apply.rs`),
-`omega-providers-adapters` (`serde_json` cannot compile — no `std`/`alloc`
-feature), `omega-autosvc` (35+ lib errors mid-rewrite), plus `omega-settings`,
-`omega-bridge`, `omega-installer`, `omega-cmd-setup`, `omega-auth` and
-`omega-config` which carry transient mid-edit errors.
-
-`cargo fmt --check` is **not** clean (the working tree carries formatting
-drift), and `cargo clippy --workspace --all-targets -- -D warnings` is not
-clean: live `omega-packaging` (9), `omega-jobs` (6) and `omega-providers-adapters`
-(1) warnings remain, plus a `dead_code`/`unused_mut`/`unused import` trail in
-several crates — so the previous "fmt and clippy clean" claim is false.
-
-Next steps before the workspace can be called green: finish the in-flight
-`omega-updater`/`omega-autosvc`/`omega-settings`/`omega-bridge`/`omega-installer`
-rewrites (including wiring `http`/`zip`/`replace` and adding the missing
-`omega_fsx` dependency), fix `omega-providers-adapters`' serde_json features,
-then re-run the build/tests and update this table.

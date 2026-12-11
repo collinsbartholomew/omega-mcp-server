@@ -16,7 +16,6 @@ use crate::http::{self, Request, Response};
 use crate::sanitize::sanitize_tool_call_arguments;
 use crate::upstream::{
     self, UpstreamBody, UpstreamResponse, copy_client_headers, limit_scope, relayable_body,
-    retry_after_from, retry_after_seconds,
 };
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -1020,7 +1019,7 @@ pub(crate) struct Loopback {
 
 #[cfg(test)]
 impl Loopback {
-    fn spawn(status: u16, content_type: &str, body: &'static str) -> Self {
+    fn spawn(status: u16, content_type: &'static str, body: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1036,9 +1035,9 @@ impl Loopback {
                     content_type,
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(body.as_bytes());
-                let _ = stream.flush();
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
             }
         });
         Loopback {
@@ -1072,6 +1071,21 @@ impl Loopback {
         self.captured
             .recv_timeout(Duration::from_secs(20))
             .expect("the provider saw the request")
+    }
+}
+
+#[cfg(test)]
+impl Server {
+    /// account_cooling reports whether an account is benched right now, which
+    /// is how a rotation test proves a limited account stood down.
+    pub(crate) fn account_cooling(&self, account_id: &str) -> bool {
+        let now = now_secs();
+        self.account_index
+            .read()
+            .unwrap()
+            .get(account_id)
+            .map(|state| state.cooldown_lifts(now))
+            .unwrap_or(false)
     }
 }
 
