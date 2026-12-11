@@ -27,24 +27,13 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config {
-            enabled: true,
-            after_turns: 20,
-            token_pct: 70,
-            token_limit: 90000,
-            keep_turns: 5,
-            tool_cap: 8192,
-            strategy: "model".to_string(),
-            model: String::new(),
-            redact: true,
-            dir: None,
-        }
+        Config { enabled: true, after_turns: 20, token_pct: 70, token_limit: 90000,
+            keep_turns: 5, tool_cap: 8192, strategy: "model".to_string(),
+            model: String::new(), redact: true, dir: None }
     }
 }
 
-pub fn default_config() -> Config {
-    Config::default()
-}
+pub fn default_config() -> Config { Config::default() }
 pub type DefaultConfig = Config;
 
 // ============================================================================
@@ -63,42 +52,26 @@ pub const SECTION_CHECKPOINT: &str = "checkpoints";
 
 fn section_titles() -> HashMap<&'static str, &'static str> {
     let mut m = HashMap::new();
-    m.insert(SECTION_GOAL, "Goal");
-    m.insert(SECTION_PLAN, "Plan");
-    m.insert(SECTION_DECISIONS, "Decisions");
-    m.insert(SECTION_FACTS, "Facts / Verified");
-    m.insert(SECTION_QUESTIONS, "Open questions");
-    m.insert(SECTION_FILES, "Files touched");
-    m.insert(SECTION_COMMANDS, "Commands run");
-    m.insert(SECTION_ERRORS, "Errors / dead ends");
+    m.insert(SECTION_GOAL, "Goal"); m.insert(SECTION_PLAN, "Plan");
+    m.insert(SECTION_DECISIONS, "Decisions"); m.insert(SECTION_FACTS, "Facts / Verified");
+    m.insert(SECTION_QUESTIONS, "Open questions"); m.insert(SECTION_FILES, "Files touched");
+    m.insert(SECTION_COMMANDS, "Commands run"); m.insert(SECTION_ERRORS, "Errors / dead ends");
     m.insert(SECTION_CHECKPOINT, "Checkpoints");
     m
 }
 
 fn section_prefixes() -> HashMap<&'static str, &'static str> {
     let mut m = HashMap::new();
-    m.insert(SECTION_PLAN, "P");
-    m.insert(SECTION_DECISIONS, "D");
-    m.insert(SECTION_FACTS, "F");
-    m.insert(SECTION_QUESTIONS, "Q");
-    m.insert(SECTION_COMMANDS, "C");
-    m.insert(SECTION_ERRORS, "E");
+    m.insert(SECTION_PLAN, "P"); m.insert(SECTION_DECISIONS, "D");
+    m.insert(SECTION_FACTS, "F"); m.insert(SECTION_QUESTIONS, "Q");
+    m.insert(SECTION_COMMANDS, "C"); m.insert(SECTION_ERRORS, "E");
     m.insert(SECTION_CHECKPOINT, "CP");
     m
 }
 
 fn section_order() -> Vec<&'static str> {
-    vec![
-        SECTION_GOAL,
-        SECTION_PLAN,
-        SECTION_DECISIONS,
-        SECTION_FACTS,
-        SECTION_QUESTIONS,
-        SECTION_FILES,
-        SECTION_COMMANDS,
-        SECTION_ERRORS,
-        SECTION_CHECKPOINT,
-    ]
+    vec![SECTION_GOAL, SECTION_PLAN, SECTION_DECISIONS, SECTION_FACTS,
+         SECTION_QUESTIONS, SECTION_FILES, SECTION_COMMANDS, SECTION_ERRORS, SECTION_CHECKPOINT]
 }
 
 // ============================================================================
@@ -107,10 +80,7 @@ fn section_order() -> Vec<&'static str> {
 
 #[derive(Debug)]
 pub enum StoreError {
-    NoRoot,
-    Io(io::Error),
-    UnknownSection(String),
-    LedgerCorruption(String),
+    NoRoot, Io(io::Error), UnknownSection(String), LedgerCorruption(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -126,112 +96,62 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
+        match self { Self::Io(e) => Some(e), _ => None }
     }
 }
 
-impl From<io::Error> for StoreError {
-    fn from(e: io::Error) -> Self {
-        StoreError::Io(e)
-    }
-}
+impl From<io::Error> for StoreError { fn from(e: io::Error) -> Self { StoreError::Io(e) } }
 
 // ============================================================================
 // Types
 // ============================================================================
 
 #[derive(Debug, Clone)]
-pub struct Status {
-    pub turns: i32,
-    pub est_tokens: i32,
-    pub due: bool,
-    pub reasons: Vec<String>,
-    pub checkpoints: i32,
-}
+pub struct Status { pub turns: i32, pub est_tokens: i32, pub due: bool, pub reasons: Vec<String>, pub checkpoints: i32 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Checkpoint {
-    pub summary: String,
-    pub goal: Option<String>,
-    pub decisions: Option<Vec<String>>,
-    pub facts: Option<Vec<String>>,
-    pub questions: Option<Vec<String>>,
-    pub errors: Option<Vec<String>>,
-    pub files: Option<Vec<String>>,
-    pub commands: Option<Vec<String>>,
-    pub turns: i32,
-    pub estimated_tokens: i32,
+    pub summary: String, pub goal: Option<String>, pub decisions: Option<Vec<String>>,
+    pub facts: Option<Vec<String>>, pub questions: Option<Vec<String>>,
+    pub errors: Option<Vec<String>>, pub files: Option<Vec<String>>,
+    pub commands: Option<Vec<String>>, pub turns: i32, pub estimated_tokens: i32,
     pub dropped_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CompactResult {
-    pub checkpoint_id: String,
-    pub item_ids: HashMap<String, String>,
-    pub digest: String,
-    pub ledger_path: String,
-    pub ledger_bytes: i32,
-    pub checkpoint_path: String,
+    pub checkpoint_id: String, pub item_ids: HashMap<String, String>, pub digest: String,
+    pub ledger_path: String, pub ledger_bytes: i32, pub checkpoint_path: String,
     pub metrics: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone)]
-pub struct Hit {
-    pub source: String,
-    pub line: String,
-    pub section: Option<String>,
-}
+pub struct Hit { pub source: String, pub line: String, pub section: Option<String> }
 
 #[derive(Debug, Clone, Default)]
-pub struct LedgerDoc {
-    pub sections: HashMap<String, Vec<String>>,
-}
+pub struct LedgerDoc { pub sections: HashMap<String, Vec<String>> }
 
 // ============================================================================
 // Store
 // ============================================================================
 
 pub struct Store {
-    mu: Mutex<()>,
-    root: PathBuf,
-    base: PathBuf,
-    session: String,
-    cfg: Config,
+    mu: Mutex<()>, root: PathBuf, base: PathBuf, session: String, cfg: Config,
 }
 
 impl Store {
-    pub fn open(
-        root: PathBuf,
-        session: impl Into<String>,
-        cfg: Config,
-    ) -> Result<Self, StoreError> {
+    pub fn open(root: PathBuf, session: impl Into<String>, cfg: Config) -> Result<Self, StoreError> {
         let session = session.into();
-
         let session = if root.as_os_str().is_empty() {
             return Err(StoreError::NoRoot);
-        } else {
-            sanitize_session(&session)
-        };
-        let session = if session.is_empty() {
-            "default".to_string()
-        } else {
-            session
-        };
+        } else { sanitize_session(&session) };
+        let session = if session.is_empty() { "default".to_string() } else { session };
 
         let base = if cfg.dir.as_ref().map(|s| s.is_empty()).unwrap_or(false) {
             root.join(".omega")
         } else if let Some(ref dir) = cfg.dir {
-            if Path::new(dir).is_absolute() {
-                PathBuf::from(dir)
-            } else {
-                root.join(dir)
-            }
-        } else {
-            root.join(".omega")
-        };
+            if Path::new(dir).is_absolute() { PathBuf::from(dir) } else { root.join(dir) }
+        } else { root.join(".omega") };
 
         let progress_dir = base.join("progress");
         let summaries_dir = base.join("summaries");
@@ -248,23 +168,13 @@ impl Store {
         }
 
         let gitignore = base.join(".gitignore");
-        if !gitignore.exists() {
-            atomic_write(&gitignore, "*\n", 0o600)?;
-        }
+        if !gitignore.exists() { atomic_write(&gitignore, "*\n", 0o600)?; }
 
-        Ok(Store {
-            mu: Mutex::new(()),
-            root,
-            base,
-            session,
-            cfg,
-        })
+        Ok(Store { mu: Mutex::new(()), root, base, session, cfg })
     }
 
     pub fn ledger_path(&self) -> PathBuf {
-        self.base
-            .join("progress")
-            .join(format!("PROGRESS-{}.md", self.session))
+        self.base.join("progress").join(format!("PROGRESS-{}.md", self.session))
     }
 }
 
@@ -275,112 +185,61 @@ impl Store {
 pub fn sanitize_session(s: impl AsRef<str>) -> String {
     let input = s.as_ref();
     let mut result = String::with_capacity(input.len());
-
     for c in input.chars() {
-        match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => result.push(c),
-            _ => result.push('-'),
-        }
+        match c { 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => result.push(c), _ => result.push('-') }
     }
-
-    if result.is_empty() {
-        "default".to_string()
-    } else {
-        result
-    }
+    if result.is_empty() { "default".to_string() } else { result }
 }
 
 fn atomic_write(path: &Path, content: &str, perm: u32) -> io::Result<()> {
-    let dir = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
-    })?;
-
+    let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     let tmp_name = format!(".omega-mem-{}", std::process::id());
     let tmp_path = dir.join(tmp_name);
-
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-
-    tmp.write_all(content.as_bytes())?;
-    tmp.sync_all()?;
-    tmp.flush()?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(perm))?;
-    }
-
+    let mut tmp = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+    tmp.write_all(content.as_bytes())?; tmp.sync_all()?; tmp.flush()?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&tmp_path, fs::Permissions::from_mode(perm))?; }
     fs::rename(&tmp_path, path)
 }
 
 pub fn redact(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let rest: String = chars.clone().collect();
-
-        if let Some(replacement) = try_redact_pattern(&rest) {
+    let mut pos = 0;
+    while pos < text.len() {
+        let remaining = &text[pos..];
+        if let Some(replacement) = try_redact_pattern(remaining) {
+            let skip = skip_redact_pattern(remaining);
             result.push_str(replacement);
-            let skip = rest.len() - after_redact_pattern(&rest);
-            for _ in 0..skip {
-                chars.next();
-            }
+            pos += skip;
         } else {
-            result.push(c);
+            result.push(text.chars().nth(pos).unwrap());
+            pos += 1;
         }
     }
-
     result
 }
 
 fn try_redact_pattern(s: &str) -> Option<&'static str> {
-    if s.starts_with("nvapi-") {
-        return Some("[redacted]");
-    }
-    if s.starts_with("thk_live_") {
-        return Some("[redacted]");
-    }
+    if s.starts_with("nvapi-") { return Some("[redacted]"); }
+    if s.starts_with("thk_live_") { return Some("[redacted]"); }
     if s.starts_with("sk-") && s.len() >= 19 {
         let after_sk = &s[3..];
-        if after_sk
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .count()
-            >= 16
-        {
+        if after_sk.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count() >= 16 {
             return Some("[redacted]");
         }
     }
     None
 }
 
-fn after_redact_pattern(s: &str) -> usize {
+fn skip_redact_pattern(s: &str) -> usize {
     if s.starts_with("nvapi-") {
-        s[5..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
-            .count()
-            + 5
+        s[5..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.').count() + 5
     } else if s.starts_with("thk_live_") {
-        s[9..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .count()
-            + 9
+        s[9..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count() + 9
     } else if s.starts_with("sk-") && s.len() >= 19 {
         let after_sk = &s[3..];
-        let count = after_sk
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .count();
+        let count = after_sk.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count();
         if count >= 16 { count + 3 } else { 0 }
-    } else {
-        0
-    }
+    } else { 0 }
 }
 
 // ============================================================================
@@ -408,14 +267,8 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let mut path = std::env::temp_dir();
-        let ts = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        path.push(format!(
-            "omega-test-{}-{}",
-            std::process::id(),
-            ts.as_nanos()
-        ));
+        let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        path.push(format!("omega-test-{}-{}", std::process::id(), ts.as_nanos()));
         std::fs::create_dir_all(&path).expect("failed to create temp dir");
         path
     }
@@ -470,14 +323,10 @@ mod tests {
 
     #[test]
     fn test_section_constants() {
-        assert_eq!(SECTION_GOAL, "goal");
-        assert_eq!(SECTION_PLAN, "plan");
-        assert_eq!(SECTION_DECISIONS, "decisions");
-        assert_eq!(SECTION_FACTS, "facts");
-        assert_eq!(SECTION_QUESTIONS, "questions");
-        assert_eq!(SECTION_FILES, "files");
-        assert_eq!(SECTION_COMMANDS, "commands");
-        assert_eq!(SECTION_ERRORS, "errors");
+        assert_eq!(SECTION_GOAL, "goal"); assert_eq!(SECTION_PLAN, "plan");
+        assert_eq!(SECTION_DECISIONS, "decisions"); assert_eq!(SECTION_FACTS, "facts");
+        assert_eq!(SECTION_QUESTIONS, "questions"); assert_eq!(SECTION_FILES, "files");
+        assert_eq!(SECTION_COMMANDS, "commands"); assert_eq!(SECTION_ERRORS, "errors");
         assert_eq!(SECTION_CHECKPOINT, "checkpoints");
     }
 
