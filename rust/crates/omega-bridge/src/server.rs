@@ -18,6 +18,7 @@ use crate::upstream::{
     self, UpstreamBody, UpstreamResponse, copy_client_headers, limit_scope, relayable_body,
     retry_after_from, retry_after_seconds,
 };
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -164,14 +165,20 @@ pub(crate) struct ChatToolCallFragment {
     pub arguments: String,
 }
 
+/// One choice inside a chunk of a chat-completions SSE stream.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChatChoice {
+    pub content: String,
+    pub tool_calls: Vec<ChatToolCallFragment>,
+    pub finish_reason: String,
+}
+
 /// One chunk of a chat-completions SSE stream. It is the shape every provider
 /// sends, and the Responses and Gemini surfaces both translate it, so the
 /// decode lives here rather than in each of them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ChatChunk {
-    pub content: String,
-    pub tool_calls: Vec<ChatToolCallFragment>,
-    pub finish_reason: String,
+    pub choices: Vec<ChatChoice>,
     pub usage: Option<ChatUsage>,
 }
 
@@ -188,14 +195,16 @@ impl ChatChunk {
             }
         }
         for choice in list_at(&value, "choices") {
+            let mut decoded = ChatChoice::default();
             if let Some(delta) = choice.get("delta") {
-                chunk.content = delta
+                decoded.content = delta
                     .get("content")
                     .and_then(|content| content.as_string())
                     .unwrap_or_default()
                     .to_string();
                 for call in list_at(delta, "tool_calls") {
-                    chunk.tool_calls.push(ChatToolCallFragment {
+                    let function = call.get("function");
+                    decoded.tool_calls.push(ChatToolCallFragment {
                         index: call.get("index").and_then(|v| v.as_i64()).unwrap_or_default()
                             as usize,
                         id: call
@@ -203,14 +212,12 @@ impl ChatChunk {
                             .and_then(|v| v.as_string())
                             .unwrap_or_default()
                             .to_string(),
-                        name: call
-                            .get("function")
+                        name: function
                             .and_then(|function| function.get("name"))
                             .and_then(|v| v.as_string())
                             .unwrap_or_default()
                             .to_string(),
-                        arguments: call
-                            .get("function")
+                        arguments: function
                             .and_then(|function| function.get("arguments"))
                             .and_then(|v| v.as_string())
                             .unwrap_or_default()
@@ -220,9 +227,10 @@ impl ChatChunk {
             }
             if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_string()) {
                 if !reason.is_empty() {
-                    chunk.finish_reason = reason.to_string();
+                    decoded.finish_reason = reason.to_string();
                 }
             }
+            chunk.choices.push(decoded);
         }
         Some(chunk)
     }
@@ -823,7 +831,7 @@ fn rewrite_model(body: &[u8], model: &str) -> Vec<u8> {
 /// take_body drains an upstream body into bytes. A live stream never reaches
 /// this path (a 2xx event stream is relayed as it arrives, not benched), so the
 /// bound guards a case that should not happen rather than a working one.
-fn take_body(body: UpstreamBody) -> Vec<u8> {
+pub(crate) fn take_body(body: UpstreamBody) -> Vec<u8> {
     use std::io::Read as _;
     match body {
         UpstreamBody::Buffered(bytes) => bytes,
@@ -833,6 +841,33 @@ fn take_body(body: UpstreamBody) -> Vec<u8> {
             bytes
         }
     }
+}
+
+/// reader_of turns an upstream body into something a streaming response can
+/// relay: a live stream stays live, a buffered body is read as it arrived.
+pub(crate) fn reader_of(body: UpstreamBody) -> Box<dyn Read + Send> {
+    match body {
+        UpstreamBody::Stream(reader) => reader,
+        UpstreamBody::Buffered(bytes) => Box::new(std::io::Cursor::new(bytes)),
+    }
+}
+
+/// limit_message is what an exhausted rotation answers with: the earliest
+/// retry hint travels with it so a client that backs off waits the right time.
+pub(crate) fn limit_message(retry_after: Duration) -> String {
+    if retry_after.is_zero() {
+        "no eligible account".to_string()
+    } else {
+        format!("no eligible account for {}s", retry_after.as_secs())
+    }
+}
+
+/// retry_after_header is the Retry-After header value for a hint: nothing at
+/// all when there is no hint, because a client that reads 0 backs off for
+/// nothing.
+pub(crate) fn retry_after_header(after: Duration) -> Option<u64> {
+    let seconds = upstream::retry_after_seconds(after);
+    (seconds > 0).then_some(seconds)
 }
 
 /// set_retry_after makes a relayed provider answer carry the widest Retry-After

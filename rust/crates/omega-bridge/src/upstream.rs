@@ -175,7 +175,7 @@ impl UpstreamResponse {
         retry_after_from(&self.headers)
     }
 
-    fn is_event_stream(&self) -> bool {
+    pub(crate) fn is_event_stream(&self) -> bool {
         self.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("content-type")
                 && value.to_ascii_lowercase().contains("text/event-stream")
