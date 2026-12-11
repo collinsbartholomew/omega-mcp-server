@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+
 
 // ============================================================================
 // Config
@@ -86,7 +86,7 @@ pub struct LedgerDoc { pub sections: HashMap<String, Vec<String>> }
 pub struct Store {
     base: PathBuf,
     session: String,
-    _mu: Mutex<()>,
+    
 }
 
 impl Store {

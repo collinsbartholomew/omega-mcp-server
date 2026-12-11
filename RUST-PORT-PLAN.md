@@ -882,29 +882,19 @@ now builds). Build warnings: 8 code warnings (omega-memory ×7 — unused import
 
 ### Test results (`cargo test --workspace --offline`)
 
-The runner aborts at the first failing target, so results are per-crate
-(`--no-fail-fast`). Measured 2026-12-11:
-
-| Scope | Result |
-|---|---|
-| omega-bridge (lib) | **63 passed / 0 failed** (~05:15). Was uncompilable at 05:02; was reported 60 pass / 3 fail mid-rewrite, since fixed. |
-| omega-cmd-media-mcp | 1 passed (`test_default_cap`) (~05:50) |
-| Everything else (measured ~04:10, memory/packaging re-verified ~05:40) | **464 passed / 4 failed** |
-
-The 4 failures:
+Measured 2026-12-11 ~08:40 with `--no-fail-fast`, after cleo (omega-memory) and
+madeline (omega-packaging) landed their fixes: **all 73 test targets green —
+532 passed / 0 failed** (exit 0). Earlier same-morning failures, now resolved:
 
 - **omega-memory** — `tests::test_redact_nvapi`, `tests::test_redact_sk_key`,
-  `tests::test_redact_thk_live` (src/lib.rs:424–438). The hand-rolled redact
-  does not match the Go redaction for `nvapi-`/`sk-`/`thk_live` patterns.
-  7 passed / 3 failed. **Owner: cleo** (notified 2026-12-11 ~05:40).
-- **omega-packaging** — `build::tests::test_write_checksums` (src/build.rs):
-  expected 2 checksum lines, got 3. 12 passed / 1 failed.
-  **Owner: madeline** (notified 2026-12-11 ~05:40).
+  `tests::test_redact_thk_live` failed (hand-rolled redact vs Go redaction).
+  **Fixed by cleo**; crate now green.
+- **omega-packaging** — `build::tests::test_write_checksums` failed (3 vs 2
+  checksum lines). **Fixed by madeline**; crate now green.
 
-All other 38 targets green, including omega-autosvc 89, omega-mcp 48,
-omega-production 45, omega-settings 42, omega-updater 42 (+10 wire integration),
-omega-fslock 8 (+3 `release_on_kill`), omega-logging 19, omega-mcp-feedclient 6.
-Workspace total ≈ **528 passed / 4 failed**. Green suite does **not** exist yet.
+Both were reported to cleo and madeline at ~05:40 (message landed in their
+session ec3d2432 at 05:51). Reference points: bridge 63/63, media-mcp 1/1,
+other 38 targets ≈ 464 passed as of ~04:10–05:50.
 
 ### Lint & format
 
@@ -915,14 +905,17 @@ Workspace total ≈ **528 passed / 4 failed**. Green suite does **not** exist ye
   one manual strip-prefix; omega-mcp-feedclient ×1) plus `clippy::collapsible_if`
   lints inside omega-bridge. Operator-reported count for a complete run: **38
   warnings**. Treat any single count as unstable until the tree quiesces.
-- `cargo fmt --check`: **84 diff blocks** (exit 1), measured ~05:10.
+- `cargo fmt --check`: **24 diff blocks** (exit 1), measured ~08:35 — all in
+  `omega-memory/src/lib.rs` (cleo's in-flight file). Down from 84 at ~05:10.
+  (Reported elsewhere as "fmt=0"; that does not reproduce here — tree is still
+  moving. Re-run after the dust settles.)
 
 ### Per-crate state (40 crates; LOC via `find crates -name '*.rs' | xargs cat | wc -l`)
 
 | State | Crates |
 |---|---|
 | Done & green | omega-version (3t), omega-runtime (5), omega-fsx (6), omega-fslock (8+3), omega-logging (19), omega-settings (42), omega-config (3), omega-auth (27), omega-middleware (12), omega-health (7), omega-circuit (7), omega-jobs (8), omega-continuity (5), omega-database (14), omega-storage (2), omega-quality (14), omega-production (45), omega-mcp (48), omega-mcp-feedclient (6), omega-updater (42+10), omega-installer (9), omega-setup (3), omega-cmd-setup (3), omega-cmd-packager (0 tests, real), omega-cmd-release-manifest (4), omega-cmd-updater (0 tests, real), omega-cmd-verify-endpoints (0 tests, real), omega-metrics (real, 0 tests), omega-cmd-api / omega-cmd-worker (minimal, not full ports), omega-cmd-media-mcp (1 test; 6 unused declared deps), omega-provider-nvidia (adapter ported, 0 tests), omega-providers-adapters (interface ported, 0 tests), omega-autosvc (89 tests, real), omega-bridge (63/63 green, mid-rewrite) |
-| In progress / failing | **omega-memory** (3 redact tests fail — cleo), **omega-packaging** (1 checksum test fails — madeline), **omega-bridge** (hot; re-measure after it settles), **omega-providers-registry** (partial: `types.rs` ported, `loader.go` not; `placeholder()` retained; 4 tests pass) |
+| In progress | **omega-bridge** (hot; 63/63 green, mid-rewrite), **omega-providers-registry** (partial: `types.rs` ported, `loader.go` not; `placeholder()` retained; 4 tests pass). omega-memory and omega-packaging: **green as of ~08:40** (cleo / madeline fixes) |
 | Stubs | **omega-feed**, **omega-cmd-auto-services** (placeholder-only binaries, exit 2) |
 | Placeholder kept alongside real code | omega-auth, omega-middleware |
 
@@ -982,5 +975,6 @@ tar, tempfile, anyhow.
 - omega-cmd-media-mcp's 6 declared-but-unused dependencies.
 - Whether `ring`-based rustls passes the same BYO-certificate tests the Go
   client passes (no rustls test exists yet).
-- All numbers here predate cleo/madeline landing their fixes; re-measure
-  after they do.
+- omega-memory fmt drift (24 blocks) will clear once cleo's file is formatted.
+- Build warnings (omega-memory ×7, omega-mcp-feedclient ×1, media-mcp 6 unused
+  deps) may have shifted; re-measure on a quiet tree.
