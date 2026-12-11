@@ -233,7 +233,10 @@ pub(crate) fn post(
         upstream.body = UpstreamBody::Stream(Box::new(response.into_body().into_reader()));
         return Ok(upstream);
     }
-    let body = response.into_body().into_with_config().limit(MAX_BUFFERED_BODY);
+    let body = response
+        .into_body()
+        .into_with_config()
+        .limit(MAX_BUFFERED_BODY);
     let bytes = body.read_to_vec().map_err(|err| err.to_string())?;
     upstream.body = UpstreamBody::Buffered(bytes);
     Ok(upstream)

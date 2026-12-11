@@ -188,10 +188,11 @@ impl ChatChunk {
     pub(crate) fn parse(payload: &str) -> Option<Self> {
         let value = parse_json_value(payload.as_bytes())?;
         let mut chunk = ChatChunk::default();
-        if let Some(usage) = value.get("usage") {
-            if usage.as_object().is_some() {
-                chunk.usage = Some(ChatUsage::from_value(usage));
-            }
+        if let Some(usage) = value
+            .get("usage")
+            .filter(|usage| usage.as_object().is_some())
+        {
+            chunk.usage = Some(ChatUsage::from_value(usage));
         }
         for choice in list_at(&value, "choices") {
             let mut decoded = ChatChoice::default();
@@ -204,8 +205,10 @@ impl ChatChunk {
                 for call in list_at(delta, "tool_calls") {
                     let function = call.get("function");
                     decoded.tool_calls.push(ChatToolCallFragment {
-                        index: call.get("index").and_then(|v| v.as_i64()).unwrap_or_default()
-                            as usize,
+                        index: call
+                            .get("index")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or_default() as usize,
                         id: call
                             .get("id")
                             .and_then(|v| v.as_string())
@@ -224,10 +227,12 @@ impl ChatChunk {
                     });
                 }
             }
-            if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_string()) {
-                if !reason.is_empty() {
-                    decoded.finish_reason = reason.to_string();
-                }
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(|v| v.as_string())
+                .filter(|reason| !reason.is_empty())
+            {
+                decoded.finish_reason = reason.to_string();
             }
             chunk.choices.push(decoded);
         }
@@ -384,10 +389,7 @@ impl Server {
         let request = match http::read_request(stream) {
             Ok(request) => request,
             Err(http::ReadError::TooLarge) => {
-                let mut response = Response::json(
-                    413,
-                    r#"{"error":"request body too large"}"#,
-                );
+                let mut response = Response::json(413, r#"{"error":"request body too large"}"#);
                 let _ = response.write_to(stream);
                 return;
             }
@@ -428,7 +430,13 @@ impl Server {
         }
         if !self.authorized(request) {
             if path == "/v1/responses" || path == "/responses" {
-                return responses_error(401, "unauthorized", "invalid_request_error", "invalid_api_key", 0);
+                return responses_error(
+                    401,
+                    "unauthorized",
+                    "invalid_request_error",
+                    "invalid_api_key",
+                    0,
+                );
             }
             return Response::json(401, r#"{"error":"unauthorized"}"#);
         }
@@ -742,7 +750,9 @@ impl Server {
             ));
         }
         if limited {
-            return Err(ForwardError::Limited { retry_after: widest });
+            return Err(ForwardError::Limited {
+                retry_after: widest,
+            });
         }
         Err(ForwardError::Unavailable(format!(
             "no eligible account for {}",
@@ -892,7 +902,13 @@ fn set_retry_after(headers: &mut Vec<(String, String)>, widest: Duration) {
 fn post_only(request: &Request, next: impl FnOnce() -> Response, responses: bool) -> Response {
     if request.method != "POST" {
         let mut response = if responses {
-            responses_error(405, "POST required", "invalid_request_error", "method_not_allowed", 0)
+            responses_error(
+                405,
+                "POST required",
+                "invalid_request_error",
+                "method_not_allowed",
+                0,
+            )
         } else {
             Response::json(405, r#"{"error":"POST required"}"#)
         };

@@ -104,10 +104,11 @@ fn parse_part(value: &JsonValue) -> Part {
     let Some(object) = value.as_object() else {
         return Part::Unknown;
     };
-    if let Some(text) = object_get(object, "text").and_then(|v| v.as_string()) {
-        if !text.is_empty() {
-            return Part::Text(text.to_string());
-        }
+    if let Some(text) = object_get(object, "text")
+        .and_then(|v| v.as_string())
+        .filter(|text| !text.is_empty())
+    {
+        return Part::Text(text.to_string());
     }
     if let Some(data) = object_get(object, "inlineData").and_then(|v| v.as_object()) {
         return Part::Inline(str_at(data, "mimeType"), str_at(data, "data"));
@@ -160,9 +161,11 @@ fn parse_gemini(body: &[u8]) -> Option<Gemini> {
     let content = |value: &JsonValue| -> Option<Content> {
         Some(Content {
             role: str_at(value.as_object()?, "role"),
-            parts: parts_of(value
-                .as_object()
-                .and_then(|entries| object_get(entries, "parts"))),
+            parts: parts_of(
+                value
+                    .as_object()
+                    .and_then(|entries| object_get(entries, "parts")),
+            ),
         })
     };
     let tool_mode = tool_config_mode(object);
@@ -196,7 +199,9 @@ fn parse_gemini(body: &[u8]) -> Option<Gemini> {
                     .iter()
                     .filter_map(|tool| tool.as_object())
                     .filter_map(|entries| {
-                        object_get(entries, "functionDeclarations")?.as_array().cloned()
+                        object_get(entries, "functionDeclarations")?
+                            .as_array()
+                            .cloned()
                     })
                     .map(|declarations| {
                         declarations
@@ -297,7 +302,7 @@ impl ChatBody {
                     return Err(
                         "unsupported part: no text, inlineData, functionCall or functionResponse"
                             .to_string(),
-                    )
+                    );
                 }
             }
         }
@@ -438,7 +443,13 @@ fn gemini_to_openai(model: &str, request: &Gemini, stream: bool) -> Result<Strin
     if let Some(choice) = gemini_tool_choice(&request.tool_mode) {
         payload.push(("tool_choice", JsonValue::str(choice)));
     }
-    Ok(JsonValue::Object(payload.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).to_json())
+    Ok(JsonValue::Object(
+        payload
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
+    .to_json())
 }
 
 /// gemini_tools maps tools[].functionDeclarations onto the OpenAI function-tool
@@ -510,7 +521,10 @@ fn gemini_args(value: Option<&JsonValue>) -> JsonValue {
 fn usage_metadata(usage: ChatUsage) -> JsonValue {
     JsonValue::obj(vec![
         ("promptTokenCount", JsonValue::num(usage.prompt_tokens)),
-        ("candidatesTokenCount", JsonValue::num(usage.completion_tokens)),
+        (
+            "candidatesTokenCount",
+            JsonValue::num(usage.completion_tokens),
+        ),
         ("totalTokenCount", JsonValue::num(usage.total_tokens)),
     ])
 }
@@ -528,7 +542,10 @@ fn openai_to_gemini(body: &[u8], model: &str) -> String {
         .to_string();
     let mut parts: Vec<JsonValue> = Vec::new();
     if !text.is_empty() {
-        parts.push(JsonValue::obj(vec![("text", JsonValue::str(text.as_str()))]));
+        parts.push(JsonValue::obj(vec![(
+            "text",
+            JsonValue::str(text.as_str()),
+        )]));
     }
     // tool_calls become functionCall parts; dropping them made Gemini clients
     // see a tool-using model answer with plain text only.
@@ -537,28 +554,28 @@ fn openai_to_gemini(body: &[u8], model: &str) -> String {
         .and_then(|message| message.get("tool_calls"))
         .and_then(|calls| calls.as_array())
     {
-                for call in calls {
-                    let function = call.get("function");
-                    parts.push(JsonValue::obj(vec![(
-                        "functionCall",
-                        JsonValue::obj(vec![
-                            (
-                                "name",
-                                JsonValue::str(
-                                    function
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(|n| n.as_string())
-                                        .unwrap_or_default(),
-                                ),
-                            ),
-                            (
-                                "args",
-                                gemini_args(function.and_then(|f| f.get("arguments"))),
-                            ),
-                        ]),
-                    )]));
-                }
-            }
+        for call in calls {
+            let function = call.get("function");
+            parts.push(JsonValue::obj(vec![(
+                "functionCall",
+                JsonValue::obj(vec![
+                    (
+                        "name",
+                        JsonValue::str(
+                            function
+                                .and_then(|f| f.get("name"))
+                                .and_then(|n| n.as_string())
+                                .unwrap_or_default(),
+                        ),
+                    ),
+                    (
+                        "args",
+                        gemini_args(function.and_then(|f| f.get("arguments"))),
+                    ),
+                ]),
+            )]));
+        }
+    }
     let finish = gemini_finish(
         choice
             .and_then(|choice| choice.get("finish_reason"))
@@ -691,10 +708,7 @@ impl StreamGemini {
                     ),
                 ]);
                 self.emit(
-                    &JsonValue::obj(vec![
-                        ("content", content),
-                        ("index", JsonValue::num(0)),
-                    ]),
+                    &JsonValue::obj(vec![("content", content), ("index", JsonValue::num(0))]),
                     None,
                 );
             }
@@ -732,8 +746,14 @@ impl StreamGemini {
         if let Some(usage) = usage {
             event.push(("usageMetadata", usage_metadata(usage)));
         }
-        self.out
-            .extend(format!("data: {}\n\n", JsonValue::Object(event.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).to_json()).into_bytes());
+        self.out.extend(
+            format!(
+                "data: {}\n\n",
+                JsonValue::Object(event.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+                    .to_json()
+            )
+            .into_bytes(),
+        );
     }
 
     fn write_finish(&mut self) {
@@ -742,18 +762,13 @@ impl StreamGemini {
                 .tool_parts
                 .iter()
                 .map(|(_, (name, args))| {
-                    JsonValue::obj(vec![
-                        (
-                            "functionCall",
-                            JsonValue::obj(vec![
-                                ("name", JsonValue::str(name.as_str())),
-                                (
-                                    "args",
-                                    gemini_args(Some(&JsonValue::str(args.as_str()))),
-                                ),
-                            ]),
-                        ),
-                    ])
+                    JsonValue::obj(vec![(
+                        "functionCall",
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::str(name.as_str())),
+                            ("args", gemini_args(Some(&JsonValue::str(args.as_str())))),
+                        ]),
+                    )])
                 })
                 .collect();
             JsonValue::obj(vec![
@@ -832,11 +847,7 @@ impl Server {
             model.truncate(index);
         }
         if method != "generateContent" && method != "streamGenerateContent" && !alt_sse {
-            return gemini_error(
-                404,
-                &format!("unsupported method {method}"),
-                "NOT_FOUND",
-            );
+            return gemini_error(404, &format!("unsupported method {method}"), "NOT_FOUND");
         }
         if alt_sse {
             method = "streamGenerateContent".to_string();
@@ -872,11 +883,8 @@ impl Server {
         let (account, upstream) = match self.forward_chat(&call, &request.headers) {
             Ok(forwarded) => forwarded,
             Err(ForwardError::Limited { retry_after }) => {
-                let mut response = gemini_error(
-                    429,
-                    &limit_message(retry_after),
-                    "RESOURCE_EXHAUSTED",
-                );
+                let mut response =
+                    gemini_error(429, &limit_message(retry_after), "RESOURCE_EXHAUSTED");
                 if let Some(seconds) = retry_after_header(retry_after) {
                     response
                         .headers
@@ -885,7 +893,7 @@ impl Server {
                 return response;
             }
             Err(ForwardError::Unavailable(message)) => {
-                return gemini_error(503, &message, "INTERNAL")
+                return gemini_error(503, &message, "INTERNAL");
             }
         };
         if !(200..300).contains(&upstream.status) {
@@ -1041,7 +1049,10 @@ mod tests {
         assert!(answer.contains(r#""text":"pong""#), "{answer}");
         assert!(answer.contains(r#""finishReason":"STOP""#), "{answer}");
         assert!(answer.contains(r#""totalTokenCount":5"#), "{answer}");
-        assert!(answer.contains(r#""modelVersion":"nvidia/g:free""#), "{answer}");
+        assert!(
+            answer.contains(r#""modelVersion":"nvidia/g:free""#),
+            "{answer}"
+        );
     }
 
     #[test]
@@ -1068,8 +1079,7 @@ mod tests {
 
     #[test]
     fn a_get_on_a_model_answers_its_metadata() {
-        let response =
-            bridge(Vec::new()).route(&request("GET", "/v1beta/models/nvidia/plain", ""));
+        let response = bridge(Vec::new()).route(&request("GET", "/v1beta/models/nvidia/plain", ""));
         assert_eq!(response.status, 200);
         let body = body_of(&response);
         assert!(body.contains(r#""name":"models/nvidia/plain""#), "{body}");
@@ -1078,8 +1088,7 @@ mod tests {
 
     #[test]
     fn a_put_on_a_model_is_method_not_allowed() {
-        let response =
-            bridge(Vec::new()).route(&request("PUT", "/v1beta/models/nvidia/plain", ""));
+        let response = bridge(Vec::new()).route(&request("PUT", "/v1beta/models/nvidia/plain", ""));
         assert_eq!(response.status, 405);
         assert!(body_of(&response).contains(r#""status":"FAILED_PRECONDITION""#));
     }
@@ -1122,10 +1131,8 @@ mod tests {
 
     #[test]
     fn an_upstream_error_is_relayed_in_the_gemini_envelope() {
-        let upstream = Loopback::status(
-            400,
-            r#"{"error":{"message":"bad request from provider"}}"#,
-        );
+        let upstream =
+            Loopback::status(400, r#"{"error":{"message":"bad request from provider"}}"#);
         let server = bridge(vec![account("1", upstream.url())]);
         let response = server.route(&request(
             "POST",
@@ -1134,7 +1141,10 @@ mod tests {
         ));
         assert_eq!(response.status, 400, "{}", body_of(&response));
         let body = body_of(&response);
-        assert!(body.contains(r#""message":"bad request from provider""#), "{body}");
+        assert!(
+            body.contains(r#""message":"bad request from provider""#),
+            "{body}"
+        );
         assert!(body.contains(r#""status":"INVALID_ARGUMENT""#), "{body}");
     }
 
@@ -1144,10 +1154,7 @@ mod tests {
         let second = Loopback::json(
             r#"{"choices":[{"message":{"content":"rotated"},"finish_reason":"stop"}]}"#,
         );
-        let server = bridge(vec![
-            account("1", first.url()),
-            account("2", second.url()),
-        ]);
+        let server = bridge(vec![account("1", first.url()), account("2", second.url())]);
         let response = server.route(&request(
             "POST",
             "/v1beta/models/nvidia/g:free:generateContent",
@@ -1174,7 +1181,9 @@ mod tests {
         let chat = gemini_to_openai("m", &request, false).expect("translates");
         assert!(chat.contains(r#""tool_choice":"auto""#), "{chat}");
         assert!(
-            chat.contains(r#""parameters":{"type":"object","properties":{"city":{"type":"string"}}}"#),
+            chat.contains(
+                r#""parameters":{"type":"object","properties":{"city":{"type":"string"}}}"#
+            ),
             "{chat}"
         );
         assert!(
@@ -1212,10 +1221,12 @@ mod tests {
             BODY,
         ));
         assert_eq!(response.status, 200, "{}", body_of(&response));
-        assert!(response
-            .headers
-            .iter()
-            .any(|(name, value)| name == "Content-Type" && value == "text/event-stream"));
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Content-Type" && value == "text/event-stream")
+        );
         let mut raw = Vec::new();
         response
             .stream

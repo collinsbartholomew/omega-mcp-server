@@ -281,7 +281,10 @@ fn responses_messages(request: &ResponsesRequest) -> Result<Vec<JsonValue>, Stri
                 flush(&mut messages, &mut pending);
                 messages.push(JsonValue::obj(vec![
                     ("role", JsonValue::str("tool")),
-                    ("tool_call_id", JsonValue::str(str_at(entries, "call_id").as_str())),
+                    (
+                        "tool_call_id",
+                        JsonValue::str(str_at(entries, "call_id").as_str()),
+                    ),
                     (
                         "content",
                         JsonValue::str(tool_output_text(object_get(entries, "output")).as_str()),
@@ -350,15 +353,14 @@ fn responses_tools(tools: &[ResponsesTool]) -> Vec<JsonValue> {
         }
         let mut payload = vec![
             ("name", JsonValue::str(function.name.as_str())),
-            (
-                "description",
-                JsonValue::str(function.description.as_str()),
-            ),
+            ("description", JsonValue::str(function.description.as_str())),
         ];
-        if let Some(parameters) = &function.parameters {
-            if !matches!(parameters, JsonValue::Null) {
-                payload.push(("parameters", parameters.clone()));
-            }
+        if let Some(parameters) = function
+            .parameters
+            .as_ref()
+            .filter(|parameters| !matches!(parameters, JsonValue::Null))
+        {
+            payload.push(("parameters", parameters.clone()));
         }
         if let Some(strict) = function.strict {
             payload.push(("strict", JsonValue::Bool(strict)));
@@ -392,7 +394,10 @@ fn responses_tool_choice(raw: Option<&JsonValue>) -> Option<JsonValue> {
     }
     Some(JsonValue::obj(vec![
         ("type", JsonValue::str("function")),
-        ("function", JsonValue::obj(vec![("name", JsonValue::str(name.as_str()))])),
+        (
+            "function",
+            JsonValue::obj(vec![("name", JsonValue::str(name.as_str()))]),
+        ),
     ]))
 }
 
@@ -553,7 +558,10 @@ fn responses_from_chat(body: &[u8], model: &str) -> String {
         let function = call.get("function");
         output.push(JsonValue::obj(vec![
             ("type", JsonValue::str("function_call")),
-            ("id", JsonValue::str(format!("fc_{}", random_token()).as_str())),
+            (
+                "id",
+                JsonValue::str(format!("fc_{}", random_token()).as_str()),
+            ),
             (
                 "call_id",
                 JsonValue::str(
@@ -646,7 +654,7 @@ struct StreamResponses {
 
 impl StreamResponses {
     fn new(reader: Box<dyn Read + Send>, model: String) -> Self {
-        StreamResponses {
+        let mut stream = StreamResponses {
             lines: crate::upstream::SseLines::new(reader),
             out: VecDeque::new(),
             finished: false,
@@ -660,7 +668,33 @@ impl StreamResponses {
             tool_calls: BTreeMap::new(),
             saw_done: false,
             finish_reason: String::new(),
-        }
+        };
+        // The stream opens by telling the client it exists: a Responses client
+        // reads the created/in_progress pair before any delta arrives.
+        let base = responses_envelope(
+            &stream.model,
+            &stream.response_id,
+            stream.created,
+            "in_progress",
+            Vec::new(),
+            "",
+            ChatUsage::default(),
+        );
+        stream.emit(
+            "response.created",
+            &JsonValue::obj(vec![
+                ("type", JsonValue::str("response.created")),
+                ("response", base.clone()),
+            ]),
+        );
+        stream.emit(
+            "response.in_progress",
+            &JsonValue::obj(vec![
+                ("type", JsonValue::str("response.in_progress")),
+                ("response", base),
+            ]),
+        );
+        stream
     }
 
     fn pump(&mut self) -> std::io::Result<()> {
@@ -740,9 +774,8 @@ impl StreamResponses {
     }
 
     fn emit(&mut self, event: &str, payload: &JsonValue) {
-        self.out.extend(
-            format!("event: {event}\ndata: {}\n\n", payload.to_json()).into_bytes(),
-        );
+        self.out
+            .extend(format!("event: {event}\ndata: {}\n\n", payload.to_json()).into_bytes());
     }
 
     fn finish_stream(&mut self) {
@@ -772,7 +805,8 @@ impl StreamResponses {
         let created = self.created;
         let mut final_output: Vec<JsonValue> = Vec::new();
         if self.text_started {
-            let item = responses_message_item(&message_id, &self.text, responses_item_status(status));
+            let item =
+                responses_message_item(&message_id, &self.text, responses_item_status(status));
             let text = self.text.clone();
             self.emit(
                 "response.content_part.done",
@@ -1012,7 +1046,7 @@ impl Server {
                     "invalid_request_error",
                     "invalid_request",
                     0,
-                )
+                );
             }
         };
         let call = match self.prepare_chat(chat_body.as_bytes()) {
@@ -1024,7 +1058,7 @@ impl Server {
                     &failure.err_type,
                     &failure.code,
                     0,
-                )
+                );
             }
         };
         let (account, upstream) = match self.forward_chat(&call, &request.headers) {
@@ -1036,10 +1070,10 @@ impl Server {
                     "rate_limit_error",
                     "rate_limit_exceeded",
                     retry_after_header(retry_after).unwrap_or_default(),
-                )
+                );
             }
             Err(ForwardError::Unavailable(message)) => {
-                return responses_error(503, &message, "server_error", "service_unavailable", 0)
+                return responses_error(503, &message, "server_error", "service_unavailable", 0);
             }
         };
         if !(200..300).contains(&upstream.status) {
@@ -1194,11 +1228,24 @@ mod tests {
             "{chat}"
         );
         assert!(chat.contains(r#""type":"image_url""#), "{chat}");
-        assert!(chat.contains(r#""url":"data:image/png;base64,AA""#), "{chat}");
+        assert!(
+            chat.contains(r#""url":"data:image/png;base64,AA""#),
+            "{chat}"
+        );
         // Only the function tool has a chat equivalent; the built-in is dropped.
-        let tools = chat.matches(r#""type":"function""#).count();
-        assert_eq!(tools, 1, "{chat}");
-        assert!(chat.contains(r#""tool_choice":{"type":"function","function":{"name":"shell"}}"#), "{chat}");
+        // The built-in tool has no chat equivalent, so it is dropped; the function
+        // tool keeps its schema.
+        assert!(!chat.contains("web_search"), "{chat}");
+        assert!(
+            chat.contains(
+                r#""parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}"#
+            ),
+            "{chat}"
+        );
+        assert!(
+            chat.contains(r#""tool_choice":{"type":"function","function":{"name":"shell"}}"#),
+            "{chat}"
+        );
     }
 
     #[test]
@@ -1256,7 +1303,10 @@ mod tests {
         assert!(body.contains(r#""status":"completed""#), "{body}");
         assert!(body.contains(r#""model":"thresp/a:free""#), "{body}");
         assert!(body.contains(r#""output_text":"hello world""#), "{body}");
-        assert!(body.contains(r#""type":"output_text","text":"hello world""#), "{body}");
+        assert!(
+            body.contains(r#""type":"output_text","text":"hello world""#),
+            "{body}"
+        );
         assert!(body.contains(r#""input_tokens":10"#), "{body}");
         assert!(body.contains(r#""incomplete_details":null"#), "{body}");
         assert!(body.contains(r#""error":null"#), "{body}");
@@ -1274,8 +1324,12 @@ mod tests {
         let body = body_of(&response);
         assert!(body.contains(r#""output_text":"""#), "{body}");
         assert!(
+            body.contains(r#""type":"function_call","id":"fc_"#),
+            "{body}"
+        );
+        assert!(
             body.contains(
-                r#""type":"function_call","id":"fc_","call_id":"call_9","name":"shell","arguments":"{\"cmd\":\"pwd\"}","status":"completed""#
+                r#""call_id":"call_9","name":"shell","arguments":"{\"cmd\":\"pwd\"}","status":"completed""#
             ),
             "{body}"
         );
@@ -1290,13 +1344,16 @@ mod tests {
              data: [DONE]\n\n",
         );
         let server = bridge(vec![account("1", upstream.url())]);
-        let mut response =
-            server.route(&post(r#"{"model":"thresp/a:free","input":"hi","stream":true}"#));
+        let mut response = server.route(&post(
+            r#"{"model":"thresp/a:free","input":"hi","stream":true}"#,
+        ));
         assert_eq!(response.status, 200);
-        assert!(response
-            .headers
-            .iter()
-            .any(|(name, value)| name == "X-Accel-Buffering" && value == "no"));
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "X-Accel-Buffering" && value == "no")
+        );
         let mut raw = Vec::new();
         response
             .stream
@@ -1342,8 +1399,9 @@ mod tests {
              data: [DONE]\n\n",
         );
         let server = bridge(vec![account("1", upstream.url())]);
-        let mut response =
-            server.route(&post(r#"{"model":"thresp/a:free","input":"run ls","stream":true}"#));
+        let mut response = server.route(&post(
+            r#"{"model":"thresp/a:free","input":"run ls","stream":true}"#,
+        ));
         let mut raw = Vec::new();
         response
             .stream
@@ -1353,8 +1411,14 @@ mod tests {
             .read_to_end(&mut raw)
             .expect("drain the stream");
         let text = String::from_utf8_lossy(&raw).to_string();
-        assert!(text.contains("response.function_call_arguments.delta"), "{text}");
-        assert!(text.contains("response.function_call_arguments.done"), "{text}");
+        assert!(
+            text.contains("response.function_call_arguments.delta"),
+            "{text}"
+        );
+        assert!(
+            text.contains("response.function_call_arguments.done"),
+            "{text}"
+        );
         assert!(
             text.contains(r#""arguments":"{\"cmd\":\"ls\"}","status":"completed""#),
             "{text}"
@@ -1370,8 +1434,9 @@ mod tests {
              data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
         );
         let server = bridge(vec![account("1", upstream.url())]);
-        let mut response =
-            server.route(&post(r#"{"model":"thresp/a:free","input":"hi","stream":true}"#));
+        let mut response = server.route(&post(
+            r#"{"model":"thresp/a:free","input":"hi","stream":true}"#,
+        ));
         let mut raw = Vec::new();
         response
             .stream
@@ -1463,15 +1528,16 @@ mod tests {
 
     #[test]
     fn an_upstream_client_error_keeps_its_status_and_envelope() {
-        let upstream = Loopback::status(
-            400,
-            r#"{"error":{"message":"bad request from provider"}}"#,
-        );
+        let upstream =
+            Loopback::status(400, r#"{"error":{"message":"bad request from provider"}}"#);
         let server = bridge(vec![account("1", upstream.url())]);
         let response = server.route(&post(r#"{"model":"thresp/a:free","input":"hi"}"#));
         assert_eq!(response.status, 400, "{}", body_of(&response));
         let body = body_of(&response);
-        assert!(body.contains(r#""message":"bad request from provider""#), "{body}");
+        assert!(
+            body.contains(r#""message":"bad request from provider""#),
+            "{body}"
+        );
         assert!(body.contains(r#""type":"invalid_request_error""#), "{body}");
     }
 
@@ -1530,7 +1596,10 @@ mod tests {
         assert_eq!(response.status, 200, "{}", body_of(&response));
         let body = body_of(&response);
         assert!(body.contains(r#""object":"response""#), "{body}");
-        assert!(body.contains(r#""output":[{},{},{}]"#) || body.contains(r#""output_text":"""#), "{body}");
+        assert!(
+            body.contains(r#""output":[{},{},{}]"#) || body.contains(r#""output_text":"""#),
+            "{body}"
+        );
         let _ = entry();
     }
 }

@@ -161,7 +161,10 @@ impl StateFileCache {
 // reader is clearer than a generic one.
 
 /// object_get reads one key from a parsed object entry list.
-pub(crate) fn object_get<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+pub(crate) fn object_get<'a>(
+    entries: &'a [(String, JsonValue)],
+    key: &str,
+) -> Option<&'a JsonValue> {
     entries
         .iter()
         .find(|(name, _)| name == key)
