@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-
+use std::time::SystemTime;
 
 // ============================================================================
 // Config
@@ -86,7 +85,6 @@ pub struct LedgerDoc { pub sections: HashMap<String, Vec<String>> }
 pub struct Store {
     base: PathBuf,
     session: String,
-    
 }
 
 impl Store {
@@ -99,7 +97,7 @@ impl Store {
         fs::create_dir_all(&progress_dir)?; fs::create_dir_all(&summaries_dir)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?; fs::set_permissions(&progress_dir, fs::Permissions::from_mode(0o700))?; fs::set_permissions(&summaries_dir, fs::Permissions::from_mode(0o700))?; }
         let gitignore = base.join(".gitignore"); if !gitignore.exists() { atomic_write(&gitignore, "*\n", 0o600)?; }
-        Ok(Store { _mu: Mutex::new(()), base, session })
+        Ok(Store { base, session })
     }
     pub fn ledger_path(&self) -> PathBuf { self.base.join("progress").join(format!("PROGRESS-{}.md", self.session)) }
 }
