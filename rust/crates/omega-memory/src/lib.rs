@@ -151,7 +151,7 @@ impl Store {
         let session = if root.as_os_str().is_empty() {
             return Err(StoreError::NoRoot);
         } else {
-            sanitize_session(&session.into())
+            sanitize_session(session.into())
         };
         let session = if session.is_empty() {
             "default".to_string()
@@ -242,8 +242,8 @@ fn skip_redact_pattern(s: &str) -> usize {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
             .count()
             + 5
-    } else if s.starts_with("thk_live_") {
-        s[9..]
+    } else if let Some(stripped) = s.strip_prefix("thk_live_") {
+        stripped
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .count()

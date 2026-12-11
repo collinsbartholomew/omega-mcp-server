@@ -61,6 +61,9 @@ fn validate_generation_input(
 /// One tool's handler: it reads the request document and answers with one.
 type Handler = fn(&ToolServer, &Json) -> Result<Json, String>;
 
+/// The boxed closure a registered tool runs.
+type Bound = Box<dyn Fn(&Json) -> Result<Json, String> + Send + Sync>;
+
 /// The tool layer over the server's dependencies.
 pub struct ToolServer {
     engine: Option<Arc<dyn MediaEngine>>,
@@ -106,7 +109,7 @@ impl ToolServer {
 /// reads, bound to the tool server it answers from.
 struct BoundTool {
     name: &'static str,
-    run: Box<dyn Fn(&Json) -> Result<Json, String> + Send + Sync>,
+    run: Bound,
 }
 
 impl ToolHandler for BoundTool {
@@ -478,15 +481,15 @@ fn generate_image(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     )?;
 
     let mut params: Vec<(String, String)> = Vec::new();
-    if let Some(width) = input.get("width").and_then(|v| v.as_f64()) {
-        if width > 0.0 {
-            params.push(("width".to_string(), width.to_string()));
-        }
+    if let Some(width) = input.get("width").and_then(|v| v.as_f64())
+        && width > 0.0
+    {
+        params.push(("width".to_string(), width.to_string()));
     }
-    if let Some(height) = input.get("height").and_then(|v| v.as_f64()) {
-        if height > 0.0 {
-            params.push(("height".to_string(), height.to_string()));
-        }
+    if let Some(height) = input.get("height").and_then(|v| v.as_f64())
+        && height > 0.0
+    {
+        params.push(("height".to_string(), height.to_string()));
     }
     Ok(accepted(tools.jobs.submit(
         &model_id,
@@ -629,7 +632,7 @@ fn submit_job(tools: &ToolServer, input: &Json) -> Result<Json, String> {
 
 fn get_job_status(tools: &ToolServer, input: &Json) -> Result<Json, String> {
     let job_id = required(input, "job_id")?;
-    Ok(job_answer(&tools.jobs.get_status(&job_id)?, &[])?)
+    job_answer(&tools.jobs.get_status(&job_id)?)
 }
 
 fn cancel_job(tools: &ToolServer, input: &Json) -> Result<Json, String> {
@@ -700,16 +703,16 @@ fn register_asset(tools: &ToolServer, input: &Json) -> Result<Json, String> {
 
     // Record what the file on disk actually is. An asset whose bytes are not
     // here yet is still registered; it just carries no size or duration.
-    if let Some(engine) = &tools.engine {
-        if let Ok(path) = omega_production::get_asset_path(&asset_ref) {
-            if let Ok(meta) = std::fs::metadata(&path) {
-                asset.size_bytes = meta.len() as i64;
-            }
-            if let Ok(info) = engine.get_media_info(&path) {
-                if let Ok(spec) = omega_production::media_spec(&info) {
-                    asset.duration_sec = spec.duration_sec;
-                }
-            }
+    if let Some(engine) = &tools.engine
+        && let Ok(path) = omega_production::get_asset_path(&asset_ref)
+    {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            asset.size_bytes = meta.len() as i64;
+        }
+        if let Ok(info) = engine.get_media_info(&path)
+            && let Ok(spec) = omega_production::media_spec(&info)
+        {
+            asset.duration_sec = spec.duration_sec;
         }
     }
 
@@ -945,7 +948,7 @@ fn accepted(job: JobView) -> Json {
 }
 
 /// The answer a job status reports, with the error when it has one.
-fn job_answer(job: &JobView, _reserved: &[String]) -> Result<Json, String> {
+fn job_answer(job: &JobView) -> Result<Json, String> {
     let mut fields = vec![
         ("job_id".to_string(), Json::String(job.id.clone())),
         ("status".to_string(), Json::String(job.status.clone())),
