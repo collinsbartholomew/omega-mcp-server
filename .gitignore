@@ -40,3 +40,21 @@ Thumbs.db
 
 # Rust workspace (port of the Go tree; see RUST-PORT-PLAN.md)
 rust/target/
+
+# Build output and scratch that must never enter history. A per-crate target
+# directory is what a `cargo test -p <crate>` leaves behind when it runs from
+# inside the crate rather than the workspace root; `rust/rust` is the same
+# mistake one level up. Neither is source.
+rust/crates/*/target/
+rust/rust/
+# Test artifacts: a scratch database a fixture wrote, and the vendored OSS
+# source clones under .oss-src (134 MB of upstream trees, fetched not authored).
+rust/*.db
+rust/*.db-journal
+.oss-src/
+.oss-docs/
+# The same for the per-client upstream clones fetched during research.
+repos-src/
+# A compiled binary checked into the Go tree by an earlier build; the Makefile
+# rebuilds it and it must not be committed.
+omega/auto-services
