@@ -1,0 +1,187 @@
+753|A|DONE|rust/crates/omega-bridge/src/catalog,http,upstream,server.rs|no clippy #[allow] suppressions; media-mcp's 7 deps all used by real handlers
+754|A|DONE|rust/crates/omega-cmd-media-mcp/src/main,tools,backends,http,deps.rs|omega-production/mcp/jobs/continuity/config/bridge all wired to handlers
+755|A|DONE|rust/crates/omega-bridge/src/catalog.rs,http.rs,upstream.rs,server.rs|collapsible_if/trim_split_whitespace sites gone; zero #[allow] attrs in crate
+756|A|DONE|rust/crates/omega-packaging/src/build.rs:93-111,245-285|write_checksums sorts + skips dirs; test asserts 2 lines with real digests
+757|A|PARTIAL|RUST-PORT-PLAN.md §12:867-1026|§12 refreshed, but its "Still open"/"State" rows are now provably stale
+758|A|PARTIAL|rust/crates/*|no allow-attrs/trim-splits found; per-crate clippy count unverifiable without cargo
+759|A|DONE|rust/crates/omega-memory/src/lib.rs:3-7,283; omega-mcp-feedclient/src/lib.rs:107|no unused imports/dead section fns/unread fields
+760|A|DONE|rust/crates/omega-providers-registry/src/types.rs:33,52,77|the &Foo{..} deref lints are gone (newtype constructors)
+761|A|DONE|rust/crates/omega-memory/src/lib.rs (444 ln)|no stray delimiter; unused imports/dead fns/fields all removed
+762|A|DONE|rust/crates/** - 795 #[test] fns|suite translated from the Go tests (grew from the 580 baseline named here)
+763|A|DONE|rust/crates/omega-cmd-media-mcp/Cargo.toml + src/tools.rs|each of the six deps wired to a real tool handler; none dangling
+764|A|DONE|rust/crates/omega-memory/src/lib.rs|fmt-clean layout, no unused import at :8, 19 tests in-crate
+765|C|NOISE|-|session-continuation notice repeating prompt 759 verbatim
+766|D|OUT-OF-SCOPE|-|asks to inspect a second tree (@OMEGA-MCP-SERVER-RUSTPORT), not rust/crates
+767|D|OUT-OF-SCOPE|-|read-only coverage diff of the absent RUSTPORT workspace
+768|A|PARTIAL|rust/crates/*|no allow-attrs/trim-splits found; per-crate clippy count not runnable offline
+769|A|DONE|rust/crates/omega-feed/src/keypool,proxy,server,middleware.rs|full feed port: health transitions, round-robin, proxy, auth/rate/CORS
+770|A|DONE|rust/crates/*|build-and-fix-all-warnings umbrella; named lint sites verified clean
+771|A|PARTIAL|rust/crates/omega-cmd-worker/src/main.rs|"100% production ready" unmet: cmd-worker is a demo binary
+772|A|DONE|AGENTS.md rules 29-30|fleet roster already fixed (step-5/inkling small+mini) and recorded
+773|D|OUT-OF-SCOPE|-|error list names the absent second tree, not the Rust port
+774|D|OUT-OF-SCOPE|-|same
+775|D|OUT-OF-SCOPE|-|same (internal/production)
+776|D|OUT-OF-SCOPE|-|same (internal/memory)
+777|A|DONE|rust/crates/omega-cmd-media-mcp/src/tools.rs + omega-feed/src/*|media-mcp lints cleared; omega-feed ported in full
+778|A|DONE|rust/crates/omega-feed/Cargo.toml:11-20|omega-feed keeps and actually uses omega-bridge + omega-settings
+779|A|DONE|rust/crates/omega-feed/src/server.rs (1267 ln), lib.rs:19-24|server.rs with endpoints/auth/rate-limit/CORS landed and wired
+780|A|DONE|rust/crates/omega-feed/Cargo.toml|declares omega-bridge+omega-settings; the imports resolve
+781|C|NOISE|-|read-only micro-analysis already answered (placeholders located)
+782|A|DONE|rust/Cargo.toml, rust/verify-port.sh:1-13|pure-Rust workspace (ureq/rustls only HTTP dep); no conflicting deps
+783|A|DONE|rust/crates/*|`pub fn placeholder` over rust/crates -> 0 hits; all four stubs eliminated
+784|A|DONE|rust/crates/omega-cmd-auto-services/src/main.rs:40-97, cli.rs:659-661|main.rs dispatches the Go command list over omega-autosvc
+785|A|DONE|rust/crates/omega-auth,omega-middleware,omega-providers-registry/src/lib.rs|three placeholder() lines deleted; crates build from real modules
+786|A|DONE|rust/crates/omega-cmd-auto-services/src/main.rs:83-97,102-166|install/uninstall, config, DaemonSurfaces wired
+787|A|DONE|rust/parity-check.sh:7-8,63|path resolves from script dir; prints "parity harness: ... all match"
+788|A|DONE|rust/crates/omega-version/src/lib.rs:44-58, build.rs:28-40|OMEGA_VERSION read via option_env!; version gate passes
+789|A|PARTIAL|RUST-PORT-PLAN.md §12:894-926|clean-gate milestone recorded, but the doc's open-rows are stale
+790|A|DONE|rust/parity-check.sh:8|RUST_BIN defaults to $(dirname $0)/target/debug/auto-services, env-overridable
+791|A|DONE|rust/parity-check.sh:8|the two-line fix landed
+792|A|DONE|rust/crates/omega-version/src/lib.rs:44-58|option_env! OMEGA_VERSION/COMMIT/BUILD_DATE with devel/unknown defaults
+793|A|DONE|rust/crates/omega-version/src/lib.rs:52-58|option_env first, then the stamped build identity
+794|A|DONE|rust/crates/omega-version/src/lib.rs:107-116, omega-cmd-auto-services/src/cli.rs:627|string()="<ver> (<commit>, <date>)" + platform() = Go's real cli.go:44 shape
+795|A|DONE|rust/crates/omega-version/src/lib.rs:52-58,107-116|same identity resolution and Go-format printing
+796|C|NOISE|-|read-only summary request, superseded by later prompts
+797|C|NOISE|-|resume notice, no new instruction
+798|A|DONE|rust/crates/omega-version/build.rs|build.rs stamps OMEGA_* so a plain cargo build carries the release identity
+799|A|DONE|rust/crates/omega-version/build.rs:28-40|git describe/rev-parse/date with fallbacks + cargo:rerun-if-changed
+800|A|DONE|rust/crates/omega-version/build.rs:28-40|same deliverable landed
+801|C|NOISE|-|resume notice, no new instruction
+802|C|NOISE|-|run-and-report request, no new instruction
+803|A|DONE|rust/crates/omega-version/build.rs|file exists and stamps all three variables
+804|A|DONE|rust/crates/omega-version/build.rs:28-40|the 8-step spec implemented (describe/rev-parse/date, each guarded)
+805|A|DONE|rust/crates/omega-version/build.rs|same
+806|A|DONE|rust/crates/omega-version/build.rs|the single-file deliverable landed
+807|A|DONE|rust/crates/omega-version/build.rs:28-40|8 steps literal; uses --abbrev=0 (commit-suffix release-stamp rationale documented)
+808|A|DONE|rust/crates/omega-version/build.rs|same
+809|A|DONE|rust/crates/omega-version/build.rs:28-40|file exists; rerun-if-changed present
+810|A|DONE|rust/crates/omega-version/build.rs|exists; the touch/rebuild path is covered by rerun-if-changed
+811|A|DONE|rust/crates/omega-version/build.rs|full stamp with fallbacks landed
+812|A|DONE|rust/crates/omega-version/build.rs|same
+813|C|NOISE|-|resume notice, no new instruction
+814|C|NOISE|-|resume notice, no new instruction
+815|C|NOISE|-|resume notice, no new instruction
+816|A|DONE|rust/crates/omega-version/build.rs + src/lib.rs|one-file build.rs landed; lib.rs already read option_env!
+817|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs (1651 ln)|path/show/--raw/validate/init/get/set/unset/reset-defaults all ported
+818|A|PARTIAL|rust/crates/omega-installer/src/lib.rs:56-66,134,204|go_file_mode_string at both sites; the 10 golden cases have no test
+819|C|NOISE|-|session-continuation notice
+820|A|DONE|rust/parity-check.sh:48-49|config-show lines carry `|| true`, so a Rust exit no longer kills the script
+821|C|NOISE|-|session-continuation notice (config port step 1, already delivered)
+822|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:99-152|show/--raw/path/validate wired; usage path exits 2
+823|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:154-240|get/init/reset-defaults + --force parsing landed
+824|A|DONE|rust/crates/omega-version/src/tests.rs:24-70|default-identity test constructs defaults instead of reading the stamped env
+825|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:189-240|set/unset over the overlay machinery landed
+826|A|PARTIAL|rust/crates/omega-settings/src/decode.rs:81-106|Go UnmarshalTypeError wording implemented (both shapes) but decode.rs has 0 tests
+827|C|NOISE|-|resume notice after a provider limit, no new instruction
+828|A|DONE|rust/crates/omega-settings/src/settings.rs:731-742|vec_field emits Json::Null for an empty list (Go nil-slice parity)
+829|C|NOISE|-|session-continuation notice about a git restore
+830|A|DONE|rust/crates/omega-installer/src/lib.rs:134,204; parity-check.sh:48-49|mode rendering at both sites + the `|| true` harness fix present
+831|A|DONE|rust/crates/omega-installer/src/lib.rs, omega-version/src/tests.rs|all three recreated fixes present
+832|A|PARTIAL|RUST-PORT-PLAN.md §12:867-1096|refreshed with the 17:45 parity state, but open/State rows are stale
+833|A|PARTIAL|RUST-PORT-PLAN.md §12:1027-1041|same refresh landed; stale rows remain
+834|A|PARTIAL|RUST-PORT-PLAN.md §12|same
+835|A|PARTIAL|RUST-PORT-PLAN.md §12|same
+836|B|DEFERRED|AGENTS.md rule 34|"deploy and update the server" deferred until the port is proven
+837|B|DEFERRED|AGENTS.md rule 34|"make it default" = replacing the running service. deferred
+838|C|NOISE|-|manual edit of the operator's own codex config, not a Rust-port behaviour
+839|A|DONE|rust/crates/omega-autosvc/src/service.rs (3818 ln), lib.rs:60|service.go ported; DaemonService wired in lib.rs and main.rs
+840|D|OUT-OF-SCOPE|-|terminal paste from an unrelated Codex session; not about the port
+841|A|DONE|rust/crates/omega-bridge/src/server.rs:1435-1455|per-(account,model) bench; the whole-pool outage is fixed
+842|A|DONE|rust/crates/omega-bridge/src/server.rs:116-167|bench scoped to the pair; one model no longer benches the account
+843|A|DONE|rust/crates/omega-bridge/src/server.rs:1415-1455|per-pair bench for every family, 15 s stand-down, rotation continues
+844|A|DONE|rust/crates/omega-autosvc/src/service.rs + lib.rs:60, main.rs:90-100|service.rs registered and wired through DaemonSurfaces
+845|A|DONE|rust/crates/omega-bridge/src/server.rs:1242-1320,1435-1453|per-(account,model) bench in all three surfaces, 15 s default cooldown
+846|C|NOISE|-|session-continuation notice repeating prompt 844
+847|C|NOISE|-|resume notice for the bench fix already implemented
+848|C|NOISE|-|resume notice for the bench fix already implemented
+849|A|DONE|rust/crates/omega-autosvc/src/service.rs, lib.rs:60|service.go ported, DaemonService wired into main.rs
+850|C|NOISE|-|resume notice for the bench fix already implemented
+851|C|NOISE|-|session-continuation notice repeating prompt 849
+852|C|NOISE|-|"do what you can while they work"; no instruction about the port
+853|A|DONE|rust/crates/omega-bridge/src/server.rs:1477-1520|one thread per connection + catch_unwind; the model-list hang is fixed
+854|A|DONE|rust/crates/omega-bridge/src/server.rs:1242-1320,1435-1453|bench fix complete: pair scope, 15 s cap, three surfaces, tests
+855|A|DONE|rust/crates/omega-autosvc/src/service.rs:2243,2350,2750|the named unused vars (m/key/ids/had_prior/duration) are now consumed
+856|C|NOISE|-|session-continuation notice repeating prompt 855
+857|A|DONE|rust/crates/omega-autosvc/src/service,mediafix_store,cli.rs|gap 1 closed: probing service + media-fix wired
+858|C|NOISE|-|session-continuation notice repeating prompt 857
+859|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1566-1615|all 8 writers + shared helpers + registry, wired to main.rs
+860|A|DONE|rust/crates/omega-bridge/src/gemini.rs:1179-1195, responses_surface.rs:1589|rotation tests assert per-pair cooling (acct 1 benched, acct 2 serving)
+861|A|DONE|rust/crates/omega-autosvc/src/clients.rs (3682 ln), lib.rs:49|clients.rs complete: 8 writers + helpers + registry, compiles
+862|C|NOISE|-|disambiguation notice about another implementer's crate
+863|C|NOISE|-|resume notice, no new instruction
+864|C|NOISE|-|session-continuation notice repeating prompt 863
+865|D|OUT-OF-SCOPE|-|agent sessions dying mid-work; about Crush's runtime, not the port
+866|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1655,2212,2331,2635,3064,2017|all 8 Go writers implemented incl. Zed's conditional on ZedEnabled
+867|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1655-1750,1566-1615|WriteZedSettings implemented and registered in the writer table
+868|C|NOISE|-|session-continuation notice repeating prompt 867
+869|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1566-1615|client_writers() names only functions that exist; crate builds
+870|A|DONE|rust/crates/omega-autosvc/src/clients.rs (3682 ln)|all 8 writers + helpers + registry, wired into main.rs's writers
+871|C|NOISE|-|session-continuation notice repeating prompt 870
+872|A|DONE|rust/crates/omega-cmd-auto-services/src/main.rs:83-97,138-166|bridge runtime wired: bridge_runtime() builds omega_bridge::Server
+873|A|DONE|rust/crates/omega-bridge/src/upstream.rs:220-263 + server.rs:1270-1320|real ureq/rustls relay; Content-Type replaced, never duplicated
+874|C|NOISE|-|session-continuation notice repeating prompt 873
+875|A|DONE|rust/crates/omega-bridge/src/server.rs:1270-1274,2740-2778|forwarded headers drop the client Content-Type; exactly one is sent upstream
+876|A|DONE|rust/crates/omega-bridge/src/server.rs:1270-1274|same fix
+877|A|DONE|rust/crates/omega-bridge/src/server.rs:2740-2778|test proves exactly one content-type reaches the upstream
+878|C|NOISE|-|operator correction about a model name; no instruction about the port
+879|A|DONE|rust/crates/omega-bridge/src/server.rs:834-853,3088-3116|full served id and full provider id resolve to one entry and relay
+880|C|NOISE|-|operator stating kimi-k3.1 exists in the Go build
+881|C|NOISE|-|operator stating kimi-k3.1-pro exists in the Go build
+882|A|DONE|rust/crates/omega-bridge/src/server.rs:3088-3116,3209-3250|nested two-slash ids built verbatim; chat relays with the provider's id
+883|A|DONE|rust/crates/omega-providers-registry/src/served.rs:24-40|nested_provider/family_of keep every segment of a nested id
+884|A|DONE|rust/crates/omega-providers-registry/src/served.rs:54-90|only the full form is emitted/kept, never a collapsed last segment
+885|A|DONE|rust/crates/omega-bridge/src/catalog.rs:104-108 + server.rs:843-853|889 resolved: resolve keys on the full served id alone
+886|A|DONE|rust/crates/omega-bridge/src/server.rs:843-853|889 resolved: bare provider id now answers 404
+887|A|DONE|rust/crates/omega-bridge/src/server.rs:843-853|889 resolved: served-id-only resolution landed
+888|A|DONE|rust/crates/omega-providers-registry/src/served.rs:24-40,66-90|nested form appears only when the upstream genuinely nests
+889|A|DONE|rust/crates/omega-bridge/src/server.rs:834-853|resolve + roster_entry key on the served id alone; 2 tests; rule 13 and contract amended
+890|C|NOISE|-|session-continuation notice repeating prompt 879
+891|B|DEFERRED|AGENTS.md rule 34|"deploy it" is deferred until the port passes its acceptance gate
+892|D|OUT-OF-SCOPE|-|crush failing to load its own shell config; about Crush, not the Rust port
+893|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:1803-1817|404 lists served ids, but no closest-id ranking nor "(+N more)" cap
+894|D|OUT-OF-SCOPE|-|same crush shell-config error; about Crush, not the Rust port
+895|C|NOISE|-|work-organisation directive; AGENTS rule 29 already fixes the roster
+896|C|NOISE|-|"I reran the Go binary so you can keep working"; status note
+897|A|DONE|rust/crates/omega-autosvc/src/clients.rs:3386,3427 (tempfile) + omega-bridge loopback tests|hermetic writer tests over temp dirs; the bridge proves models over loopback
+898|B|DEFERRED|AGENTS.md rule 34|"update" (the running service) is deferred
+899|A|DONE|rust/crates/omega-settings/src/defaults.rs:296-345 + clients.rs:271-290|all writers' only_if_installed defaults false, so a fresh machine gets files
+900|C|NOISE|-|"the Go build is the one running"; status note, no instruction
+901|A|DONE|rust/crates/omega-bridge/src/server.rs:1477-1520|per-connection threads + catch_unwind; the model-list hang is fixed
+902|A|DONE|rust/crates/omega-autosvc/src/clients.rs:268-290, defaults.rs:301-339|fresh-machine write path: client_installed honours the parent directory
+903|A|DONE|rust/crates/omega-bridge/src/server.rs:488-508,1477-1520|/v1/models served from the in-memory cache; no fetch holds the accept loop
+904|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1178-1200,1341-1365|crushrc gate is enabled+only_if_installed; the write creates the file
+905|A|PARTIAL|rust/crates/* - 795 tests|whole-port sweep largely landed; several named gaps remain open
+906|A|DONE|rust/crates/omega-autosvc/src/cli,service,files,mediafix,env.rs|runtime loop, lock choreography and the real media-fix sweep are ported
+907|A|DONE|rust/crates/omega-settings/src/load,validate,overlay,decode.rs, configcmd.rs|settings path, config group and writers verified against the contracts
+908|A|DONE|rust/crates/omega-bridge/src/responses_surface,gemini,server.rs|Responses/Gemini/Messages surfaces, auth, 413/405/404 all present
+909|A|PARTIAL|rust/crates/omega-cmd-worker/src/main.rs:1-59|remaining surfaces ported; cmd-worker is still a minimal demo binary
+910|A|DONE|rust/crates/omega-production/src/ffprobe.rs:216-330, omega-autosvc/src/mediafix_store.rs|ffprobe/ffmpeg deadline+kill implemented; mediafix store over omega-database
+911|A|DONE|rust/crates/omega-updater,omega-installer,omega-packaging,omega-cmd-release-manifest/src|sign/verify wire format, apply order and the six named fixes all landed
+912|A|DONE|rust/crates/omega-settings/src/defaults.rs:207-260|HMS family carries one real catalog, no fabricated model entries
+913|A|PARTIAL|rust/crates/* - 795 tests|analysis+fix rework landed; a handful of named gaps remain
+914|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:1803-1817|404 names served ids, but no "did you mean" closest-id suggestion
+915|A|DONE|rust/crates/omega-autosvc/src/mediafix,mediafix_store,service.rs:3488-3570|real DatabaseStore SessionStore + Service::run_media_fix sweep
+916|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:952-967,1754-1775, responses_surface.rs:1017-1030|Anthropic 401 + Responses 413 fixed; Allow on /v1/messages kept (deviation)
+917|A|DONE|rust/crates/omega-installer,omega-packaging,omega-cmd-setup/src|group fallback, prerm interp, ar member slashes, formula newline, setup typo all fixed
+918|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1305-1340|models written to omega-models.sh; crushrc only carries a `source` line
+919|C|NOISE|-|session-continuation notice repeating prompt 915
+920|A|DONE|rust/crates/omega-bridge/src/server.rs:1415-1455|per-(account,model) bench; one model no longer blocks all five accounts
+921|C|NOISE|-|provider-move notice; resumes the media-fix task already complete
+922|C|NOISE|-|provider-move notice; same task, no new instruction
+923|C|NOISE|-|provider-move notice; same task, no new instruction
+924|C|NOISE|-|provider-move notice; same task, no new instruction
+925|C|NOISE|-|operator correcting the provider/model choice; nothing about the port
+926|C|NOISE|-|provider-move notice; same task, no new instruction
+927|A|DONE|TOTAL-PROMPTS.MD (8115 ln)|prompt record extracted and deduped into TOTAL-PROMPTS.MD
+928|A|PARTIAL|rust/crates/omega-provider-nvidia/src/lib.rs:82-140|MODEL_CATEGORY_MAP still hardcodes ~14 model names + model_names consts
+929|C|NOISE|-|analysis-scope directive for the prompt extraction, not the port
+930|C|NOISE|-|operator complaint about repetition; no instruction
+931|A|DONE|TOTAL-PROMPTS.MD|user messages only, deduped into the record
+932|C|NOISE|-|question about the dedup count; no instruction
+933|A|PARTIAL|RUST-PORT-PLAN.md §"2026-12-12":1027-1076|rework driven against the Rust port only; named gaps remain open
+934|C|NOISE|-|correction about the session count for the prompt extraction
+935|A|DONE|rust/crates/omega-installer/src/lib.rs:521,829-1056,1315-1600|divergences 9/10/13 fixed: ProtectKernelTunables, no PATH in sync unit, darwin+windows plans
+936|A|DONE|rust/crates/omega-bridge/src/server.rs:1477-1520,http.rs:11-22|risk 2 fixed: thread per connection, deadlines, catch_unwind, log-and-continue
+937|A|PARTIAL|rust/crates/omega-autosvc/src/clients.rs; cli.rs:717-718,535|writers ported but consolidated; recover.rs/register.rs/agents.rs absent; feed+project NOT_PORTED
+938|A|DONE|rust/crates/omega-bridge/src/catalog,gemini,responses_surface,server.rs|the surfaces that agent owned are complete and registered in lib.rs
+939|C|NOISE|-|operator asking to re-check the remaining sessions for prompt recovery

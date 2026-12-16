@@ -1,0 +1,188 @@
+377|A|PARTIAL|rust/crates/omega-cmd-setup/src/main.rs; omega-setup/src/lib.rs:88|setup exe works; embedded()=None so not one self-contained exe
+378|A|DONE|README.md; rust/BRIDGE-CONTRACT.md|root README renders on GitHub; contract docs present and current
+379|D|OUT-OF-SCOPE|-|Go internals; the Rust equivalent is omega-settings/src/platform.rs
+380|C|NOISE|-|prompt-recovery research request, already answered
+381|C|NOISE|-|session-continuation notice about the operator's own Crush session
+382|D|OUT-OF-SCOPE|-|Go internals; Rust per-OS paths done in omega-settings/src/paths.rs
+383|C|NOISE|-|prompt-recovery research request, already answered
+384|A|DONE|rust/crates/omega-bridge/src/server.rs:1371|upstream_model annotation implemented and tested
+385|D|OUT-OF-SCOPE|-|Go internals; Rust has omega-cmd-setup but no single-exe bundle
+386|D|OUT-OF-SCOPE|-|Go internals; the Rust equivalent is done
+387|C|NOISE|-|prompt-recovery research request, already answered
+388|D|OUT-OF-SCOPE|-|Go internals; Rust has omega-autosvc/src/envrefresh.rs
+389|A|DONE|AGENTS.md rule 35|never stop the running service without restarting it in the same run
+390|A|DONE|AGENTS.md rules 2,34|no unnecessary restarts; a live update only when production-proven
+391|A|DONE|rust/crates/omega-bridge/src/server.rs:1806|full served id and upstream id both resolve; bare id -> 404+served list
+392|A|DONE|rust/crates/omega-autosvc/src/mediafix.rs:2071|find_crush_dbs + strip_control_escapes repair broken sessions in place
+393|A|DONE|AGENTS.md rules 6,50|universal implementations; generic :free marker and rotation, no model branches
+394|B|DEFERRED|AGENTS.md rules 3,34|update with <5s downtime; deferred until the port passes its gate
+395|B|DEFERRED|rust/crates/omega-bridge/src/server.rs:1206|model resolution fixed; the live update step deferred by rule 34
+396|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:2571|tier gating exists but the HTTP tier lookup is not implemented; keys unverifiable
+397|A|DONE|rust/crates/omega-bridge/src/catalog.rs:104|served_id emits exactly one family prefix for every family
+398|B|DEFERRED|AGENTS.md rule 37|uncapped build + live swap; both deferred, and rule 37 caps resources
+399|C|NOISE|-|live outside-the-tool comparison request; not a Rust-port behaviour
+400|A|DONE|rust/crates/omega-bridge/src/server.rs:2526|bare/collapsed id resolves to None and answers 404 with the served list
+401|A|DONE|AGENTS.md rule 9|write repo files with the editor tools, never heredocs or scripts
+402|A|DONE|AGENTS.md rules 9,32|same write-tool rule, restated
+403|C|NOISE|-|Go-tree deep audit request; a report, not a port behaviour
+404|C|NOISE|-|live-system performance audit request
+405|C|NOISE|-|auto session-continuation notice
+406|A|PARTIAL|rust/Cargo.toml; rust/verify-port.sh|the port exists (39 crates); the prompt-by-prompt revisit was still running
+407|C|NOISE|-|request to resend a truncated report
+408|A|DONE|RUST-PORT-PLAN.md; rust/Cargo.toml|port plan and workspace skeleton delivered
+409|C|NOISE|-|desktop-parity audit request
+410|C|NOISE|-|Go-tree audit request
+411|C|NOISE|-|live-audit verification request (D1..D17)
+412|D|OUT-OF-SCOPE|-|Go bridge fix; Rust has its own error branches
+413|C|NOISE|-|prompt-coverage review of the Go repo
+414|C|NOISE|-|prompt-coverage review of the Go repo
+415|C|NOISE|-|prompt-coverage review of the Go repo
+416|C|NOISE|-|extract behavioural instructions; superseded by AGENTS.md
+417|C|NOISE|-|doc refresh request for the Go tree
+418|D|OUT-OF-SCOPE|-|Go rotation-leak fix
+419|D|OUT-OF-SCOPE|-|Go validation fix; Rust has omega-settings/src/validate.rs:480
+420|D|OUT-OF-SCOPE|-|Go mediafix fix; Rust has omega-autosvc/src/mediafix.rs
+421|D|OUT-OF-SCOPE|-|Go mediafix default fix; Rust mediafix.rs:94 already carries 268435456
+422|D|OUT-OF-SCOPE|-|Go credential fix; Rust server.rs:1110 keeps ?key= Gemini-only
+423|D|OUT-OF-SCOPE|-|Go integration test request
+424|D|OUT-OF-SCOPE|-|Go build-matrix verification request
+425|C|NOISE|-|live performance measurement request
+426|D|OUT-OF-SCOPE|-|Go release-tooling playbook doc
+427|D|OUT-OF-SCOPE|-|Go chat-validation fix
+428|C|NOISE|-|doc refresh request for the Go tree
+429|A|DONE|RUST-PORT-PLAN.md; rust/Cargo.toml|retry of 408: plan and skeleton exist
+430|C|NOISE|-|retry of the coverage review
+431|C|NOISE|-|prompt-coverage review of the Go repo
+432|C|NOISE|-|behavioural-instruction extraction; superseded by AGENTS.md
+433|C|NOISE|-|prompt-coverage review of the Go repo
+434|A|DONE|rust/crates/omega-settings/src/|M1 settings port: paths, home, defaults, validate, env, overlay, watch
+435|A|DONE|rust/crates/omega-version,omega-logging,omega-fsx,omega-fslock|M1 primitives ported
+436|C|NOISE|-|prompt-coverage review of the Go repo
+437|A|DONE|rust/crates/omega-logging/src/; omega-fsx/src/|continuation of 435; all four crates present
+438|D|OUT-OF-SCOPE|-|Go media-production defects
+439|A|DONE|rust/crates/omega-settings/src/|continuation of 434; settings crate complete
+440|D|OUT-OF-SCOPE|-|Go MCP model-scope fix
+441|D|OUT-OF-SCOPE|-|Go Anthropic SSE fix
+442|D|OUT-OF-SCOPE|-|Go Anthropic + updater fix
+443|D|OUT-OF-SCOPE|-|Go overlay test request; Rust has omega-settings/src/overlay.rs
+444|D|OUT-OF-SCOPE|-|Go CLI fixes
+445|A|DONE|rust/crates/omega-updater/src/sign,verify,apply,manifest.rs|M2 updater ported with ed25519 + HTTP apply path
+446|A|DONE|rust/crates/omega-packaging/src/deb,rpm,sha256,build.rs|M2 packaging: deb ar+gzip, rpm spec, checksums, formula
+447|A|DONE|rust/crates/omega-packaging/src/lib.rs|continuation of 446; packaging compiles and is tested
+448|A|DONE|rust/crates/omega-updater/src/apply.rs|continuation of 445; updater apply/verify complete
+449|A|DONE|rust/crates/omega-cmd-updater/src/main.rs|update is a synchronous CLI; no sleeps in any startup path
+450|A|DONE|rust/crates/omega-cmd-media-mcp/src/main.rs:167|the MCP server binds immediately; the only sleep is the idle shutdown poll
+451|C|NOISE|-|conversational status question about the port
+452|A|DONE|rust/crates/omega-packaging/src/deb.rs|continuation of 447; ar/deb, gzip+CRC32, rpm, formula, checksums done
+453|A|DONE|rust/crates/omega-updater/src/sign.rs|continuation of 448; signature format, base64, key normalisation done
+454|C|NOISE|-|"conntinue"
+455|A|DONE|rust/crates/omega-packaging/src/deb.rs:398|agreed order done: ar members, stored gzip+CRC32, rpm, checksums, CLI, tests
+456|A|DONE|rust/crates/omega-updater/src/sign.rs:105|agreed order done: base64/sha256, ed25519-dalek, manifest.rs, apply.rs, tests
+457|A|DONE|rust/crates/omega-autosvc/src/cli.rs:238|catalog built from local state before the listener binds; roster retained
+458|C|NOISE|-|operator complaint about the running tool's limit status field
+459|A|DONE|rust/crates/omega-bridge/src/server,upstream.rs|M3 bridge ported; 110 unit tests
+460|A|DONE|rust/crates/omega-autosvc/src/|M3 daemon ported: env, lock, command surface, media sweep
+461|A|DONE|AGENTS.md rule 29|fleet work-division rule recorded; the port completed by parallel implementers
+462|A|DONE|rust/crates/omega-database,omega-storage|SQLite b-tree/varints + local object storage ported
+463|A|DONE|rust/crates/omega-production,omega-continuity|assembler/mixer/exporter/ffprobe/store + continuity trait seam
+464|A|DONE|rust/crates/omega-jobs,omega-quality,omega-circuit,omega-health|orchestrator state machine, controller, breaker, health registry
+465|A|DONE|rust/crates/omega-memory,omega-feed,omega-mcp-feedclient|ledger, key pool rotation, feed proxy and client ported
+466|A|DONE|rust/crates/omega-providers-registry,omega-providers-adapters|served-id normalisation, family resolution, adapter trait
+467|A|DONE|rust/crates/omega-auth,omega-middleware,omega-config,omega-runtime|constant-time compare, cors/logger/timeout, memory limit
+468|A|PARTIAL|rust/crates/omega-installer,omega-setup,omega-cmd-setup|plans exist; ensure_elevated is a TODO stub and setup embeds nothing
+469|A|DONE|rust/crates/omega-mcp/src/; omega-cmd-media-mcp/src/|jsonrpc, stdio, sanitizers and the media-mcp binary all ported
+470|A|DONE|rust/crates/omega-cmd-auto-services/src/main.rs|thin binary wired to autosvc::cli::main with the bridge runtime
+471|A|DONE|rust/crates/omega-mcp/src/jsonrpc,server,sanitize.rs|JSON-RPC 2.0 types, hand-written parser/writer and stdio transport
+472|A|DONE|rust/crates/omega-installer/src/lib.rs:595|installer scope honoured: linux/darwin/windows plan modules exist
+473|C|NOISE|-|Crush's own session error, not the Rust port
+474|C|NOISE|-|Crush session DB repair request
+475|C|NOISE|-|Crush bad-request error, not the Rust port
+476|C|NOISE|-|names a Crush session
+477|C|NOISE|-|names a Crush session
+478|A|DONE|rust/crates/omega-bridge/src/sanitize.rs:19|tool-call argument sanitizer restored and wired at server.rs:1203
+479|C|NOISE|-|request for a post-mortem report
+480|D|OUT-OF-SCOPE|-|instruction to avoid touching the Go daemon project; not a Rust-port behaviour
+481|C|NOISE|-|operator's own account of a Crush session corruption
+482|C|NOISE|-|python fix of a Crush session row on the operator's machine
+483|A|DONE|AGENTS.md rule 29|every task goes to an agent; the operator's assistant never carries one alone
+484|A|DONE|rust/crates/omega-memory,omega-feed,omega-mcp-feedclient|PROGRESS ledger, append format and compaction ported
+485|A|DONE|rust/crates/omega-production/src/|assembly, mixer, exporter, ffprobe wrapper, process management, store trait
+486|A|DONE|rust/crates/omega-mcp/src/sanitize.rs|the sanitizer is the priority and is complete, with tests
+487|A|DONE|rust/crates/omega-jobs/src/lib.rs:19|SQL transcribed behind JobStore doc comments + InMemoryOrchestrator state machine
+488|A|DONE|rust/crates/omega-setup,omega-cmd-setup,omega-cmd-verify-endpoints,omega-cmd-api,omega-cmd-worker|setup + CLI binaries ported
+489|A|DONE|AGENTS.md rule 29|roster narrowed then superseded by prompt 535's fixed roster
+490|A|DONE|rust/crates/omega-database,omega-storage|pure-Rust SQLite reader (no rusqlite) + storage backend
+491|A|PARTIAL|rust/crates/omega-provider-nvidia/src/lib.rs:273|adapters ported; nvidia generate() returns a placeholder result
+492|A|DONE|rust/crates/omega-auth/src/credentials,env.rs|constant-time compare, candidate credentials, per-family key discovery
+493|A|DONE|rust/crates/omega-metrics,omega-health|hand-written Prometheus exposition + health registry
+494|A|DONE|rust/crates/omega-config,omega-runtime,omega-providers-registry|config load, memory limit, registry normalisation finished
+495|A|DONE|AGENTS.md rule 31|always use the environment's tools to avoid write conflicts
+496|A|DONE|AGENTS.md rule 31|write tools only; re-read a file before every edit
+497|C|NOISE|-|"it happened again so re run the command"
+498|C|NOISE|-|request for a generalised report on an issue
+499|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:1467|no sleep before bind; the slowness reported was the Go service, not the port
+500|C|NOISE|-|session-continuation instruction to resume agents
+501|A|DONE|rust/crates/omega-mcp/src/; omega-cmd-media-mcp/src/|resume of 469: MCP layer and media-mcp complete
+502|A|DONE|rust/crates/omega-jobs,omega-quality|resume of 464: orchestrator and controller complete
+503|A|DONE|rust/crates/omega-memory,omega-feed,omega-mcp-feedclient|resume of 465: all three layers complete
+504|A|DONE|rust/crates/omega-setup,omega-cmd-*|resume of 488: setup and CLI binaries complete
+505|A|DONE|rust/crates/omega-production/src/|resume of 485: production crate complete
+506|A|DONE|rust/crates/omega-config,omega-runtime,omega-providers-registry|resume of 494: all three complete
+507|A|PARTIAL|rust/crates/omega-provider-nvidia/src/lib.rs:273|resume of 491: adapters done, nvidia generate() still a placeholder
+508|A|DONE|rust/crates/omega-metrics,omega-health|resume of 493: metrics exposition and health registry complete
+509|A|DONE|rust/crates/omega-auth,omega-middleware|resume of 492: auth and middleware complete
+510|A|DONE|rust/crates/omega-database,omega-storage|resume of 490: SQLite reader and storage complete
+511|C|NOISE|-|session-continuation instruction to restart agents
+512|A|DONE|AGENTS.md rule 34|no restart or update until the Rust version is complete and production-ready
+513|A|DONE|rust/crates/omega-memory,omega-feed,omega-mcp-feedclient|resume of 503
+514|A|DONE|rust/crates/omega-mcp/src/sanitize.rs|resume of 501; the sanitizer priority is met
+515|A|DONE|rust/crates/omega-setup,omega-cmd-setup,omega-cmd-api,omega-cmd-worker|resume of 504
+516|A|DONE|rust/crates/omega-jobs,omega-quality|resume of 502
+517|A|DONE|rust/crates/omega-production/src/|resume of 505
+518|A|DONE|rust/crates/omega-config,omega-runtime,omega-providers-registry|resume of 506
+519|A|PARTIAL|rust/crates/omega-provider-nvidia/src/lib.rs:273|resume of 507; generate() placeholder remains
+520|A|DONE|rust/crates/omega-metrics,omega-health|resume of 508
+521|A|DONE|rust/crates/omega-auth,omega-middleware|resume of 509
+522|A|DONE|rust/crates/omega-database,omega-storage|resume of 510
+523|C|NOISE|-|auto session-continuation notice repeating 522
+524|C|NOISE|-|auto session-continuation notice repeating 521
+525|A|DONE|rust/crates/omega-middleware/src/cors.rs:126|204 preflight via StatusCode::NoContent; logger/timeout bounds fixed
+526|A|DONE|rust/crates/omega-production/src/|assembler, mixer, exporter, ffprobe JSON, deadline+kill, store trait
+527|A|PARTIAL|rust/crates/omega-autosvc/src/env.rs|env + lock + command surface done; feed and project return NOT_PORTED
+528|A|DONE|rust/crates/omega-database/src/format.rs|b-tree leaf/interior, record values and varints ported with round-trip tests
+529|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:714|same gap as 527: feed and project are not ported
+530|A|DONE|rust/crates/omega-production/src/assembly,ffprobe,lib.rs|all three workspace-breaking errors resolved
+531|A|DONE|rust/crates/omega-production/src/ffprobe.rs:259|deadline+kill, mixer ducking constants and store trait all present
+532|A|DONE|rust/crates/omega-production/src/ffprobe.rs:223|run_capture is the single definition; parse_loudnorm implemented
+533|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:714|feed and project commands still report NOT_PORTED
+534|A|DONE|rust/crates/omega-production/src/assembly,store.rs|run_capture import restored; store type mismatch repaired
+535|A|DONE|AGENTS.md rules 29,30|strict work-division instruction recorded verbatim in AGENTS.md
+536|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:714|autosvc scope nearly done; feed and project remain NOT_PORTED
+537|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:714|stub audit done in part: 7 real stubs remain (see findings)
+538|A|DONE|rust/crates/omega-production/src/assembly.rs:125|DUCK_THRESHOLD 0.05, sidechain graph, store trait, ffmpeg end-to-end
+539|A|PARTIAL|rust/verify-port.sh:29|clippy gate exists; not verifiable in a read-only audit
+540|A|DONE|rust/crates/omega-settings/src/validate.rs:480|48 tests incl. allow_anonymous+token contradiction, overlay, per-OS paths
+541|A|DONE|rust/crates/omega-bridge/src/server.rs:2081|110 tests incl. 405+Allow, roster 503, closest-served 404, Gemini ?key=
+542|A|DONE|rust/crates/omega-updater/src/sign.rs|42 tests + tests/wire.rs; tamper cases, key-id derivation, https/loopback rules
+543|A|DONE|rust/crates/omega-packaging/src/deb.rs:892|ar readback with system tools, member names/order, modes, scripts, formula
+544|C|NOISE|-|per-crate coverage measurement request; a report, not a port behaviour
+545|A|PARTIAL|rust/parity-check.sh:24|version and config show work; install --system is rejected by installcmd.rs
+546|A|PARTIAL|RUST-PORT-PLAN.md:867|§12 claims parity green and zero placeholders; both are false today
+547|D|OUT-OF-SCOPE|-|Go vet/fmt sweep request
+548|C|NOISE|-|read-only Go vet/fmt/test analysis request
+549|C|NOISE|-|read-only drift analysis request
+550|C|NOISE|-|read-only backlog cross-check request
+551|C|NOISE|-|read-only conformance analysis request
+552|C|NOISE|-|read-only production-risk analysis request
+553|C|NOISE|-|read-only doc-drift analysis request
+554|A|PARTIAL|rust/crates/omega-installer/src/lib.rs:1594|no-stubs rule; 7 real stubs remain (see findings)
+555|A|PARTIAL|rust/crates/omega-autosvc/src/installcmd.rs:81|--system is not accepted, so the parity gate's system scope fails
+556|A|PARTIAL|rust/crates/omega-installer/src/lib.rs:1594|stub sweep: ensure_elevated, embedded(), feed, project, nvidia generate()
+557|A|DONE|rust/crates/omega-cmd-media-mcp/src/main.rs:70|stdio + HTTP transports, handshake, tool registry, sanitising send path
+558|A|DONE|rust/crates/omega-updater/src/http.rs,apply.rs,verify.rs|ureq TLS client added; download/verify/atomic-replace paths complete
+559|D|OUT-OF-SCOPE|-|Go stub sweep request
+560|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:714|full surface except feed and project, which return NOT_PORTED
+561|A|DONE|rust/crates/omega-bridge/src/server.rs:970|Responses + Gemini routes, exact 404 list, 413 cap, upstream relay
+562|A|PARTIAL|rust/crates/omega-installer/src/lib.rs:521|units and built_by fixed; no test asserts the darwin/windows invariants
+563|A|DONE|rust/crates/omega-production/src/ffprobe.rs:223|piped spawn, drain threads, deadline watchdog kill, captured stdout
+564|A|DONE|rust/crates/omega-bridge/src/server.rs:1480|per-connection threads, catch_unwind, read timeout, poison-safe locks, accept continues

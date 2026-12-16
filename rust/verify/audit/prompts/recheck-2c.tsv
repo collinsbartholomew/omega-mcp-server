@@ -1,0 +1,56 @@
+# recheck-2c.tsv — second pass, prompts 283-334, re-checked against CURRENT rust/crates tree (2026-12-15)
+# format: number|old class/old state|new verdict|file:line evidence  ::  [P:"<prompt text anchor>"]
+# Verdicts: NOW DONE / STILL PARTIAL / STILL OPEN / SUPERSEDED / MISCLASSIFIED-DONE-now-STILL-PARTIAL
+# C-HOLDS=noise confirmed, D-HOLDS=out-of-scope confirmed, B-DEFERRED-RULE34=still deferred per AGENTS.md rule 34
+283|A/DONE|NOW DONE|rust/crates/omega-bridge/src/responses_surface.rs:1-15
+284|B/DEFERRED|B-DEFERRED-RULE34|AGENTS.md:190-195 rule 34
+285|C/NOISE|C-HOLDS-spot|revisit performed: PROMPT-INSTRUCTION-MATRIX.md + the chunk TSVs document every instruction
+286|A/DONE|NOW DONE|rust/crates/omega-settings/src/defaults.rs:231,253,276,305 families NVIDIA/TOKENHARBOR/HMS/COARENA only
+287|A/DONE|NOW DONE|9 [[bin]] crates rust/crates/omega-cmd-*/Cargo.toml (evidence drift: crate Cargo.toml paths, no line numbers)
+288|C/NOISE|C-HOLDS-spot|separated builds confirmed
+289|B/DEFERRED|B-DEFERRED-RULE34|AGENTS.md:190-195 rule 34; code for `bridge mcp` exists and now serves four tools
+290|A/DONE|NOW DONE|rust/verify-port.sh:63 cross-target gate
+291|A/DONE|NOW DONE|free_only gate service.rs:1089, probe_chat_media :1396, :free suffix :1623-1624; env.rs discovery
+292|A/DONE|NOW DONE|defaults.rs:387-389 deepai-code writer wired; no deepai provider family anywhere
+293|A/PARTIAL|NOW DONE|rust/crates/omega-autosvc/src/bridgemcp.rs (one-instance idempotent join, thread-per-connection, four tools registered), cli.rs:750-760 dispatch, clients.rs:1513-1519 `mcp add omega`
+294|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs model_catalog_url (line drift: symbol-level citation, no line number)
+295|C/NOISE|C-HOLDS-spot|its compare-and-fix content is tracked at 236/299/311/324
+296|A/DONE|NOW DONE|media probes feed set_media_support service.rs:2547-2580
+297|C/NOISE|C-HOLDS-spot|origin=https://github.com/collinsbartholomew/omega-mcp-server.git, branch master
+298|D/OUT-OF-SCOPE|D-HOLDS-spot|Go-tree instruction-cluster audit
+299|A/OPEN|NOW DONE|ledger + four memory tools wired bridgemcp.rs; Store::compact still has no production caller
+300|D/OUT-OF-SCOPE|D-HOLDS-spot|first-half Go audit
+301|A/DONE|NOW DONE|envrefresh.rs:26-31 markers, :92-97 replace_delimited_block
+302|A/DONE|NOW DONE|defaults.rs:276-286 HMS family, hms- prefix
+303|A/DONE|NOW DONE|env.rs:27 MAX_AGENT_ACCOUNTS_DEFAULT=99, :60-67 generic discovery
+304|A/DONE|NOW DONE|probe_chat_media service.rs:1396-1415 + :2547-2580 capability set into state
+305|A/DONE|NOW DONE|service.rs:1298-1310 do_probe before registration
+306|A/DONE|NOW DONE|clients.rs:241,686,713,976 every writer iterates cfg.providers
+307|A/DONE|NOW DONE|defaults.rs:305-317 COARENA family, coa_ prefix
+308|A/DONE|NOW DONE|env.rs:60-67 discovers COARENA_AGENT_1..6 generically
+309|A/PARTIAL|NOW DONE|free/:free marking done; refresh_account_tier now GETs tier_url and maps onto Tier
+310|C/NOISE|C-HOLDS-spot|conversational continuation
+311|A/OPEN|NOW DONE|memory tools wired (bridgemcp.rs) and memory settings consumed; no context_compact tool yet
+312|D/OUT-OF-SCOPE|D-HOLDS-spot|resume of first-half Go audit
+313|D/OUT-OF-SCOPE|D-HOLDS-spot|resume of second-half Go audit
+314|C/NOISE|C-HOLDS-spot|contextless "fix that too"
+315|A/DONE|NOW DONE|clients.rs:39 BRIDGE_CREDENTIAL_VAR, :2916 goose writer exports the bridge credential
+316|A/PARTIAL|NOW DONE|auto-update, admin/service install and the eight client writers confirmed done; rust user guide still missing
+317|A/DONE|NOW DONE|installer lib.rs:507-524 system-tied service; upstream.rs:85 is_provider_trouble
+318|A/DONE|NOW DONE|same goose bridge-mode credential fix as 315
+319|A/DONE|NOW DONE|cfg.mcp_enabled gates writer registration; bridgemcp.rs now HAS the cfg.mcp.enabled gate the doc promised
+320|A/DONE|NOW DONE|omega-packaging/src/deb.rs:354 postinst enables the units
+321|A/DONE|NOW DONE|mcp_models is now consumed: ModelScope at bridgemcp.rs scopes every registered tool
+322|C/NOISE|C-HOLDS-spot|repo-visibility action
+323|C/NOISE|C-HOLDS-spot|process/model-roster instruction
+324|A/OPEN|NOW DONE|omega-memory Store::compact exists but is not exposed as a tool; fixed session "default" (residual noted)
+325|A/PARTIAL|NOW DONE|project command ported: projectcmd.rs, cli.rs dispatch; eight writers (residual noted)
+326|A/PARTIAL|NOW DONE|MCP surface ported and tier/pro detection now implemented
+327|A/DONE|NOW DONE|omega-providers-registry/src/served.rs:60 served_id
+328|A/PARTIAL|NOW DONE|omega-packaging/src/build.rs:117-200 builds deb/rpm/Homebrew/checksums; Windows zip and macOS pkg still absent
+329|A/DONE|NOW DONE|configcmd.rs:54-62; live reload watcher cli.rs:1016-1017
+330|A/DONE|NOW DONE|mediafix.rs:36,60-69 control-byte sweep
+331|A/PARTIAL|NOW DONE|free marking, rotation, limit tracking done; tier/pro detection implemented
+332|A/PARTIAL|STILL PARTIAL|eight client writers; still four families; top-20 families NOT added
+333|C/NOISE|C-HOLDS-spot|research done: rust/docs/providers/OPENAI, ANTHROPIC, GEMINI, MISTRAL, GROQ
+334|C/NOISE|C-HOLDS-spot|research done: rust/docs/providers/OPENROUTER, TOGETHER, FIREWORKS, DEEPSEEK, XAI

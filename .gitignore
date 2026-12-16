@@ -58,3 +58,6 @@ repos-src/
 # A compiled binary checked into the Go tree by an earlier build; the Makefile
 # rebuilds it and it must not be committed.
 omega/auto-services
+
+# The workspace root's own target when a build runs from the repo root.
+target/

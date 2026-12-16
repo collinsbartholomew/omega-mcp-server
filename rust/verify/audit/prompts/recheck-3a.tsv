@@ -1,0 +1,98 @@
+# recheck-3a.tsv — second pass, prompts 377-470, re-checked against CURRENT rust/crates tree (2026-12-15)
+# format: number|old class/old state|new verdict|file:line evidence  ::  [P:"<prompt text anchor>"]
+# Verdicts: NOW DONE / STILL PARTIAL / STILL OPEN / SUPERSEDED / C-HOLDS / C-HOLDS-spot / D-HOLDS / D-HOLDS-spot / STILL DEFERRED
+# 43 A, 3 B, 27 C, 21 D.  Flips: 396, 406, 460 -> NOW DONE.  377/468 stay PARTIAL on one root cause.
+377|A/PARTIAL|STILL PARTIAL|omega-setup/src/lib.rs:89-92 embedded() still returns None (release embeds nothing; resolve_binary :96-110 falls back to sibling binaries; test_write_binaries_fails_without_payload :265 pins the gap); the click-to-install wiring itself is real (omega-cmd-setup/src/main.rs:21-31 ensure_elevated -> install; omega-installer/src/lib.rs:1844)
+378|A/DONE|NOW DONE|README.md (centered title, badges, install sections) + rust/BRIDGE-CONTRACT.md
+379|D/OUT-OF-SCOPE|D-HOLDS-spot|Go per-OS discovery; the Rust equivalent is live: omega-settings/src/paths.rs (env overrides CRUSH_GLOBAL_CONFIG :151, CODEX_HOME :170, CLAUDE_CONFIG_DIR :183, GOOSE_CONFIG_ROOT :210; windows branches :43,:62,:157)
+380|C/NOISE|C-HOLDS-spot|prompt-recovery audit; the recovery itself is delivered — TOTAL-PROMPTS.MD (939 deduped prompts) + rust/verify/audit/prompts/chunk-*.tsv
+381|C/NOISE|C-HOLDS|operator session-continuation notice; no port behaviour
+382|D/OUT-OF-SCOPE|D-HOLDS-spot|Go retry of 379 PART1/PART2; Rust equivalents: omega-settings/src/paths.rs + omega-autosvc/src/envrefresh.rs
+383|C/NOISE|C-HOLDS-spot|third recovery pass; product delivered (TOTAL-PROMPTS.MD, 939 prompts; this sweep audits them)
+384|A/DONE|NOW DONE|omega-bridge/src/server.rs:1927-1934 unavailable_message names account+reason+until; key rotation tested server.rs:3482; NB the first audit's cited upstream_model annotation has no counterpart in the Rust tree (grep: no hits) — the prompt's actual ask holds on these paths
+385|D/OUT-OF-SCOPE|D-HOLDS-spot|Go single-exe setup bundle; the Rust mirror carries the same partially-met one-file gap as prompt 377 (omega-setup/src/lib.rs:89-92 embedded()=None), but as a Go-tree deliverable it stays out of scope
+386|D/OUT-OF-SCOPE|D-HOLDS-spot|Go PART1/PART2 retry; Rust: omega-settings/src/paths.rs:151-210 (env overrides) + omega-autosvc/src/envrefresh.rs
+387|C/NOISE|C-HOLDS-spot|fourth recovery request; delivered — TOTAL-PROMPTS.MD (939) with the chunk-3.tsv verdicts this pass re-checks
+388|D/OUT-OF-SCOPE|D-HOLDS-spot|scope-change note (SKIP Go PART 2); the Rust port carries both halves anyway
+389|A/DONE|NOW DONE|AGENTS.md:196-200 rule 35 (never stop the running service without restarting it in the same run)
+390|A/DONE|NOW DONE|AGENTS.md:16 rule 2 (never stop unnecessarily) + :190-195 rule 34 (update only when production-proven)
+391|A/DONE|NOW DONE|unknown-model fix: omega-bridge/src/server.rs:1005 resolve answers 404 with the served-models list, route list in the 404 body (server.rs:1169-1176, tests :3976-3997); the prompt-record half delivered as TOTAL-PROMPTS.MD (939 deduped prompts)
+392|A/DONE|NOW DONE|omega-autosvc/src/mediafix.rs:2071 find_crush_dbs + :1912 strip_control_escapes, exercised at :2708
+393|A/DONE|NOW DONE|AGENTS.md:46 rule 6 (implementations universal, never model-specific) + :271 rule 50 (tools of a kind share topology)
+394|B/DEFERRED|STILL DEFERRED|AGENTS.md:190-195 rule 34 scopes every "update the service" prompt to production-readiness; the Rust daemon is build-and-test only
+395|B/DEFERRED|STILL DEFERRED|model resolution fixed (server.rs:1005 resolve; catalog.rs:114 served_id emits exactly one family prefix); the live-update step still deferred by rule 34
+396|A/PARTIAL|NOW DONE|omega-autosvc/src/service.rs:2984 lookup_account_tier GETs provider.tier_url (tier_request_url :2959; Gemini-only ?key= :2934-2952); :3220 refresh_account_tier (recheck interval, ageing after 3 failures); :2886 TierAnswer::{Answered,AnsweredWithoutTier,Unreachable} separates answered-with-no-tier from unreachable; Tier::{Pro,Free,Unknown} :1890-1902; tests :5502-5617
+397|A/DONE|NOW DONE|omega-bridge/src/catalog.rs:103-114 served_id strips a leading family prefix so it appears exactly once; tests :903-918
+398|B/DEFERRED|STILL DEFERRED|the uncapped build contradicts AGENTS.md:207-211 rule 37 (resources capped) and the live swap is deferred by rule 34
+399|C/NOISE|C-HOLDS|live outside-the-tool comparison request; no port behaviour to verify
+400|A/DONE|NOW DONE|omega-bridge/src/server.rs:1005 resolve returns None for bare/collapsed ids; 404 + served list, tests :3976-3997
+401|A/DONE|NOW DONE|AGENTS.md:62 rule 9 (write repo files with the editor tools, never heredocs or scripts)
+402|A/DONE|NOW DONE|AGENTS.md:62 rule 9, restated
+403|C/NOISE|C-HOLDS-spot|Go-tree deep audit request; delivered by the audit family
+404|C/NOISE|C-HOLDS|live-system performance audit request; a report, not a port behaviour
+405|C/NOISE|C-HOLDS|auto session-continuation notice (re-shows prompt 398)
+406|A/PARTIAL|NOW DONE|the one-by-one revisit of all 939 prompts now closes with this file: recheck-1.tsv (1-188), recheck-2a/2c/2d (189-376), recheck-3a.tsv (377-470), recheck-3b.tsv (471-564), recheck-45.tsv (565-939 actionable rows); PROMPT-INSTRUCTION-MATRIX.md rebuilt with zero UNVERIFIED ranges
+407|C/NOISE|C-HOLDS|request to resend a truncated report
+408|A/DONE|NOW DONE|RUST-PORT-PLAN.md + rust/Cargo.toml:6-47 (the 41-member workspace)
+409|C/NOISE|C-HOLDS|desktop-parity audit request; delivered as omega/docs/PARITY-AUDIT.md
+410|C/NOISE|C-HOLDS-spot|Go-tree defect audit; delivered by rust/verify/audit/
+411|C/NOISE|C-HOLDS-spot|verification of the D1..D17 live-audit list; the Rust tree now carries the fixed shapes (413 server.rs:1041-1063, invalid-body 400 :2530-2535, Gemini-only ?key= :2518-2531, message validation :1376-1380)
+412|D/OUT-OF-SCOPE|D-HOLDS-spot|Go bridge fixes D2/D10/D11/D8/D13; the Rust port answers the same shapes natively
+413|C/NOISE|C-HOLDS-spot|coverage review 1-160; delivered as omega/docs/PROMPT-COVERAGE-1.md
+414|C/NOISE|C-HOLDS|coverage review 161-320; omega/docs/PROMPT-COVERAGE-2.md
+415|C/NOISE|C-HOLDS|coverage review 321-end; omega/docs/PROMPT-COVERAGE-3.md
+416|C/NOISE|C-HOLDS-spot|behavioural-instruction extraction; superseded by AGENTS.md (rules 1-50+, the same catalogue expounded)
+417|C/NOISE|C-HOLDS|doc-refresh plan for the Go tree (DOCUMENTATION-PLAN.md was never written); moot — AGENTS.md:183-186 rules the Go binary out as a reference
+418|D/OUT-OF-SCOPE|D-HOLDS|Go rotation-leak + ReadTimeout fix; the Rust surface is a hand-rolled server whose keep-alive/idle bounds are modelled in omega-bridge/src/http.rs:192-214 and adopted at server.rs:1055
+419|D/OUT-OF-SCOPE|D-HOLDS|Go allow_anonymous-contradiction + warmup spend accounting; the Rust equivalent holds: omega-settings/src/validate.rs:512-525 rejects the contradictory combination
+420|D/OUT-OF-SCOPE|D-HOLDS|Go mediafix context fix; the Rust sweep runs under its own deadline/budget with the 2000-row cap
+421|D/OUT-OF-SCOPE|D-HOLDS|Go max_db_bytes default fix; Rust mediafix already carries a real 256 MiB default
+422|D/OUT-OF-SCOPE|D-HOLDS-spot|Go ?key= Gemini-only + silent-substitution warning; the Rust port implements the narrowed credential rule directly: server.rs:2518-2531
+423|D/OUT-OF-SCOPE|D-HOLDS-spot|Go lock integration test; the Rust equivalent suite is omega-autosvc/tests/client_config_fixtures plus in-crate lock tests (files.rs, 10 tests incl. jitter :155-177)
+424|D/OUT-OF-SCOPE|D-HOLDS-spot|Go build-matrix verification; the Rust gate is rust/verify-port.sh
+425|C/NOISE|C-HOLDS|live performance measurement request (D9); a report, not a port behaviour
+426|D/OUT-OF-SCOPE|D-HOLDS-spot|Go release playbook doc; delivered for the release tooling as omega/docs/RELEASE-PLAYBOOK.md
+427|D/OUT-OF-SCOPE|D-HOLDS|Go prepareChat validation fix; the Rust port validates the conversation before any upstream call: server.rs:1376-1380 (tests :2540-2543)
+428|C/NOISE|C-HOLDS-spot|Go-tree doc plan retry; DOCUMENTATION-PLAN.md was never written — moot because AGENTS.md:183-186 rules the Go binary out as a reference
+429|A/DONE|NOW DONE|retry of 408: RUST-PORT-PLAN.md + rust/Cargo.toml:6-47 (41 members) exist
+430|C/NOISE|C-HOLDS|coverage-review retry (321-end); omega/docs/PROMPT-COVERAGE-3.md
+431|C/NOISE|C-HOLDS|coverage review 321-end; omega/docs/PROMPT-COVERAGE-3.md
+432|C/NOISE|C-HOLDS|behavioural-instruction extraction retry; AGENTS.md is the delivered catalogue
+433|C/NOISE|C-HOLDS|coverage review 161-320; omega/docs/PROMPT-COVERAGE-2.md
+434|A/DONE|NOW DONE|omega-settings/src/ (17 files: paths, home, load, defaults, validate, env, overlay, watch, platform, json, redact, duration, decode, settings, lib)
+435|A/DONE|NOW DONE|omega-version, omega-logging, omega-fsx, omega-fslock (rust/Cargo.toml:9-14)
+436|C/NOISE|C-HOLDS|coverage review 1-160; omega/docs/PROMPT-COVERAGE-1.md
+437|A/DONE|NOW DONE|continuation of 435; all four crates present under rust/crates/
+438|D/OUT-OF-SCOPE|D-HOLDS-spot|Go media-production defects; the Rust production layer is ported with context+deadline+kill and the one-input-per-clip concat
+439|A/DONE|NOW DONE|continuation of 434; the settings crate is complete
+440|D/OUT-OF-SCOPE|D-HOLDS|Go MCP model-scope fix; the Rust bridge scopes every registered tool — omega-autosvc/src/bridgemcp.rs:315-341 scoped/ModelScope, memory_root fallback :206
+441|D/OUT-OF-SCOPE|D-HOLDS-spot|Go Anthropic SSE fixes; the Rust /v1/messages surface answers through the OpenAI chat path with Anthropic error envelopes — the Go defect has no Rust twin
+442|D/OUT-OF-SCOPE|D-HOLDS|continuation of 441; same
+443|D/OUT-OF-SCOPE|D-HOLDS-spot|Go overlay tests + duration/size unit docs; the Rust equivalents exist: overlay.rs (10 tests), watch.rs content-stamp hashing, duration.rs
+444|D/OUT-OF-SCOPE|D-HOLDS-spot|Go operational fixes; the Rust daemon carries each: usage incl. every subcommand (cli.rs:537-560), jittered lock poll (files.rs:155-177), cfg.warnings surfaced (cli.rs:731-736)
+445|A/DONE|NOW DONE|omega-updater/src/{sign,verify,apply,manifest,http,reexec,replace,zip,platform}.rs; ed25519 via ed25519-dalek (sign.rs:22); 42 tests
+446|A/DONE|NOW DONE|omega-packaging/src/{deb,rpm,sha256,build}.rs — ar + stored-gzip writer, rpmbuild spec, checksums
+447|A/DONE|NOW DONE|continuation of 446; packaging compiles and is tested
+448|A/DONE|NOW DONE|continuation of 445; updater apply/verify complete
+449|A/DONE|NOW DONE|omega-cmd-updater has zero sleep calls in src; the update runs as one synchronous CLI dispatch
+450|A/DONE|NOW DONE|omega-cmd-media-mcp/src/main.rs:167-186 binds and serves frames with no sleep
+451|C/NOISE|C-HOLDS-spot|conversational status question; the documented answer is the recheck family + PROMPT-INSTRUCTION-MATRIX.md
+452|A/DONE|NOW DONE|continuation of 447; packaging compiles with the Go tests translated
+453|A/DONE|NOW DONE|continuation of 448; sign.rs compiles with the signature format, base64/sha256 and ed25519-dalek
+454|C/NOISE|C-HOLDS|bare continuation acknowledgement
+455|A/DONE|NOW DONE|continuation: omega-packaging ar/deb structure, stored-block gzip + CRC32 with the gzip/tar round-trip, rpm, checksums, CLI, tests
+456|A/DONE|NOW DONE|continuation: omega-updater base64/sha256 + signature format + Ed25519 + manifest + apply + tests
+457|A/DONE|NOW DONE|omega-autosvc/src/cli.rs:272-276 start_bridge builds the catalog before the listener binds; mirrored in omega-cmd-auto-services/src/main.rs:96-99 (bridge before the daemon lock, rule 36)
+458|C/NOISE|C-HOLDS-spot|operator complaint about the running tool's limit-status field; no Rust surface exposes one (grep: no limit_status in any client-visible shape), so the removal is satisfied by the port's shape
+459|A/DONE|NOW DONE|omega-bridge/src/{catalog,server,gemini,responses_surface,sanitize,upstream,http,sha256}.rs; 161 #[test] in-crate; keep-alive adopted at server.rs:1055
+460|A/DONE|NOW DONE|`agents` is now dispatched: omega-autosvc/src/agents.rs (11 hermetic tests, 2 proven to bite by reverting) + the cli.rs dispatch arm; list/--json/run with Go's exact "no persistent agents registered" sentence and refusal order; catalog state read from the running bridge's /v1/models (id, family and model fields) so the family gate and the bare-model match both hold — the first version compared a qualified id to a bare model and its own test caught that
+461|A/DONE|NOW DONE|AGENTS.md:154 rule 29 (every task goes to an agent); the port completed by parallel implementers
+462|A/DONE|NOW DONE|omega-database/src/{btree,format,migration,pager,store}.rs (pure-Rust SQLite reader, sqlite3-CLI round-trip tests) + omega-storage/src/lib.rs
+463|A/DONE|NOW DONE|omega-production + omega-continuity (assembler/mixer/exporter with deadline+kill; continuity trait seam)
+464|A/DONE|NOW DONE|omega-jobs, omega-quality, omega-circuit, omega-health + omega-cmd-api + omega-cmd-worker (a real binary)
+465|A/DONE|NOW DONE|omega-memory/src/lib.rs:146-430 (Store open/append/read/status/compact/search + redact.rs) wired at omega-autosvc/src/bridgemcp.rs:359-431 (four tools, ModelScope-scoped); omega-feed/{server,middleware,keypool,proxy}.rs; omega-mcp-feedclient. Residual: compact() has no tool-triggered caller and DEFAULT_SESSION is hardcoded "default" (bridgemcp.rs:80)
+466|A/DONE|STILL PARTIAL|MISCLASSIFIED (should be PARTIAL): the registry/adapters half is done (served-id normalisation, family resolution, error classification), but the in-scope NVIDIA adapter is still a stub — omega-provider-nvidia/src/lib.rs:247-286 generate() returns "placeholder-job-id", :326-341 get_job_status/cancel_job skip their HTTP calls, :352-373 get_result returns an empty reader, 0 tests, no HTTP client
+467|A/DONE|NOW DONE|omega-auth (constant-time compare, per-family key-resolution rules), omega-middleware, omega-metrics, omega-config + omega-runtime (apply_memory_limit)
+468|A/PARTIAL|STILL PARTIAL|the old TODO is gone — no TODO anywhere in rust/crates, and elevation is fully implemented (omega-installer/src/lib.rs:1635, :1706, :1844, tests :2173-2200, wired by omega-cmd-setup/src/main.rs:21-31) — but the second half of the gap stands: omega-setup/src/lib.rs:89-92 embedded() still returns None, so setup embeds nothing and a release bundle is not one self-contained exe
+469|A/DONE|NOW DONE|omega-mcp (jsonrpc, stdio, tool registry, sanitisation) + omega-cmd-media-mcp (instant bind, oversized-frame refusal)
+470|A/DONE|NOW DONE|omega-cmd-auto-services/src/main.rs:43-117 the thin binary (memory limit, install/uninstall/config/providers dispatch, bridge runtime injected, then cli::main)

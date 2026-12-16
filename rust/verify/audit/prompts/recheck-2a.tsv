@@ -1,0 +1,98 @@
+# recheck-2a.tsv — second pass, prompts 189-282, re-checked against CURRENT rust/crates tree (2026-12-15)
+# format: number|old class/old state|new verdict|file:line evidence  ::  [P:"<prompt text anchor>"]
+# Verdicts: NOW DONE / STILL PARTIAL / STILL OPEN / SUPERSEDED / MISCLASSIFIED-DONE-now-STILL-PARTIAL
+# C-HOLDS=noise confirmed, D-HOLDS=out-of-scope confirmed, B-DEFERRED-RULE34=still deferred per AGENTS.md rule 34
+189|C/NOISE|C-HOLDS|research-only request; no port behaviour
+190|C/NOISE|C-HOLDS|research-only request; no port behaviour
+191|C/NOISE|C-HOLDS|conversational reply
+192|C/NOISE|C-HOLDS|operator-machine observation (DeepAI Code client)
+193|C/NOISE|C-HOLDS|research follow-up; the subject it names is tracked under 239/255
+194|C/NOISE|C-HOLDS|research-only request (free-tier limits/reasoning/modalities)
+195|C/NOISE|C-HOLDS|operator-machine observation
+196|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/env.rs:96
+197|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/env.rs:75,27
+198|C/NOISE|C-HOLDS|conversational reply
+199|C/NOISE|C-HOLDS|conversational reply
+200|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/env.rs:147,167
+201|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/env.rs:96
+202|C/NOISE|C-HOLDS|conversational reply
+203|C/NOISE|C-HOLDS|conversational reply
+204|C/NOISE|C-HOLDS|operator observation; also cancels rotation work
+205|C/NOISE|C-HOLDS|operator-machine observation (which providers render)
+206|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/env.rs:96
+207|C/NOISE|C-HOLDS|conversational reply
+208|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs:1275-1284
+209|C/NOISE|C-HOLDS|conversational reply
+210|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs:1655,1665 (write_zed)
+211|C/NOISE|C-HOLDS|research-only request (Zed settings schema)
+212|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/service.rs:1119-1144
+213|C/NOISE|C-HOLDS|operator-machine observation; substance owned by 210
+214|C/NOISE|C-HOLDS|conversational reply
+215|A/DONE|NOW DONE|rust/Cargo.toml:6-51 (41 crates, std+ureq, no external runner)
+216|A/DONE|NOW DONE|rust/crates/omega-settings/src/defaults.rs:254-272
+217|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs:1566 (client_writers registry)
+218|A/DONE|NOW DONE|rust/crates/omega-fslock/src/lock_windows.rs:1-12
+219|A/DONE|NOW DONE|rust/verify-port.sh:61-67
+220|C/NOISE|C-HOLDS|conversational reply
+221|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/envrefresh.rs:234,283
+222|C/NOISE|C-HOLDS|operator-machine observation (service not running)
+223|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/configcmd.rs:53 + rust/crates/omega-settings/src/watch.rs
+224|A/DONE|NOW DONE|rust/crates/omega-settings/src/{settings,load,overlay,env,watch,redact}.rs
+225|D/OUT-OF-SCOPE|D-HOLDS|Go-tree performance audit
+226|D/OUT-OF-SCOPE|D-HOLDS|Go-tree bug audit
+227|C/NOISE|C-HOLDS-spot|the "thinking on crush" half duplicates 208
+228|C/NOISE|C-HOLDS|conversational reply
+229|A/PARTIAL|STILL PARTIAL|executables gate rust/verify-port.sh:61-67; admin install omega-installer; auto-update omega-updater; MISSING only the Windows .zip and macOS .pkg (omega-packaging/src/build.rs:117)
+230|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs:2212 (codex),:2017 (antigravity),:2331 (claude),:2635 (deepai-code)
+231|C/NOISE|C-HOLDS|web research (Hermes CLI)
+232|C/NOISE|C-HOLDS|web research (Antigravity)
+233|C/NOISE|C-HOLDS|web research (Codex CLI)
+234|C/NOISE|C-HOLDS|web research (Antigravity facts, page dump)
+235|A/PARTIAL|STILL PARTIAL|env-name uniqueness clients.rs:239; free/:free marking service.rs:1089 + server.rs:858; bridge MCP transport exists (cli.rs:757 -> bridgemcp.rs) but tier lookup is implemented now (service.rs refresh_account_tier)
+236|A/OPEN|STILL PARTIAL|ledger and four tools are wired (bridgemcp.rs registers ProgressRead/ProgressAppend/ContextStatus/MemorySearch over omega-memory; omega-autosvc declares the path dependency) and proven over a live socket; STILL MISSING the session key is hardcoded to "default" at bridgemcp.rs so a second session either overwrites the first or is invisible to progress_read, and Store::compact has no production caller so there is no context_compact tool
+237|A/DONE|NOW DONE|rust/PORT-GAP-ANALYSIS.md + the contracts and history
+238|C/NOISE|C-HOLDS|generic continue
+239|A/PARTIAL|STILL PARTIAL|limit watch service.rs:3646 (run_limit_recheck) called from cli.rs:1109; MISSING: any MCP/limits surface
+240|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/envrefresh.rs:283
+241|C/NOISE|C-HOLDS|conversational reply
+242|A/PARTIAL|STILL PARTIAL|provider flags defaults.rs:254-272; reference docs rust/docs/providers/* and rust/docs/software/*; MISSING: the user-facing narrative guide
+243|C/NOISE|C-HOLDS|conversational reply
+244|D/OUT-OF-SCOPE|D-HOLDS|deepai provider removed by design (286/292)
+245|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/configcmd.rs:53
+246|A/PARTIAL|NOW DONE|refresh_account_tier GETs provider.tier_url; maps onto Tier::Pro/Free/Unknown
+247|A/DONE|NOW DONE|rust/crates/omega-bridge/src/server.rs:1674 (bench_account),:1503,:1530; shipped default 30s at defaults.rs:200
+248|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/envrefresh.rs:111 (backup_and_write, idempotent)
+249|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs:2212 (Codex TOML),:2017 (Antigravity mcp+customModelsConfig)
+250|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/env.rs:543 (is_agent_credential_var),:96-140
+251|A/DONE|NOW DONE|rust/crates/omega-bridge/src/gemini.rs:1-15
+252|A/DONE|NOW DONE|rust/verify-port.sh:47-53
+253|A/PARTIAL|NOW DONE|rust/crates/omega-autosvc/src/bridgemcp.rs registers four memory tools over omega-memory; omega-mcp-feedclient has no consumer
+254|A/DONE|NOW DONE|rust/crates/omega-updater/src/verify.rs:40 (verify_artifact) + apply/reexec/replace modules
+255|A/PARTIAL|STILL PARTIAL|limit state tracked and shared (server.rs:1317 load_model_state); MISSING any limits surface - no /v1/limits, no MCP limits tool
+256|A/DONE|NOW DONE|rust/crates/omega-fsx/src/replace_windows.rs:1-12 + rust/verify-port.sh:61-67
+257|A/OPEN|NOW DONE|rust/crates/omega-memory/src/lib.rs is consumed: bridgemcp.rs opens the Store and registers progress_read/progress_append/context_status/memory_search
+258|A/DONE|NOW DONE|rust/crates/omega-bridge/src/server.rs:1084-1129
+259|C/NOISE|C-HOLDS|research request (other tools)
+260|D/OUT-OF-SCOPE|D-HOLDS|deepai keys; provider removed by design (286/292)
+261|C/NOISE|C-HOLDS|agent process instruction
+262|C/NOISE|C-HOLDS|deepai sequencing; superseded
+263|C/NOISE|C-HOLDS|deepai sequencing; superseded
+264|C/NOISE|C-HOLDS|data point (deepai URL); provider later removed
+265|C/NOISE|C-HOLDS|web research (deepai API page dump)
+266|A/DONE|NOW DONE|rust/crates/omega-bridge/src/server.rs:1674,1503,1530 + upstream.rs:91 (Retry-After)
+267|C/NOISE|C-HOLDS|sequencing (defer deepai); moot after removal
+268|C/NOISE|C-HOLDS|agent-dispatch instruction
+269|C/NOISE|C-HOLDS|conversational hello
+270|C/NOISE|C-HOLDS|agent-dispatch instruction
+271|A/PARTIAL|NOW DONE|OpenAI/Gemini/Anthropic/Responses surfaces served; bridge MCP transport exists and now registers four tools; BRIDGE-CONTRACT.md still has no MCP section
+272|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/clients.rs:1566 (all eight writers wired)
+273|A/PARTIAL|NOW DONE|rust/crates/omega-autosvc/src/cli.rs:727-739 (`feed` -> feedcmd.rs:60); rust/crates/omega-feed/src/server.rs:246-278
+274|A/PARTIAL|STILL PARTIAL|nine omega-cmd-* mains ported; MISSING Rust Dockerfile and Rust CI (the workflows target the Go tree only)
+275|A/DONE|NOW DONE|rust/crates/omega-autosvc/src/service.rs:2597 (probe/plan/state cycle, backoff)
+276|C/NOISE|C-HOLDS|nudge to a stuck agent
+277|C/NOISE|C-HOLDS|meta process instruction; enforcement is AGENTS rule 48 + this audit
+278|C/NOISE|C-HOLDS|web research (Crush 401 JWT)
+279|C/NOISE|C-HOLDS|web research (Codex wire_api)
+280|C/NOISE|C-HOLDS|web research (Crush auth)
+281|C/NOISE|C-HOLDS|web research (NVIDIA responses API)
+282|C/NOISE|C-HOLDS|dispatch-limit statement

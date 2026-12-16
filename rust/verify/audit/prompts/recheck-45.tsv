@@ -1,0 +1,31 @@
+565|A/DONE|NOW DONE|rust/crates/omega-fsx/src/replace_unix.rs:30-56; omega-settings/src/watch.rs:305-312
+566|A/DONE|NOW DONE|rust/crates/omega-updater/src/apply.rs:349,380; rust/crates/omega-fsx/src/tests.rs:226
+568|A/PARTIAL|STILL PARTIAL|rust/crates/omega-autosvc/src/service.rs:2965; rust/crates/omega-bridge/src/server.rs:3464; rust/crates/omega-jobs/src/lib.rs:588 - no service supervisor, no job-claim queue wired into daemon
+571|A/PARTIAL|STILL PARTIAL|rust/COVERAGE-REPORT.md:3,14 stale 2026-12-10 snapshot claiming cargo test does not build
+578|A/PARTIAL|STILL PARTIAL|service supervision P0 unported; env.rs/cli.rs/mediafix.rs/updatecmd.rs landed
+583|A/PARTIAL|STILL PARTIAL|omega-settings/src/decode.rs has 0 own tests; redact.rs 2; paths.rs 1; watch.rs:310 same-size-edit covered
+587|A/PARTIAL|STILL PARTIAL|same stale coverage snapshot
+594|C/NOISE|MISCLASSIFIED-NOW-DONE|rust/verify-port.sh:18-30 - a concrete imperative, not flow control
+629|A/PARTIAL|STILL PARTIAL|decode.rs 0 own tests; 1:1 decode test module is the missing piece
+757|A/PARTIAL|STILL PARTIAL|RUST-PORT-PLAN.md:1056-1059 (754 vs 1029 test fns); :1063-1075 stale Still-open rows
+758|A/PARTIAL|STILL PARTIAL|per-crate clippy count not runnable in read-only quota-capped audit
+768|A/PARTIAL|STILL PARTIAL|clippy count unverifiable read-only
+771|A/PARTIAL|STILL PARTIAL|rust/crates/omega-cmd-worker/src/main.rs:1-59 demo binary, mock processor, 500ms sleep, no config/DB/signals
+789|A/PARTIAL|STILL PARTIAL|RUST-PORT-PLAN.md clean-gate milestone recorded but open/State rows stale
+818|A/PARTIAL|STILL PARTIAL|omega-installer/src/lib.rs:66,134,204 go_file_mode_string wired; 10 golden cases have no test (9 tests, none for mode string)
+826|A/PARTIAL|STILL PARTIAL|omega-settings/src/decode.rs:100-103 both UnmarshalTypeError shapes; no test pins the wording
+832|A/PARTIAL|STILL PARTIAL|RUST-PORT-PLAN.md per-crate config rows and 2026-12-12 State/Still-open rows stale
+833|A/PARTIAL|STILL PARTIAL|same stale rows
+834|A/PARTIAL|STILL PARTIAL|same stale rows
+835|A/PARTIAL|STILL PARTIAL|same stale rows
+836|B/DEFERRED|STILL DEFERRED|AGENTS.md:189-193 rule 34; readiness fails (cmd-worker demo, installer elevation TODO)
+837|B/DEFERRED|STILL DEFERRED|AGENTS.md:189-193; make-it-default = replacing live service
+891|B/DEFERRED|STILL DEFERRED|AGENTS.md:189-193
+898|B/DEFERRED|STILL DEFERRED|AGENTS.md:189-193
+905|A/PARTIAL|STILL PARTIAL|cmd-worker demo; installer ensure_elevated TODO lib.rs:1594; bridge tunables BridgeTunables::default() at main.rs:173
+909|A/PARTIAL|STILL PARTIAL|rust/crates/omega-cmd-worker/src/main.rs:1-59 still the minimal demo binary
+913|A/PARTIAL|STILL PARTIAL|RUST-PORT-PLAN.md:1027-1075 named gaps remain
+917|A/DONE|NOW DONE|omega-packaging/src/deb.rs:1014; omega-cmd-setup/src/main.rs:50; installer lib.rs:521,558
+928|A/PARTIAL|STILL PARTIAL|rust/crates/omega-provider-nvidia/src/lib.rs:82-140 MODEL_CATEGORY_MAP ~14 names; :180-192 model_names consts
+933|A/PARTIAL|STILL PARTIAL|RUST-PORT-PLAN.md:1027-1075 named gaps remain
+937|A/PARTIAL|STILL PARTIAL|clients.rs 8 writers; register.rs landed; feedcmd.rs/projectcmd.rs exist; recover.rs and agents.rs still absent

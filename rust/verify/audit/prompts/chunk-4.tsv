@@ -1,0 +1,188 @@
+565|A|DONE|rust/crates/omega-fsx/src/replace_unix.rs:37|fsync+rename+parent-dir-fsync landed; watcher stamp+stop slice in omega-settings/src/watch.rs
+566|A|DONE|rust/crates/omega-updater/src/apply.rs:349,380|apply uses omega_fsx::replace; kill-before-rename test in omega-fsx/src/tests.rs
+567|C|NOISE|-|session-continuation notice for a past Go-doc drift analysis; no Rust-port behaviour
+568|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:987,1299|model discovery/probe done; no service supervisor; SQL job claim queue absent
+569|A|DONE|rust/crates/omega-cmd-media-mcp/src/tools.rs:176|7 tools implemented; assemble/loudnorm/ducking/in-out deadlines all present
+570|A|DONE|rust/verify-port.sh; rust/parity-check.sh:29|gates run fmt/clippy/build/test/contracts; harness fails on a stub binary
+571|A|PARTIAL|rust/COVERAGE-REPORT.md|report exists but is the 2026-12-10 snapshot claiming cargo test does not build
+572|A|DONE|rust/crates/omega-autosvc/Cargo.toml|all six crates' deps wired to use sites (ureq/serde_yaml/sha2/tar/anyhow)
+573|D|OUT-OF-SCOPE|-|Go-tree doc drift (DeepAI claim, line citations); the Go tree is not the reference
+574|A|DONE|RUST-PORT-PLAN.md:3,67,847|plan corrected to 40 members, §11 marked historical, §12 status+deviations
+575|A|DONE|AGENTS.md:30-47|rule 4 PREFIX=$HOME/.local and rule 5 per-platform enforcers both applied
+576|A|PARTIAL|rust/verify-port.sh|script exists; the five-gate run itself not verifiable in a read-only audit
+577|C|NOISE|-|"continue and resume the agents" - pure flow control
+578|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs,env.rs,mediafix.rs,updatecmd.rs|env/mediafix/updatecmd landed; service supervisor P0 still open
+579|A|DONE|rust/crates/omega-production/src/ffprobe.rs:223|run_capture drains pipes, honours ctx, kills on deadline; kill test at :757
+580|A|DONE|rust/crates/*/Cargo.toml|no unused deps in the six named crates, no silenced warnings found
+581|A|DONE|rust/crates/omega-mcp-feedclient/src/lib.rs:63|ureq+serde transport landed; 6 tests; retry on transport/5xx only
+582|A|DONE|rust/crates/omega-packaging/src/build.rs:245|checksums test real; ProtectKernelTunables fixed; 4 plans present
+583|A|PARTIAL|rust/crates/omega-settings/src/decode.rs|decode.rs carries 0 own tests; redact 2, paths 1 vs the 1:1 ask
+584|A|DONE|RUST-PORT-PLAN.md:3,847|40 members, sign.rs error claim removed, deviations keep KAT reasons
+585|D|OUT-OF-SCOPE|-|go vet/gofmt/staticcheck sweep over the Go tree
+586|A|DONE|rust/crates/omega-updater/src/apply.rs,verify.rs,http.rs|apply/verify HTTP paths real over ureq; replace is the durable fsx one
+587|A|PARTIAL|rust/COVERAGE-REPORT.md|snapshot dated 2026-12-10; needs re-measure against the current test counts
+588|A|DONE|rust/crates/omega-bridge/src/server.rs:1100|110 bridge tests; /v1/responses+/v1beta+, 413, Allow, roster, ureq upstream
+589|A|DONE|rust/verify-port.sh|fmt/clippy/build/test/contract gates, non-zero on first failure
+590|A|DONE|rust/crates/omega-autosvc/src/env.rs|env.rs landed with tests; cli/mediafix/updatecmd also present
+591|A|DONE|AGENTS.md:30-47|both AGENTS.md corrections applied
+592|A|DONE|rust/crates/omega-providers-adapters/Cargo.toml:13|serde_json no longer pins default-features=false without std
+593|A|DONE|rust/crates/omega-production/src/lib.rs|E0432/E0061/E0308 gone: mediaspec + private_directory resolve
+594|C|NOISE|-|"execute this bash command and paste the output" - operational nudge
+595|C|NOISE|-|"how many go files are in this project" - a past factual question
+596|A|DONE|rust/crates/omega-autosvc/src/env.rs,cli.rs,mediafix.rs,updatecmd.rs|all named autosvc files present; installcmd writeln fixed too
+597|C|NOISE|-|"check which ones are ported to rust" - read-only analysis answered before
+598|C|NOISE|-|read-only Go-to-Rust storage coverage analysis, already delivered
+599|C|NOISE|-|read-only port-coverage audit, already delivered
+600|C|NOISE|-|read-only Rust-to-Go mapping request, already delivered
+601|C|NOISE|-|read-only autosvc coverage analysis, already delivered
+602|C|NOISE|-|read-only test/build-evidence audit, already delivered
+603|C|NOISE|-|read-only API/bridge/auth coverage analysis, already delivered
+604|C|NOISE|-|"run this command and paste the output" - operational nudge
+605|C|NOISE|-|"hello, are you still with me?" - conversational
+606|A|DONE|rust/verify-port.sh|five gates, one-line status each, non-zero on first failure, summary line
+607|A|DONE|rust/crates/omega-production/src/ffprobe.rs:223|omega-production compiles; run_capture honours ctx and kills
+608|C|NOISE|-|fleet-orchestration request: split Go files across 4 models
+609|A|DONE|rust/crates/omega-installer/src/lib.rs:1044,1315,1165,1510|all four platform plans implemented
+610|A|DONE|rust/crates/omega-installer/src/lib.rs:1044-1510|darwin plists + Windows sc.exe/registry/omega-sync.cmd wrapper
+611|A|DONE|rust/verify-port.sh|script written with five gates, exits non-zero, summary line
+612|A|DONE|rust/crates/omega-installer/src/lib.rs:1165,1510|darwin + windows uninstall plans implemented
+613|C|NOISE|-|operator's fleet-roster instruction, not a Rust-port behaviour
+614|A|DONE|rust/crates/omega-packaging/src/build.rs|E0753 outer doc comment fixed; checksums test green
+615|A|DONE|rust/crates/omega-production/src/lib.rs,mediaspec.rs|E0753/E0432/E0425 fixed: mediaspec module + private_directory exist
+616|A|DONE|rust/crates/omega-bridge/src/server.rs:1100|Go bridge suite + conformance fixes landed; 110 bridge tests
+617|C|NOISE|-|"remember i said pure rust ... deploy the agents" - pure fleet chit-chat
+618|D|OUT-OF-SCOPE|-|targets the non-existent -RUSTPORT tree; omega-cmd-* + omega-auth exist
+619|D|OUT-OF-SCOPE|-|targets -RUSTPORT; circuit/config/continuity/database/feed/fslock exist
+620|D|OUT-OF-SCOPE|-|targets -RUSTPORT; mediafix/probe/service/replace live in omega-autosvc
+621|D|OUT-OF-SCOPE|-|targets -RUSTPORT; clients/cli/config/env/files/keyfile all ported
+622|D|OUT-OF-SCOPE|-|targets -RUSTPORT; autosvc token/status/updatecmd + all 7 bridge files ported
+623|D|OUT-OF-SCOPE|-|targets -RUSTPORT; elevate_windows is the one TODO left in that crate
+624|D|OUT-OF-SCOPE|-|targets -RUSTPORT; registry/quality/10 settings files all ported
+625|D|OUT-OF-SCOPE|-|targets -RUSTPORT; mcp memory_tools + model_feed_client unported
+626|D|OUT-OF-SCOPE|-|targets -RUSTPORT; middleware/runtime/packaging/production/providers ported
+627|D|OUT-OF-SCOPE|-|targets -RUSTPORT; validate/watch/setup/storage/updater files ported
+628|A|DONE|rust/crates/omega-installer/src/lib.rs:1044,1315,1165,1510|the four E0425 plans now defined
+629|A|PARTIAL|rust/crates/omega-settings/src/decode.rs|decode tests live in load.rs; validate 3/home 5/overlay 8/watcher 6
+630|A|DONE|rust/crates/omega-autosvc/src/cli.rs|env.rs 11/11; warnings cleared; cli run loop + per-pass lock present
+631|A|DONE|rust/crates/omega-installer/src/lib.rs:1044|darwin_install_plan implemented with EnvironmentVariables/UserName
+632|D|OUT-OF-SCOPE|-|go vet/gofmt counts + PROMPT-COVERAGE doc corrections - Go tree/docs
+633|A|DONE|rust/crates/omega-middleware/src/lib.rs|middleware split into cors/http/logger/rate/requestid/timeout
+634|A|DONE|rust/crates/omega-installer/src/lib.rs:1165,1510|remaining three plans + format-arg errors done
+635|D|OUT-OF-SCOPE|-|ineffassign/modernize/staticcheck sweep over the Go tree
+636|A|DONE|rust/crates/omega-bridge/src/gemini.rs:28|responses_error defined in gemini.rs
+637|C|NOISE|-|"monitor the agents" - pure fleet chit-chat
+638|D|OUT-OF-SCOPE|-|targets -RUSTPORT; types.go already ported in omega-providers-registry
+639|D|OUT-OF-SCOPE|-|targets -RUSTPORT; settings/validate.go already ported
+640|D|OUT-OF-SCOPE|-|targets -RUSTPORT; autosvc state carried by cli.rs CycleReport
+641|D|OUT-OF-SCOPE|-|targets -RUSTPORT; warmup ported in upstream.rs
+642|D|OUT-OF-SCOPE|-|targets -RUSTPORT; lock_windows.rs already exists in omega-fslock
+643|D|OUT-OF-SCOPE|-|targets -RUSTPORT; privilege_unix folded into lib.rs
+644|D|OUT-OF-SCOPE|-|targets -RUSTPORT; autosvc/clients.go is omega-autosvc/src/clients.rs
+645|D|OUT-OF-SCOPE|-|targets -RUSTPORT; fsx.go is ported as replace.rs
+646|D|OUT-OF-SCOPE|-|ineffassign/modernize/unused-code sweep over the Go tree
+647|A|DONE|rust/crates/omega-bridge/src/gemini.rs:843,857|handle_gemini_models/handle_gemini_model + responses_error all defined
+648|A|DONE|rust/crates/omega-installer/src/lib.rs:1315|windows_install_plan with sc.exe + registry Environment + wrapper
+649|A|DONE|rust/crates/omega-bridge/src/gemini.rs,responses_surface.rs|four handlers + shared error helper defined
+650|A|DONE|rust/crates/omega-installer/src/lib.rs:1315,1165,1510|windows/darwin install+uninstall plans done
+651|C|NOISE|-|"relaunch the agents" - pure fleet chit-chat
+652|A|DONE|rust/crates/omega-mcp-feedclient/src/lib.rs:63|same stub, now a real transport
+653|D|OUT-OF-SCOPE|-|targets -RUSTPORT; mediafix/probe/service/replace live in omega-autosvc
+654|D|OUT-OF-SCOPE|-|targets -RUSTPORT; omega-cmd-* + omega-auth exist
+655|D|OUT-OF-SCOPE|-|targets -RUSTPORT; circuit/config/continuity/database/feed/fslock exist
+656|D|OUT-OF-SCOPE|-|targets -RUSTPORT; clients/cli/config/env/files/keyfile all ported
+657|D|OUT-OF-SCOPE|-|targets -RUSTPORT; autosvc token/status/updatecmd + all 7 bridge files ported
+658|D|OUT-OF-SCOPE|-|targets -RUSTPORT; elevate_windows TODO still open in that crate
+659|D|OUT-OF-SCOPE|-|targets -RUSTPORT; mcp memory_tools + model_feed_client unported
+660|D|OUT-OF-SCOPE|-|targets -RUSTPORT; registry/quality/10 settings files all ported
+661|D|OUT-OF-SCOPE|-|targets -RUSTPORT; middleware/runtime/packaging/production/providers ported
+662|D|OUT-OF-SCOPE|-|targets -RUSTPORT; validate/watch/setup/storage/updater files ported
+663|A|DONE|rust/crates/omega-mcp-feedclient/src/lib.rs:63|feedclient get/post implemented
+664|A|DONE|rust/crates/omega-mcp/src/lib.rs:10-35|omega-mcp modules declared, jsonrpc/server/tools wired, no placeholder
+665|A|DONE|rust/crates/omega-providers-registry/src/lib.rs:17-27|registry types.rs + omega-auth modules declared and re-exported
+666|C|NOISE|-|"some are not running" - pure fleet chit-chat
+667|A|DONE|rust/crates/omega-installer/src/lib.rs:1165|darwin_uninstall_plan implemented (bootout + rm -f both plists)
+668|A|DONE|rust/crates/omega-installer/src/lib.rs:1315,1510|both Windows plans done (sc.exe + registry + Add/Reverse entries)
+669|A|DONE|rust/crates/omega-bridge/src/gemini.rs:28|the five bridge errors are resolved
+670|A|DONE|rust/crates/omega-middleware/src/cors.rs,rate.rs,timeout.rs|CORS + RateLimiter + timeout middleware all ported
+671|A|DONE|rust/crates/omega-mcp/src/lib.rs:10-35|all modules declared; the Json type resolves inside types.rs
+672|A|DONE|rust/crates/omega-bridge/src/gemini.rs|the bridge compiles; the handlers are defined
+673|D|OUT-OF-SCOPE|-|targets -RUSTPORT; circuit/config/continuity/database/feed/fslock exist
+674|D|OUT-OF-SCOPE|-|targets -RUSTPORT; validate/watch/setup/storage/updater files ported
+675|D|OUT-OF-SCOPE|-|targets -RUSTPORT; mcp memory_tools + model_feed_client unported
+676|D|OUT-OF-SCOPE|-|targets -RUSTPORT; middleware/runtime/packaging/production/providers ported
+677|D|OUT-OF-SCOPE|-|targets -RUSTPORT; registry/quality/10 settings files all ported
+678|D|OUT-OF-SCOPE|-|targets -RUSTPORT; elevate_windows TODO still open in that crate
+679|D|OUT-OF-SCOPE|-|targets -RUSTPORT; omega-cmd-* + omega-auth exist
+680|A|DONE|rust/crates/omega-memory/src/lib.rs:266|sanitize_session uses valid '\n' style arms; no broken escapes remain
+681|A|DONE|rust/crates/omega-bridge/src/gemini.rs|the bridge builds; status-only turn answered
+682|A|DONE|rust/crates/omega-autosvc/src/status.rs:155|status.rs written with CycleReport/writeStatus/printStatus
+683|A|DONE|rust/crates/omega-mcp/src/tools.rs:126|ToolRegistry::get returns Option<&dyn ToolHandler> via AsRef::as_ref
+684|A|DONE|rust/crates/omega-bridge/src/gemini.rs,responses_surface.rs|both files created and wired in lib.rs
+685|A|DONE|rust/crates/omega-mcp-feedclient/src/lib.rs:63|feed tests plus the real transport
+686|A|DONE|rust/crates/omega-providers-registry/src/types.rs:15|imports are std/serde only; ModelEntry defined and re-exported
+687|A|DONE|rust/crates/omega-providers-registry/src/types.rs|types.rs compiles with both errors gone
+688|A|DONE|rust/crates/omega-mcp-feedclient/src/lib.rs:63|no stub remains in the crate
+689|A|DONE|rust/crates/omega-mcp/src/lib.rs|omega-mcp and omega-production both compile
+690|A|DONE|rust/crates/omega-autosvc/src/installcmd.rs:23|writeln! macro form fixed
+691|A|DONE|rust/crates/omega-providers-registry/src/types.rs|types.rs compiles clean
+692|A|DONE|rust/crates/omega-providers-registry/src/types.rs:15|read-only analysis answered; no omega_settings::json import remains
+693|A|DONE|rust/crates/omega-providers-registry/src/types.rs:16|fact sheet applied: serde derives, OnceLock, ModelEntry fields all present
+694|A|DONE|rust/crates/omega-database/src/migration.rs:441|stray bracket fixed; delimiters balanced
+695|A|DONE|rust/crates/omega-providers-registry/src/types.rs:16|BTreeMap headers, OnceLock global, Default derives all present
+696|A|DONE|rust/crates/omega-bridge/src/gemini.rs:843,857|gemini.rs created with both /v1beta routes
+697|A|DONE|rust/crates/omega-bridge/src/gemini.rs,responses_surface.rs|both module files exist and are declared
+698|A|DONE|rust/crates/omega-bridge/src/lib.rs:10,12|both files exist; the workspace's top blocker cleared
+699|A|DONE|rust/crates/omega-providers-registry/src/types.rs|fact-sheet corrections applied; register by value
+700|A|DONE|rust/crates/omega-bridge/src/gemini.rs:843|gemini.rs exists with the two routes
+701|A|DONE|rust/crates/omega-bridge/src/gemini.rs|gemini.rs landed and compiles
+702|A|DONE|rust/crates/omega-providers-registry/src/types.rs|register by value, Clone derives added
+703|A|DONE|rust/crates/omega-providers-registry/src/types.rs:26|read-only analysis answered; all structs derive Clone/Default
+704|A|DONE|rust/crates/omega-providers-registry/src/types.rs|plan applied mechanically; compiles
+705|A|DONE|rust/crates/omega-providers-registry/src/types.rs|full-file rewrite landed
+706|A|DONE|rust/crates/omega-providers-registry/src/types.rs|read-only fix plan produced
+707|A|DONE|rust/crates/omega-providers-registry/src/types.rs|derives + const constructors + OnceLock all applied
+708|A|DONE|rust/crates/omega-bridge/src/gemini.rs|gemini.rs written with both routes + query-credential auth
+709|A|DONE|rust/crates/omega-bridge/src/lib.rs:10,12|both missing module files now exist
+710|A|DONE|rust/crates/omega-providers-registry/src/types.rs:26|Json carries exactly one derive line; no E0119
+711|A|DONE|rust/crates/omega-providers-registry/src/types.rs|read-only analysis answered
+712|A|DONE|rust/crates/omega-providers-registry/src/types.rs|the duplicated derive line is gone
+713|A|DONE|rust/crates/omega-bridge/src/lib.rs|read-only signature analysis answered
+714|A|DONE|rust/crates/omega-providers-registry/src/types.rs:24|newtypes wrap String; consts are pub fn constructors; compiles
+715|A|DONE|rust/crates/omega-bridge/src/gemini.rs:28,responses_surface.rs:1002|interface honoured exactly
+716|A|DONE|rust/crates/omega-providers-registry/src/types.rs|the crate compiles with zero errors/warnings
+717|A|PARTIAL|RUST-PORT-PLAN.md:995|aws-lc-sys still in the lock via ureq's default rustls; audit documented, undecided
+718|A|DONE|rust/crates/omega-bridge/src/responses_surface.rs:1002|responses_surface.rs exists
+719|A|DONE|rust/crates/omega-bridge/src/responses_surface.rs:610,1002|responses_error + handle_responses defined
+720|D|OUT-OF-SCOPE|-|a fake writeBackConfig is in the Go binary; Rust fires real probes
+721|A|DONE|rust/crates/omega-bridge/src/gemini.rs:28|responses_error(status,message,error_type,error_code,n) defined
+722|A|DONE|rust/crates/omega-bridge/src/gemini.rs,responses_surface.rs|both files created; the workspace compiles
+723|A|DONE|RUST-PORT-PLAN.md:867|§12 rewritten with the measured counts
+724|C|NOISE|-|content-filter recovery instruction about reply length
+725|A|DONE|RUST-PORT-PLAN.md:3,61,847|plan made true: 40 members, §3/§11/§12 corrected
+726|D|OUT-OF-SCOPE|-|gofmt/vet counts + Go unused-code status - Go tree
+727|A|DONE|rust/crates/omega-bridge/src/gemini.rs,responses_surface.rs|both files land; E0596 fixed
+728|C|NOISE|-|"continue, if they al done run them all again" - pure flow control
+729|D|OUT-OF-SCOPE|-|targets -RUSTPORT; most autosvc files ported, agents/state not separate modules
+730|D|OUT-OF-SCOPE|-|targets -RUSTPORT; all 7 bridge surfaces ported in omega-bridge
+731|D|OUT-OF-SCOPE|-|targets -RUSTPORT; packaging/production/installer files all ported
+732|D|OUT-OF-SCOPE|-|targets -RUSTPORT; all 9 settings files ported
+733|A|DONE|rust/crates/omega-bridge/src/gemini.rs:843,857|E0277 fixed; both Gemini handlers added
+734|C|NOISE|-|"there are still many files unported so relaunch all the agents"
+735|D|OUT-OF-SCOPE|-|targets -RUSTPORT; settings + updater replace/sign/verify + version ported
+736|D|OUT-OF-SCOPE|-|targets -RUSTPORT; registry/quality/settings files all ported
+737|D|OUT-OF-SCOPE|-|targets -RUSTPORT; 7 bridge files + fsx replace ported
+738|D|OUT-OF-SCOPE|-|targets -RUSTPORT; installer/middleware/packaging/production ported
+739|A|DONE|rust/crates/omega-settings/src/defaults.rs|one-file-at-a-time strategy; defaults.rs exists with tests
+740|A|DONE|RUST-PORT-PLAN.md:3,61|40 members counted; no "pub fn placeholder" anywhere in rust/crates
+741|A|DONE|rust/crates/omega-bridge/src/gemini.rs,responses_surface.rs|E0277 fixed, handlers added, module declared
+742|A|DONE|RUST-PORT-PLAN.md:3,67,995|§3/§11 corrected to 40 (31 libs + 9 bins); dependency audit subsection added
+743|C|NOISE|-|7-stage todo request about running "the tool for omegacode" and other projects
+744|A|DONE|RUST-PORT-PLAN.md:67|§3 member count corrected to 40 (31 libraries + 9 binaries)
+745|A|DONE|RUST-PORT-PLAN.md:928|§12 carries the measured counts and the memory/packaging failures
+746|A|DONE|rust/crates/omega-bridge/src/server.rs|bridge 63/63 per RUST-PORT-PLAN.md §12; tests in server.rs
+747|A|DONE|rust/crates/omega-memory/src/lib.rs:389-407|all five redact/ledger tests present and passing per plan §State
+748|C|NOISE|-|"q" - a single stray keystroke
+749|C|NOISE|-|"have you tested the port" - conversational
+750|A|DONE|RUST-PORT-PLAN.md:995|§12 exists with the dependency audit and measured counts
+751|A|PARTIAL|rust/verify-port.sh|fmt/clippy gates exist; the 84-diff fmt run not re-verifiable read-only
+752|A|DONE|rust/crates/omega-memory/src/lib.rs:352,364,389,395,401|all five named tests present (test_open_store, test_ledger_path, redact trio)

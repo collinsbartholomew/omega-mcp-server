@@ -1,0 +1,98 @@
+# recheck-3b.tsv — second pass, prompts 471-564, re-checked against CURRENT rust/crates tree (2026-12-15)
+# format: number|old class/old state|new verdict|file:line evidence  ::  [P:"<prompt text anchor>"]
+# Verdicts: NOW DONE / STILL PARTIAL / STILL OPEN / SUPERSEDED / C-HOLDS / D-HOLDS
+# 70 A (18 PARTIAL), 21 C, 3 D. NO class-B prompts in this range — nothing to defer under AGENTS.md rule 34.
+471|A/DONE|NOW DONE|omega-mcp/src/{jsonrpc,stdio,server,tools}.rs (61 tests)
+472|A/DONE|NOW DONE|omega-installer/src/lib.rs:266-281 install_plan dispatches linux/darwin/windows builders
+473|C/NOISE|C-HOLDS-spot|Crush's own session error, no port artifact; the port-side fix class lives in bridge/src/sanitize.rs
+474|C/NOISE|C-HOLDS|operator's live crush.db repair, not a port behaviour (the port's session repair is mediafix)
+475|C/NOISE|C-HOLDS|operator's live bad-request error, not a port behaviour
+476|C/NOISE|C-HOLDS|names the operator's Crush session
+477|C/NOISE|C-HOLDS|names the operator's Crush session
+478|A/DONE|NOW DONE|bridge/src/sanitize.rs:19-140 (normalize_arguments: string/null/empty/non-object/non-JSON -> {}) wired at server.rs:1385
+479|C/NOISE|C-HOLDS-spot|a report request; delivered by the audit family (rust/verify/audit/*.md, omega/docs/AUDIT-REPORTS.md)
+480|D/OUT-OF-SCOPE|D-HOLDS-spot|AGENTS.md:183-186 rules the Go binary out as a reference; nothing in rust/ edits the Go tree
+481|C/NOISE|C-HOLDS-spot|operator's narration of one corrupt row; its generalised fix is now real at bridge/src/sanitize.rs:76-135 + server.rs:1385, i.e. prompt 478 covers it
+482|C/NOISE|C-HOLDS-spot|AGENTS.md rule 9 forbids python/heredocs for repo files regardless
+483|A/DONE|NOW DONE|AGENTS.md rule 29 (a task is dispatched, never absorbed)
+484|A/DONE|NOW DONE|omega-memory/src/lib.rs:140-430 (Store append/read/status/compact/search) + now wired at omega-autosvc/src/bridgemcp.rs:379-431
+485|A/DONE|NOW DONE|omega-production/src/{assembly,ffprobe,store}.rs; deadline+kill at ffprobe.rs:223-300
+486|A/DONE|NOW DONE|omega-mcp/src/sanitize.rs:13-170; media-mcp send path omega-cmd-media-mcp/src/main.rs:145-200
+487|A/DONE|NOW DONE|omega-jobs/src/lib.rs (InMemoryOrchestrator state machine) + omega-quality/src/lib.rs
+488|A/DONE|NOW DONE|omega-setup/src/lib.rs:47-150 + omega-cmd-setup/src/main.rs:40-70 (real install dispatch over omega_installer)
+489|A/DONE|SUPERSEDED|roster narrowed here, then replaced wholesale by the fixed roster in AGENTS.md rule 29 (prompt 535)
+490|A/DONE|NOW DONE|omega-database/src/{format,pager,store,migration}.rs — pure-Rust SQLite reader, no rusqlite; tests guard on sqlite3_available() (lib.rs:52-62)
+491|A/PARTIAL|STILL PARTIAL|omega-provider-nvidia/src/lib.rs:247-286 generate() returns "placeholder-job-id"; :316-330 get_job_status, :334-341 cancel_job, :352-397 get_result all skip their HTTP calls; crate has 0 tests and no HTTP client in Cargo.toml:11-16
+492|A/DONE|NOW DONE|omega-auth/src/{digest,compare,credentials,env,middleware}.rs (543-line env.rs = the per-family key rules)
+493|A/DONE|NOW DONE|omega-metrics/src/lib.rs:103-176 hand-written Prometheus exposition + omega-health
+494|A/DONE|NOW DONE|omega-config, omega-runtime (apply_memory_limit), omega-providers-registry (24 tests, load_from_file/served-id resolution)
+495|A/DONE|NOW DONE|AGENTS.md rule 31
+496|A/DONE|NOW DONE|AGENTS.md rules 31-32
+497|C/NOISE|C-HOLDS|bare retry chatter
+498|C/NOISE|C-HOLDS|report request tied to the operator's own session error
+499|A/PARTIAL|NOW DONE|cli.rs run_command now binds the bridge BEFORE the lock and both paths use acquire_lock_wait(ONCE_LOCK_WAIT), matching Go's cli.go:407 (startBridge then acquireLockWait 5min) and AGENTS.md rule 36
+500|C/NOISE|C-HOLDS|session-continuation chatter
+501|A/DONE|NOW DONE|omega-mcp/src/{jsonrpc,stdio,server,tools,sanitize}.rs + omega-cmd-media-mcp
+502|A/DONE|NOW DONE|omega-jobs + omega-quality/src/lib.rs
+503|A/DONE|NOW DONE|omega-memory/omega-feed/omega-mcp-feedclient all landed
+504|A/DONE|NOW DONE|omega-setup + all five CLI binaries
+505|A/DONE|NOW DONE|omega-production/src/{assembly,mixer,exporter,ffprobe,store}.rs (50 tests)
+506|A/DONE|NOW DONE|omega-config, omega-runtime, omega-providers-registry
+507|A/PARTIAL|STILL PARTIAL|resume of 491: same placeholder generate() at omega-provider-nvidia/src/lib.rs:247-286 (and :316-341, :352-397)
+508|A/DONE|NOW DONE|omega-metrics/src/lib.rs + omega-health
+509|A/DONE|NOW DONE|omega-auth/src/env.rs + omega-middleware/src/{cors,logger,timeout}.rs
+510|A/DONE|NOW DONE|omega-database (b-tree/record/varint, round-trip tests) + omega-storage
+511|C/NOISE|C-HOLDS|session-continuation chatter
+512|A/DONE|NOW DONE|AGENTS.md rule 34 (build-and-test only until production-ready)
+513|A/DONE|NOW DONE|resume of 503
+514|A/DONE|NOW DONE|resume of 501; sanitizer present (omega-mcp/src/sanitize.rs)
+515|A/DONE|NOW DONE|resume of 504
+516|A/DONE|NOW DONE|resume of 502
+517|A/DONE|NOW DONE|resume of 505
+518|A/DONE|NOW DONE|resume of 506
+519|A/PARTIAL|STILL PARTIAL|resume of 507: generate() placeholder still at omega-provider-nvidia/src/lib.rs:247-286
+520|A/DONE|NOW DONE|resume of 508
+521|A/DONE|NOW DONE|resume of 509
+522|A/DONE|NOW DONE|resume of 510
+523|C/NOISE|C-HOLDS|auto session-continuation notice repeating 522
+524|C/NOISE|C-HOLDS|auto session-continuation notice repeating 521
+525|A/DONE|NOW DONE|omega-middleware/src/cors.rs:126 (204 preflight via StatusCode::NoContent) + logger/timeout bounds
+526|A/DONE|NOW DONE|omega-production/src/ffprobe.rs:223-300 (deadline+kill, drain threads) + assembly parse_loudnorm:684 + store trait
+527|A/PARTIAL|STILL PARTIAL|feedcmd.rs (509 lines) + projectcmd.rs (389) are now real, so the old feed/project gap closed; but `agents` (Go agents.go) has NO dispatch in omega-autosvc/src/cli.rs (match at :700-703 lists no agents) while usage at cli.rs:537,554 advertises it — auto-services agents prints usage and exits 2
+528|A/DONE|NOW DONE|omega-database/src/{format,pager}.rs (b-tree leaf/interior, varints, record values) with round-trip tests
+529|A/PARTIAL|STILL PARTIAL|same gap as 527: `agents` command absent from cli.rs dispatch; env.rs + lock + mediafix + updatecmd + recover.rs landed
+530|A/DONE|NOW DONE|omega-production/src/ffprobe.rs:39 DEFAULT_FRAME_RATE, assembly.rs:19 import, lib.rs:21 export list all fixed
+531|A/DONE|NOW DONE|assembly.rs:19, lib.rs:21, ffprobe.rs run_capture/run_ffmpeg single definitions; parse_loudnorm:684
+532|A/DONE|NOW DONE|omega-production/src/ffprobe.rs:207-223 own run_ffmpeg/run_capture; assembly.rs:346 calls parse_loudnorm
+533|A/PARTIAL|STILL PARTIAL|feed and project now ported (feedcmd.rs/projectcmd.rs), but `agents` still missing from cli.rs
+534|A/DONE|NOW DONE|omega-production/src/assembly.rs:19 (run_capture import restored) + store.rs type fixed
+535|A/DONE|NOW DONE|AGENTS.md rules 29-30 record the roster verbatim
+536|A/PARTIAL|STILL PARTIAL|env.rs+files.rs:194-215 release_and_reacquire, mediafix.rs, updatecmd.rs, recover.rs (9 tests), omega-cmd-auto-services all landed — but its own scope list names `agents` in the command surface and cli.rs has no such dispatch
+537|A/PARTIAL|STILL PARTIAL|no textual stub markers remain (TODO: zero hits), but four placeholder bodies are still on disk and RUST-PORT-PLAN.md §12's "Stubs: none remaining" row is now inaccurate
+538|A/DONE|NOW DONE|omega-production ducking constants + store trait + media-mcp tool wiring
+539|A/PARTIAL|STILL PARTIAL|gate is a hard gate at rust/verify-port.sh:31 (cargo clippy --workspace --all-targets --offline), but the zero count is not re-measurable in this read-only quota-capped pass; only 7 targeted #[allow(clippy::...)] exist, no blanket allows
+540|A/DONE|NOW DONE|omega-settings 66 tests (was 48): override/paths/watch/redact/omitempty/duration+size readings
+541|A/DONE|NOW DONE|omega-bridge now 161 tests (was 110) incl. 405+Allow, roster 503, closest-served 404, Gemini ?key=
+542|A/DONE|NOW DONE|omega-updater 52 tests + tests/wire.rs
+543|A/DONE|NOW DONE|omega-packaging/src/deb.rs:968 test_ar_member_names_have_trailing_slash, :1056 test_parse_back_deb_archives_member_list_modes_and_scripts
+544|C/NOISE|C-HOLDS-spot|report delivered (rust/COVERAGE-REPORT.md) but its §1 still claims "cargo test does not build" — a stale 2026-12-10 snapshot contradicted by today's tree
+545|A/PARTIAL|NOW DONE|rust/verify-port.sh:18-79 (fmt, clippy, build, test, contract docs, cross-target notes, informational parity report). All four harness surfaces verified by execution today: Rust version -> "1.4.0"; install --user --dry-run prints the plan; config show prints real JSON; the old install --system rejection is a refusal BOTH binaries emit identically
+546|A/PARTIAL|STILL PARTIAL|RUST-PORT-PLAN.md:999 "Transitive lock: 96 third-party entries (136 lock packages - 40 workspace)" is false: Cargo.lock now has 143 packages (103 third-party) and windows-sys 0.52 is a 10th direct dep (omega-installer/Cargo.toml:15-26) absent from the 9-dep list at :995-998; the 612/754 test counts are stale against ~1109 #[test] attributes
+547|D/OUT-OF-SCOPE|D-HOLDS-spot|Go vet/gofmt sweep; the Go tree is ruled out as a reference (AGENTS.md:183-186)
+548|C/NOISE|C-HOLDS-spot|read-only Go analysis; delivered at omega/docs/GO-TREE-ANALYSIS.md
+549|C/NOISE|C-HOLDS-spot|read-only gap analysis; delivered at rust/PORT-GAP-ANALYSIS.md
+550|C/NOISE|C-HOLDS-spot|read-only backlog cross-check; delivered at PROMPT-BACKLOG.md
+551|C/NOISE|C-HOLDS-spot|read-only conformance analysis; delivered at rust/CONFORMANCE-ANALYSIS.md (drove 561/562)
+552|C/NOISE|C-HOLDS-spot|read-only risk analysis; delivered at rust/RUST-RISK-ANALYSIS.md (drove 563/564)
+553|C/NOISE|C-HOLDS-spot|read-only doc-drift analysis; delivered at omega/docs/DOC-DRIFT-ANALYSIS.md
+554|A/PARTIAL|STILL PARTIAL|rule 33 not satisfied — four placeholder bodies remain: omega-provider-nvidia/src/lib.rs:273,373; omega-setup/src/lib.rs:89-104 (embedded() always None, the Some branch is a no-op); omega-cmd-verify-endpoints/src/main.rs:457-462 (auth_preflight returns true) and :662 (writes the literal "Generated: placeholder"); omega-autosvc/src/clients.rs:1290-1299 (dead-code no-op write_crushrc_bridge)
+555|A/PARTIAL|STILL PARTIAL|skip-marker requirement met (parity-check.sh has no skip paths) and the four Rust surfaces are real, but parity-check.sh still FAILS on this host: check 1 (installed Go binary is unstamped) and check 2 (the user install plan emits omega-auto-services-config-recovery.service, Go has no such unit), and verify-port.sh demotes parity to an informational report
+556|A/PARTIAL|STILL PARTIAL|same four placeholder bodies as 554 remain; the doc-comment seams it named are gone but the surfaces it did not name (nvidia, omega-setup, verify-endpoints) are unfinished
+557|A/DONE|NOW DONE|omega-cmd-media-mcp/src/main.rs:67/145-200 (stdio + HTTP transports, handshake, registry, sanitising send path)
+558|A/DONE|NOW DONE|omega-updater/src/apply.rs:92-223 (ureq download, verify_artifact_signature, atomic replace)
+559|D/OUT-OF-SCOPE|D-HOLDS|Go-tree stub sweep; the Rust equivalent is 554/556
+560|A/PARTIAL|STILL PARTIAL|full surface except `agents`: run/once/status/config/update/install/media-fix/env/token/recover/project/feed/bridge all dispatch (cli.rs:626-870) but no `agents` case exists and usage still advertises it
+561|A/DONE|NOW DONE|server.rs:1102-1139 (/v1/responses, /responses, gemini routes), :1063 (413), :2092 (exact 404 list)
+562|A/PARTIAL|STILL PARTIAL|ProtectKernelTunables typo fixed (lib.rs:521,558) and built_by = version.String() (omega-cmd-release-manifest/src/main.rs:119) — but `notes` is still emitted unconditionally, even empty (main.rs:118, :186-189) while Go tags it `notes,omitempty` (updater/manifest.go:30), so the requested omission is not delivered; and no test asserts the darwin (lib.rs:1049-1160) or windows (lib.rs:1315-1509) plan invariants
+563|A/DONE|NOW DONE|omega-production/src/ffprobe.rs:223-300 (piped spawn, drain threads, watchdog kill+wait, captured stdout returned)
+564|A/DONE|NOW DONE|server.rs:1726-1815 (per-connection scoped threads, catch_unwind on accept and on handle, log-and-continue) + :1055 serve_keep_alive (per-connection deadlines, stalled-client test measures the stream)

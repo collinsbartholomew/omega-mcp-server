@@ -1,0 +1,188 @@
+189|C|NOISE|-|web research on Token Harbor docs; answered in the past, no port behaviour
+190|C|NOISE|-|web research on model context windows; answered in the past
+191|C|NOISE|-|conversational: reply with exactly OK
+192|C|NOISE|-|operator-machine observation (deepai-code display); deepai-code writer ships
+193|C|NOISE|-|follow-up research request about usage limits
+194|C|NOISE|-|web research on rate limits/reasoning; answered in the past
+195|C|NOISE|-|operator-machine observation (models not visible in deepai-code)
+196|A|DONE|rust/crates/omega-autosvc/src/env.rs:96|TOKENHARBOR_AGENT_<n> discovery; family shipped with thk_ prefix
+197|A|DONE|rust/crates/omega-autosvc/src/env.rs:75|3rd key: env scan numbers up to 99 accounts per family
+198|C|NOISE|-|conversational reply OK2
+199|C|NOISE|-|conversational reply OK3
+200|A|DONE|rust/crates/omega-autosvc/src/env.rs:147|nvidia key: nvapi- prefix validation; NVIDIA family is a default
+201|A|DONE|rust/crates/omega-autosvc/src/env.rs:96|4th tokenharbor key handled by the same env architecture
+202|C|NOISE|-|conversational reply OK4
+203|C|NOISE|-|conversational reply OK5
+204|C|NOISE|-|operator-machine observation; rotation moot once clients use the bridge
+205|C|NOISE|-|operator-machine observation about which providers render
+206|A|DONE|rust/crates/omega-autosvc/src/env.rs:96|5th tokenharbor key; env discovery covers it
+207|C|NOISE|-|conversational reply OK5TH
+208|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1259|crush lines carry --context-window/--thinking/--reasoning-effort
+209|C|NOISE|-|conversational reply OKT
+210|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1655|Zed writer shipped; zed client enabled by default
+211|C|NOISE|-|web research on Zed settings schema; the port writer implements it
+212|A|DONE|rust/crates/omega-autosvc/src/service.rs:1299|live probing of context/reasoning/free/media over real HTTPS
+213|C|NOISE|-|operator-machine observation (zed config broken)
+214|C|NOISE|-|conversational reply NV5OK
+215|A|DONE|rust/Cargo.toml|self-contained port (std+ureq); no external runner process
+216|A|DONE|rust/crates/omega-settings/src/defaults.rs:224|TOKENHARBOR family with wire_api/free_suffix/has_pricing/tier_url
+217|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1566|Zed plus all writers wired; a new family needs no code branch
+218|A|DONE|rust/crates/omega-fslock/src/lock_windows.rs|platform lock/replace modules plus installer plans on 3 OSes
+219|A|DONE|rust/verify-port.sh:63|cross-compile gate covers windows and both darwin targets
+220|C|NOISE|-|conversational reply THMIMO
+221|A|DONE|rust/crates/omega-autosvc/src/envrefresh.rs:234|<FAMILY>_AGENT_<n> exported to shell rc files on every platform
+222|C|NOISE|-|operator-machine observation (service not running)
+223|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:52|config init/reset-defaults/show/get/set/unset plus watch reload
+224|A|DONE|rust/crates/omega-settings/src/settings.rs|settings file is the single source for every tunable
+225|D|OUT-OF-SCOPE|-|audit of the Go tree's performance; Go is not the reference
+226|D|OUT-OF-SCOPE|-|production bug audit of Go files; Go is not the reference
+227|C|NOISE|-|statement about Crush itself, not the port
+228|C|NOISE|-|conversational reply THON
+229|A|PARTIAL|rust/crates/omega-packaging/src/build.rs:117|multi-platform+admin+auto-update ported; no Windows zip/macOS pkg
+230|A|DONE|rust/crates/omega-autosvc/src/clients.rs:2212|Codex/Hermes/Antigravity writers incl. native provider support
+231|C|NOISE|-|web research (Hermes CLI); answered in the past
+232|C|NOISE|-|web research (Antigravity); answered in the past
+233|C|NOISE|-|web research (Codex CLI); answered in the past
+234|C|NOISE|-|web research (Antigravity facts); answered in the past
+235|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:138|free/:free + free_only done; provider-facing MCP + tier lookup open
+236|A|OPEN|rust/crates/omega-memory/src/lib.rs:309|PROGRESS ledger + prompt exist but no binary or MCP wires them
+237|A|DONE|rust/PORT-GAP-ANALYSIS.md|per-step docs kept; contracts and analysis docs present
+238|C|NOISE|-|continue till every task is completed
+239|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:3130|limit watch plus config rewrite done; no MCP/limits surface uses it
+240|A|DONE|rust/crates/omega-autosvc/src/envrefresh.rs:283|keys exported to rc; the bridge holds keys so no per-run 401
+241|C|NOISE|-|conversational reply FINAL
+242|A|PARTIAL|rust/BRIDGE-CONTRACT.md|provider-specific data flags done; no user-facing guide in rust/
+243|C|NOISE|-|conversational reply ALLDONE
+244|D|OUT-OF-SCOPE|-|DeepAI provider family removed by 286/292 by design
+245|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:52|config-system instruction implemented in the port
+246|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:2547|tier lookup is a stub; free_only and :free marking work
+247|A|DONE|rust/crates/omega-bridge/src/server.rs:138|per-(account,model) bench, 15s stand-down, family rotation
+248|A|DONE|rust/crates/omega-autosvc/src/envrefresh.rs:111|managed block, 0600, backups, unique env names
+249|A|DONE|rust/crates/omega-autosvc/src/clients.rs:2212|Codex TOML, Hermes YAML+.env, Antigravity mcp+customModelsConfig
+250|A|DONE|rust/crates/omega-autosvc/src/env.rs:543|<FAMILY>_AGENT_<n> discovery; malformed/dupe/broken keys degrade one account
+251|A|DONE|rust/crates/omega-bridge/src/gemini.rs|Gemini surface and route per BRIDGE-CONTRACT section 1
+252|A|DONE|rust/verify-port.sh:47|contracts present and asserted by the suite (rule 24)
+253|A|PARTIAL|rust/crates/omega-mcp/src/server.rs:169|omega-mcp serves media/continuity tools; provider MCP + memory unwired
+254|A|DONE|rust/crates/omega-updater/src/verify.rs:40|signed auto-update, atomic apply, installer and packages shipped
+255|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:1507|limit state tracked; the bridge has no limits route in the port contract
+256|A|DONE|rust/crates/omega-fsx/src/replace_windows.rs|platform replace/lock modules; the cross gate compiles all three OSes
+257|A|OPEN|rust/crates/omega-memory/src/lib.rs:172|memory crate is an island: no consumer, no MCP tool registration
+258|A|DONE|rust/crates/omega-bridge/src/server.rs:1088|constant-time compare, credential stripping, deadlines, streaming
+259|C|NOISE|-|research request about other tools; answered in the past
+260|D|OUT-OF-SCOPE|-|DeepAI provider family intentionally absent (removed per 286/292)
+261|C|NOISE|-|process instruction about agent reports and todos
+262|C|NOISE|-|sequencing instruction; superseded when the DeepAI provider was removed
+263|C|NOISE|-|sequencing instruction; superseded
+264|C|NOISE|-|data point (deepai URL); provider later removed
+265|C|NOISE|-|web research (deepai API); answered in the past
+266|A|DONE|rust/crates/omega-bridge/src/server.rs:1314|a limit benches that pair and the rotation switches to the next key
+267|C|NOISE|-|sequencing: leave deepai for now
+268|C|NOISE|-|agent-dispatch instruction
+269|C|NOISE|-|conversational hello
+270|C|NOISE|-|agent-dispatch instruction
+271|A|PARTIAL|rust/BRIDGE-CONTRACT.md:11|OpenAI/Gemini/Anthropic/Responses surfaces done; no bridge MCP surface
+272|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1566|all eight client writers ported and wired
+273|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:714|settings done; the feed server command is NOT_PORTED
+274|A|PARTIAL|rust/crates/omega-cmd-api/src/main.rs|cmd binaries ported; no rust Dockerfile or CI in the tree
+275|A|DONE|rust/crates/omega-autosvc/src/service.rs:2597|daemon probe/plan/state cycle ported end to end
+276|C|NOISE|-|instruction to an agent about its own reporting
+277|C|NOISE|-|meta process instruction; enforcement is AGENTS rule 48 and this audit
+278|C|NOISE|-|web research (Crush 401 JWT); answered in the past
+279|C|NOISE|-|web research (Codex wire_api); answered in the past
+280|C|NOISE|-|web research (Crush auth); answered in the past
+281|C|NOISE|-|web research (NVIDIA responses API); answered in the past
+282|C|NOISE|-|work-division statement about dispatch limits
+283|A|DONE|rust/crates/omega-bridge/src/responses_surface.rs|the bridge translates Responses to each family's native wire shape
+284|B|DEFERRED|AGENTS.md rule 34|run the new binary live; rule 34 keeps it build-and-test only
+285|C|NOISE|-|process instruction to revisit todos
+286|A|DONE|rust/crates/omega-settings/src/defaults.rs:208|no DEEPINFRA family; deepai-code config writer kept
+287|A|DONE|rust/Cargo.toml:36|10 separate binaries accepted by the operator in prompt 288
+288|C|NOISE|-|operator accepted the separated builds
+289|B|DEFERRED|AGENTS.md rule 34|start the mcp is a live-run instruction; rule 34
+290|A|DONE|rust/verify-port.sh:63|cross-target gate plus platform modules prove all three OSes
+291|A|DONE|rust/crates/omega-settings/src/defaults.rs:210|one topology per family, probed image support, free_only policy
+292|A|DONE|rust/crates/omega-settings/src/defaults.rs:208|DeepAI removal verified coherent; deepai-code writer intact
+293|A|PARTIAL|rust/BRIDGE-CONTRACT.md:11|HTTP bridge production-ready; its MCP surface not ported
+294|A|DONE|rust/crates/omega-autosvc/src/clients.rs:753|the writer emits model_catalog_url, not the ignored models key
+295|C|NOISE|-|process instruction; the MCP context work is tracked at 236
+296|A|DONE|rust/crates/omega-autosvc/src/service.rs:1198|media/vision probing feeds every writer's capability fields
+297|C|NOISE|-|git/gh repo setup action; the repo already exists
+298|D|OUT-OF-SCOPE|-|instruction-cluster audit against the Go tree
+299|A|OPEN|rust/crates/omega-memory/src/lib.rs:309|same as 236: PROGRESS.md plus compaction not wired into any binary
+300|D|OUT-OF-SCOPE|-|instruction-cluster audit against the Go tree
+301|A|DONE|rust/crates/omega-autosvc/src/envrefresh.rs:94|managed blocks only; the user's unrelated settings untouched
+302|A|DONE|rust/crates/omega-settings/src/defaults.rs:246|HMS family shipped with hms- prefix and verified base URL
+303|A|DONE|rust/crates/omega-autosvc/src/env.rs:75|HMS_AGENT_1..6 discovery up to 99 per family
+304|A|DONE|rust/crates/omega-autosvc/src/service.rs:1198|capabilities written per client; nvidia family probed like the rest
+305|A|DONE|rust/crates/omega-autosvc/src/service.rs:1299|probing before registration over real HTTPS, never hardcoded
+306|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1566|every writer iterates every enabled family
+307|A|DONE|rust/crates/omega-settings/src/defaults.rs:266|COARENA family shipped, coa_ prefix, models=all, responses wire
+308|A|DONE|rust/crates/omega-settings/src/defaults.rs:266|six coa_ keys discovered via COARENA_AGENT_<n>
+309|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:2547|free/:free marking done; pro-key tier lookup still a stub
+310|C|NOISE|-|conversational continue what you were working on
+311|A|OPEN|rust/crates/omega-memory/src/lib.rs:309|resume audit of the same context-management gap: still unwired
+312|D|OUT-OF-SCOPE|-|resume audit against the Go tree
+313|D|OUT-OF-SCOPE|-|resume audit against the Go tree
+314|C|NOISE|-|contextless fix that too
+315|A|DONE|rust/crates/omega-autosvc/src/clients.rs:2964|goose bridge mode uses the bridge credential var, not COARENA_AGENT_1
+316|A|PARTIAL|rust/crates/omega-updater/src/apply.rs:92|auto-update/admin/clients done; only 4 families; no rust user guide
+317|A|DONE|rust/crates/omega-installer/src/lib.rs:507|system-tied service with Restart=; busy means a 15s bench and rotate
+318|A|DONE|rust/crates/omega-autosvc/src/clients.rs:2964|same goose key defect fixed by bridge-mode credentials
+319|A|DONE|rust/crates/omega-settings/src/settings.rs:607|mcp.enabled is the documented config-population-only switch
+320|A|DONE|rust/crates/omega-packaging/src/deb.rs:354|deb/rpm scripts enable the units the packages ship
+321|A|DONE|rust/crates/omega-settings/src/settings.rs:617|mcp.models scopes by family-qualified id or family wildcard
+322|C|NOISE|-|repo-visibility action, not port behaviour
+323|C|NOISE|-|process instruction about roster and revisiting prompts
+324|A|OPEN|rust/crates/omega-memory/src/lib.rs|deep-analysis rerun of 236; still unwired in the port
+325|A|PARTIAL|rust/crates/omega-autosvc/src/cli.rs:717|eight writers done; the project (projectconfig) command not ported
+326|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:138|bridge rotation done; provider-facing MCP + tier detection open
+327|A|DONE|rust/crates/omega-providers-registry/src/served.rs:60|families share one topology; image support probed; free_only policy
+328|A|PARTIAL|rust/crates/omega-packaging/src/build.rs:117|deb/rpm/brew plus updater done; Windows zip/macOS pkg not built
+329|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:52|config system done; defaults retained; realtime reload
+330|A|DONE|rust/crates/omega-autosvc/src/mediafix.rs:36|session sweep strips control bytes; media-fix command wired
+331|A|PARTIAL|rust/crates/omega-autosvc/src/service.rs:2547|tier/pro detection stub; free marking and rotation exist
+332|A|PARTIAL|rust/crates/omega-settings/src/defaults.rs:208|8 clients and 4 families shipped; top-20 families not added
+333|C|NOISE|-|web research (5 providers); answered in the past
+334|C|NOISE|-|web research (5 providers); answered in the past
+335|C|NOISE|-|web research (5 providers); answered in the past
+336|C|NOISE|-|web research (local providers); answered in the past
+337|C|NOISE|-|web research (5 clients); answered in the past
+338|C|NOISE|-|web research (5 clients); answered in the past
+339|C|NOISE|-|web research (5 clients); answered in the past
+340|C|NOISE|-|web research (5 clients); answered in the past
+341|D|OUT-OF-SCOPE|-|Go-tree performance audit (go test -bench/pprof)
+342|A|DONE|rust/crates/omega-autosvc/src/configcmd.rs:52|every setting exposed; only owned entries rewritten
+343|A|PARTIAL|rust/crates/omega-bridge/src/upstream.rs:68|generic statuses handled; no full provider error-code catalogue
+344|C|NOISE|-|web research (error-code catalogue); statuses handled generically
+345|B|DEFERRED|AGENTS.md rule 34|prepare packaging and push a release; rule 34
+346|A|DONE|rust/crates/omega-autosvc/src/service.rs:1198|input/media support fixed by probing and written per client
+347|B|DEFERRED|AGENTS.md rule 34|let the system start the new binary (systemctl); rule 34
+348|A|PARTIAL|rust/README.md:165|root README covers the port; no rust/ user guide yet
+349|C|NOISE|-|session-continuation notice replaying 347
+350|C|NOISE|-|session-continuation notice
+351|C|NOISE|-|session-continuation notice
+352|A|DONE|rust/crates/omega-autosvc/src/clients.rs:2964|goose 401 fixed: the bridge credential, not a missing account key
+353|A|DONE|rust/crates/omega-autosvc/src/clients.rs:2964|same fix for HMS accounts in goose
+354|C|NOISE|-|web research (Goose custom_providers); the writer implements the fields
+355|A|DONE|rust/crates/omega-settings/src/defaults.rs:70|every client defaults to the local bridge, not direct providers
+356|A|DONE|rust/crates/omega-autosvc/src/clients.rs:361|one endpoint, one credential, family-qualified model ids
+357|A|PARTIAL|rust/crates/omega-packaging/src/build.rs:117|the manifest knows windows-arm64; the packager builds no windows/mac archives
+358|A|DONE|rust/crates/omega-autosvc/src/token.rs:33|token --bridge exists; the writers register provider and models together
+359|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1527|the crush writer emits provider add before every model add
+360|A|DONE|rust/INSTALLER-CONTRACT.md:11|system-tied units; --user is the explicit exception
+361|A|DONE|rust/INSTALLER-CONTRACT.md:38|system-wide paths recorded per platform with elevation
+362|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1566|all softwares' configs written, not only crush
+363|A|DONE|rust/crates/omega-settings/src/defaults.rs:193|rotation bridge-vs-direct toggle plus least_used spread over same-family accounts
+364|A|PARTIAL|rust/crates/omega-bridge/src/server.rs:138|same-family spread and never-silent done; no client-config emulation corpus
+365|C|NOISE|-|research-method continuation of 364
+366|C|NOISE|-|process instruction about documenting and incrementing todos
+367|B|DEFERRED|AGENTS.md rule 34|push the second release is a release action; rule 34
+368|A|DONE|rust/crates/omega-bridge/src/server.rs:763|parallel warmups with a bounded budget; 300s call timeout
+369|C|NOISE|-|operator question about which release bins are windows x64
+370|C|NOISE|-|continue working
+371|A|DONE|rust/crates/omega-bridge/src/server.rs:967|the bridge answers its own 401; the writers embed the bridge token
+372|A|PARTIAL|rust/crates/omega-installer/src/lib.rs:1591|windows elevation is a TODO stub; no windows installer bundle built
+373|A|PARTIAL|rust/crates/omega-cmd-auto-services/src/main.rs:30|env refresh done; the register command absent; no windows bundle
+374|A|DONE|rust/crates/omega-autosvc/src/clients.rs:1513|the port's mcp add block emits clean flags; no unknown flag 60
+375|A|PARTIAL|rust/crates/omega-providers-registry/src/served.rs:71|nvidia/nvidia collapsed and recovery unit shipped; the recover cmd is missing
+376|C|NOISE|-|web research on crushrc builtins; the port's writer implements them

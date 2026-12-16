@@ -1,0 +1,46 @@
+# recheck-2d.tsv — second pass, prompts 335-376, re-checked against CURRENT rust/crates tree (2026-12-15)
+# format: number|old class/old state|new verdict|file:line evidence  ::  [P:"<prompt text anchor>"]
+# Verdicts: NOW DONE / STILL PARTIAL / STILL OPEN / SUPERSEDED / MISCLASSIFIED-DONE-now-STILL-PARTIAL
+# C-HOLDS=noise confirmed, D-HOLDS=out-of-scope confirmed, B-DEFERRED-RULE34=still deferred per AGENTS.md rule 34
+335|C/NOISE|C-HOLDS|answered: all five families landed as provider docs
+336|C/NOISE|C-HOLDS|answered: local provers documented
+337|C/NOISE|C-HOLDS|answered; writers exist for crush/codex/claude/antigravity
+338|C/NOISE|C-HOLDS|answered; cline/roo-code/continue vendored as fixtures
+339|C/NOISE|C-HOLDS|answered; GUI-only tools kept as documented uniqueness cases
+340|C/NOISE|C-HOLDS|answered; all five have writers
+341|D/OUT-OF-SCOPE|D-HOLDS|Go-tree perf audit
+342|A/DONE|NOW DONE|whole config group wired (main.rs:73-79; configcmd.rs:52 config_usage)
+343|A/PARTIAL|NOW DONE|catalogue now ships for providers AND clients; handling in code: omega-bridge/src/upstream.rs limit_scope, server.rs bench+rotate+log-never-silent
+344|C/NOISE|C-HOLDS|answered - the same corpus exists
+345|B/DEFERRED|STILL DEFERRED|AGENTS.md:190-195; packaging port is deb/rpm/formula only
+346|A/DONE|NOW DONE|typed media probes under a fixed deadline service.rs:1197-1201
+347|B/DEFERRED|STILL DEFERRED|AGENTS.md:190-195 - starting the live service is the port-release moment
+348|A/PARTIAL|NOW DONE|root README.md:1-217 covers everything including "The Rust port"; 9-part user manual omega/docs/user/
+349|C/NOISE|C-HOLDS|continuation notice replaying 347
+350|C/NOISE|C-HOLDS|continuation notice replaying the 339 research
+351|C/NOISE|C-HOLDS|continuation notice replaying provider research
+352|A/DONE|NOW DONE|the goose 401s were the direct-endpoint symptom; goose is bridge-pointed with the bridge credential
+353|A/DONE|NOW DONE|same bridge default covers HMS accounts
+354|C/NOISE|C-HOLDS|answered; the writers implement custom_providers fields
+355|A/DONE|NOW DONE|bridge is the default: defaults.rs:70,356,385,390 rotation:"bridge"
+356|A/DONE|NOW DONE|one endpoint, one credential, family-qualified ids
+357|A/PARTIAL|STILL PARTIAL|manifest+updater parse windows-arm64/darwin but the packager builds only .deb/.rpm/Homebrew formula
+358|A/DONE|NOW DONE|token --bridge flag exists; writers register provider+models together
+359|A/DONE|NOW DONE|crushrc writer emits `provider add <family>` before every `model add`
+360|A/DONE|NOW DONE|system-tied contract documented (rust/INSTALLER-CONTRACT.md:11)
+361|A/DONE|NOW DONE|per-platform system-wide table; installer Program Files and /usr/bin service path
+362|A/DONE|NOW DONE|all eight writers registered, not only crush
+363|A/DONE|NOW DONE|bridge-vs-direct toggle + least_used same-family spread
+364|A/PARTIAL|NOW DONE|emulation corpus now exists: rust/configs/fixtures/ driven by rust/crates/omega-autosvc/tests/client_config_fixtures.rs
+365|C/NOISE|C-HOLDS|method constraint honoured: fixtures are vendored files, not clones
+366|C/NOISE|MISCLASSIFIED-NOW-DONE|should be A/DONE: codified as AGENTS.md rule 49
+367|B/DEFERRED|STILL DEFERRED|AGENTS.md:190-195 - the second-release push is a deploy action
+368|A/DONE|NOW DONE|parallel warmups under a bounded budget and call_timeout 300s
+369|C/NOISE|C-HOLDS|answered by the release naming the port parses
+370|C/NOISE|C-HOLDS|pure continuation
+371|A/DONE|NOW DONE|bridge answers its own 401; writers embed the bridge token
+372|A/PARTIAL|NOW DONE|elevation+setup shipped: omega-cmd-setup UAC, omega-installer is_elevated/elevated_probe, Program Files install plan; still missing a Windows installer bundle
+373|A/PARTIAL|NOW DONE|register DONE (register.rs); `recover` NOW DONE too (recover.rs landed, cli.rs dispatch, 9 tests); env refresh Unix-only (the Windows HKCU path is still unported)
+374|A/DONE|NOW DONE|crushrc mcp add emits clean flags
+375|A/PARTIAL|NOW DONE|`recover` is implemented: recover.rs + the cli.rs dispatch arm + 9 hermetic tests, and the installer's recovery units now have a command to exec
+376|C/NOISE|C-HOLDS|answered; the writer emits the exact builtins

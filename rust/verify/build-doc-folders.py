@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Creates the per-provider and per-software documentation folders.
+
+NEXT-BIG-THING.md parts 8/9/10: every provider and every software gets its own
+folder holding the same four documents, so a reader finds the same thing in the
+same place everywhere. The operator's clarification on 2026-12-13 removed any
+ceiling on the count and made Crush a research target like every other client.
+
+The folder is created from the inventory rows, so a new provider is a new row
+and its folder appears without a code change. A row the inventory flags as
+do-not-ship still gets its folder: the flag is a shipping gate, not a reason to
+skip the research, because the research is what tells us whether the flag can be
+lifted.
+"""
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIGS = HERE.parent.parent / "rust" / "configs"
+DOCS = HERE.parent.parent / "rust" / "docs"
+
+PROVIDER_README = """# {prefix} — {display_name}
+
+**Slot in the inventory:** `{prefix}` in `rust/configs/providers.100.md`
+**Verification date:** 2026-12-13 · **Method:** {method}
+**Live probe result:** {probe}
+
+## Identity
+
+| Field | Value |
+|---|---|
+| Env stem (`<PROVIDER>_AGENT_<n>`) | `{prefix}_AGENT_<n>` |
+| Key prefix | {key_prefix} |
+| Base URL | `{base_url}` |
+| Wire API | {wire_api} |
+| Marks free ids with a suffix | {free_suffix} |
+| Catalog carries per-model pricing | {has_pricing} |
+| Tier / allowance endpoint | {tier_url} |
+
+## What is verified, and what is not
+
+{unverified}
+
+## What only a key can tell us
+
+Tier and plan (free vs paid, rate limits, concurrency, mid-life upgrades), which
+models this particular key may call and on what terms, whether a specific
+`:free` id is currently callable, and the true context window, max output
+tokens, modality support and reasoning-effort surface per model. None of it may
+be inferred from this file and written into settings or code (AGENTS.md rule
+38).
+
+## Standard
+
+This folder holds the same four documents as every other provider: `README.md`,
+`status-codes.md`, `messages.md` and `behaviours.md`. Anything the original
+platform documents belongs here (NEXT-BIG-THING.md parts 8-10).
+"""
+
+SOFTWARE_README = """# {name}
+
+**Slot in the inventory:** `{name}` in `rust/configs/software.40.md`
+**Verification date:** 2026-12-13 · **Method:** {method}
+
+## Identity
+
+| Field | Value |
+|---|---|
+| Config path (Linux) | `{linux}` |
+| Config path (macOS) | `{darwin}` |
+| Config path (Windows) | `{windows}` |
+| Config format | {format} |
+| Schema documentation | {schema} |
+| Has a providers/model-list section | {providers} |
+| Source repository | {repo} |
+| License | {license} |
+
+## What is verified, and what is not
+
+{unverified}
+
+## Config structure sources
+
+The exact repository files that define this client's config structure and format
+are listed in `rust/configs/software.40-sources.md`. Those are the files to
+vendor as fixtures and turn into tests (NEXT-BIG-THING.md part 7).
+
+## Standard
+
+This folder holds the same four documents as every other software: `README.md`,
+`status-codes.md`, `messages.md` and `behaviours.md`. Anything the original
+platform documents belongs here (NEXT-BIG-THING.md parts 8-10).
+"""
+
+STATUS_CODES = """# {name} — status codes
+
+Every status code this {kind} returns, with the reason for it and what the caller
+must do. The routing decision is only as good as this table: a status treated as
+a limit when it is a rejection benches the wrong thing, and a status treated as a
+rejection when it is a transient overflow drops a call that a five-second wait
+would have cleared.
+
+## To be researched
+
+| Status | Meaning | Info / Warning / Error | What the caller must do | Evidence |
+|---|---|---|---|---|
+
+Fill from the platform's own documentation and from live responses. Cite the
+source for each row; an uncited row is a guess, and a guess is what this folder
+exists to prevent.
+"""
+
+MESSAGES = """# {name} — messages
+
+The literal message text or shape this {kind} returns, mapped to the status code
+that carries it, so a message can be recognised rather than guessed at. The
+bridge answers a provider's own words when it relays an error; this table is how
+a reader knows which words mean what.
+
+## To be researched
+
+| Status | Message (verbatim where possible) | What it means | What the caller must do | Evidence |
+|---|---|---|---|---|
+"""
+
+BEHAVIOURS = """# {name} — behaviours
+
+Everything else that affects agentic work, so long as the original platform
+documents it: rate limits and the headers that report them, retry and backoff
+semantics, streaming behaviour, concurrency limits, tier transitions, timeouts,
+pagination, idempotency, and every scenario that changes what a call should do.
+
+## To be researched
+
+| Behaviour | What it is | Effect on routing | Evidence |
+|---|---|---|---|
+"""
+
+INDEX = """# Documentation index — {kind}
+
+One folder per {kind}, each with the same four documents (`README.md`,
+`status-codes.md`, `messages.md`, `behaviours.md`). Generated by
+`rust/verify/build-doc-folders.py` from the inventories in `rust/configs/`.
+
+## Folders
+
+{rows}
+"""
+
+
+def rows_from(path, columns):
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        if not line.startswith("| ") or line.startswith("|---") or line.startswith("| #"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < len(columns):
+            continue
+        out.append(dict(zip(columns, cells)))
+    return out
+
+
+PROVIDER_COLUMNS = [
+    "prefix", "display_name", "key_prefix", "base_url", "wire_api",
+    "free_suffix", "has_pricing", "tier_url", "notes",
+]
+SOFTWARE_COLUMNS = [
+    "index", "name", "linux", "darwin", "windows", "format", "schema",
+    "providers", "repo", "license",
+]
+
+
+def method_for(notes):
+    if "probe:200" in notes:
+        return "live unauthenticated route probe answered 200; catalog public"
+    if "probe:401" in notes or "probe:403" in notes or "probe:400" in notes:
+        return "live unauthenticated route probe answered 401/403/400 (route exists)"
+    if "docs" in notes:
+        return "first-party documentation"
+    if "existing family" in notes:
+        return "shipped family in `defaults.rs`; base URL already live in the port"
+    return "not established from this host — see the inventory row"
+
+
+def unverified_for(notes):
+    flagged = [part.strip() for part in notes.split(";") if "flag:" in part or "UNVERIFIED" in part]
+    if flagged:
+        return "\n".join(f"- **DO NOT SHIP until confirmed.** {part}" for part in flagged)
+    return "- Base URL proven by the method above. Tier, catalogue and capabilities still need a key."
+
+
+def write_new(path: Path, content: str) -> bool:
+    """Write a document only when it does not already carry research.
+
+    Regenerating the folder skeleton must never destroy what an agent has
+    written: this generator is rerun whenever a new provider row appears, and a
+    run that overwrote populated files wiped 4,457 cited rows once already. A
+    file that exists is left exactly as it is — including one that is still the
+    skeleton, because an agent may be mid-write on it right now.
+    """
+    if path.exists():
+        return False
+    path.write_text(content)
+    return True
+
+
+def main():
+    providers = rows_from(CONFIGS / "providers.100.md", PROVIDER_COLUMNS)
+    softwares = rows_from(CONFIGS / "software.40.md", SOFTWARE_COLUMNS)
+    if not providers:
+        print("no provider rows parsed", file=sys.stderr)
+        return 1
+
+    made = 0
+    lines = []
+    for row in providers:
+        prefix = row["prefix"].strip()
+        if not prefix or prefix == "prefix":
+            continue
+        folder = DOCS / "providers" / prefix
+        folder.mkdir(parents=True, exist_ok=True)
+        write_new(folder / "README.md", PROVIDER_README.format(
+            prefix=prefix,
+            display_name=row["display_name"],
+            method=method_for(row["notes"]),
+            probe=row["notes"].split(";")[0].strip(),
+            key_prefix=row["key_prefix"],
+            base_url=row["base_url"],
+            wire_api=row["wire_api"],
+            free_suffix=row["free_suffix"],
+            has_pricing=row["has_pricing"],
+            tier_url=row["tier_url"],
+            unverified=unverified_for(row["notes"]),
+        ))
+        write_new(folder / "status-codes.md", STATUS_CODES.format(name=prefix, kind="provider"))
+        write_new(folder / "messages.md", MESSAGES.format(name=prefix, kind="provider"))
+        write_new(folder / "behaviours.md", BEHAVIOURS.format(name=prefix, kind="provider"))
+        lines.append(f"- [`{prefix}`](providers/{prefix}/README.md) — {row['display_name']}")
+        made += 1
+
+    software_lines = []
+    for row in softwares:
+        name = row["name"].strip()
+        if not name or name == "name" or name.startswith("UNVERIFIED"):
+            continue
+        slug = name.lower().replace(" ", "-").replace(".", "")
+        folder = DOCS / "software" / slug
+        folder.mkdir(parents=True, exist_ok=True)
+        write_new(folder / "README.md", SOFTWARE_README.format(
+            name=name,
+            method="see the inventory row",
+            linux=row["linux"],
+            darwin=row["darwin"],
+            windows=row["windows"],
+            format=row["format"],
+            schema=row["schema"],
+            providers=row["providers"],
+            repo=row["repo"],
+            license=row["license"],
+            unverified="- See `rust/configs/software.40.md` for this row's verification state.",
+        ))
+        write_new(folder / "status-codes.md", STATUS_CODES.format(name=name, kind="software"))
+        write_new(folder / "messages.md", MESSAGES.format(name=name, kind="software"))
+        write_new(folder / "behaviours.md", BEHAVIOURS.format(name=name, kind="software"))
+        software_lines.append(f"- [`{name}`](software/{slug}/README.md)")
+        made += 1
+
+    DOCS.mkdir(parents=True, exist_ok=True)
+    (DOCS / "providers" / "README.md").write_text(
+        INDEX.format(kind="provider", rows="\n".join(lines))
+    )
+    (DOCS / "software" / "README.md").write_text(
+        INDEX.format(kind="software", rows="\n".join(software_lines))
+    )
+    print(f"created {made} folders ({len(lines)} providers, {len(software_lines)} softwares)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
