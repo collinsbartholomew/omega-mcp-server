@@ -15,7 +15,7 @@
 
 #![allow(dead_code)] // the storage subset: the predicate and row APIs land with the store work.
 use crate::format::Value;
-use crate::pager::{PageNo, Pager, Table};
+use crate::pager::{Pager, Table};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -25,30 +25,30 @@ use std::path::Path;
 // ---------------------------------------------------------------------------
 
 /// A single row of data: column name -> value.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DataRow {
-    pub(crate) values: BTreeMap<String, Value>,
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DataRow {
+    pub values: BTreeMap<String, Value>,
 }
 
 impl DataRow {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         DataRow {
             values: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn get(&self, column: &str) -> Option<&Value> {
+    pub fn get(&self, column: &str) -> Option<&Value> {
         self.values.get(column)
     }
 
-    pub(crate) fn as_text(&self, column: &str) -> Option<&str> {
+    pub fn as_text(&self, column: &str) -> Option<&str> {
         self.values.get(column).and_then(|v| match v {
             Value::Text(s) => Some(s.as_str()),
             _ => None,
         })
     }
 
-    pub(crate) fn as_i64(&self, column: &str) -> Option<i64> {
+    pub fn as_i64(&self, column: &str) -> Option<i64> {
         self.values.get(column).and_then(|v| match v {
             Value::Integer(i) => Some(*i),
             _ => None,
@@ -62,7 +62,7 @@ impl DataRow {
 
 /// A query predicate: a boolean expression over row values.
 #[derive(Debug, Clone)]
-pub(crate) enum Predicate {
+pub enum Predicate {
     /// `column = value`
     Eq { column: String, value: Value },
     /// `column <> value`
@@ -80,7 +80,7 @@ pub(crate) enum Predicate {
 }
 
 impl Predicate {
-    pub(crate) fn eq(column: impl Into<String>, value: Value) -> Self {
+    pub fn eq(column: impl Into<String>, value: Value) -> Self {
         Predicate::Eq {
             column: column.into(),
             value,
@@ -140,9 +140,9 @@ fn values_eq(a: &Value, b: &Value) -> bool {
 
 /// `ORDER BY column ASC|DESC`.
 #[derive(Debug, Clone)]
-pub(crate) struct OrderBy {
-    pub(crate) column: String,
-    pub(crate) ascending: bool,
+pub struct OrderBy {
+    pub column: String,
+    pub ascending: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -150,16 +150,16 @@ pub(crate) struct OrderBy {
 // ---------------------------------------------------------------------------
 
 /// Metadata for one table: schema, root page, in-memory rows.
-pub(crate) struct TableInfo {
-    pub(crate) columns: Vec<String>, // column names in declaration order
-    pub(crate) key_col: String,      // primary key column name
-    pub(crate) key_col_idx: usize,   // index of key column in columns
-    pub(crate) root_page: PageNo,    // b-tree root page number
-    pub(crate) rows: Table,          // in-memory rows
+pub struct TableInfo {
+    pub columns: Vec<String>, // column names in declaration order
+    pub key_col: String,      // primary key column name
+    pub key_col_idx: usize,   // index of key column in columns
+    pub root_page: u32,       // b-tree root page number
+    pub(crate) rows: Table,   // in-memory rows
 }
 
 impl TableInfo {
-    pub(crate) fn col_idx(&self, name: &str) -> Option<usize> {
+    pub fn col_idx(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c == name)
     }
 
@@ -185,14 +185,14 @@ impl TableInfo {
 ///
 /// All queries execute against in-memory tables; mutations are persisted by
 /// rewriting the table's root b-tree page on `sync`.
-pub(crate) struct Database {
+pub struct Database {
     pager: Pager,
     tables: BTreeMap<String, TableInfo>,
 }
 
 impl Database {
     /// Open an existing database file, or create it if it does not exist.
-    pub(crate) fn open_or_create(path: &Path) -> io::Result<Self> {
+    pub fn open_or_create(path: &Path) -> io::Result<Self> {
         let pager = Pager::open_or_create(path)?;
         Ok(Database {
             pager,
@@ -200,14 +200,26 @@ impl Database {
         })
     }
 
+    /// Find an existing table's b-tree root page from `sqlite_schema`.
+    ///
+    /// A database the `sqlite3` CLI or another writer created does not place
+    /// its tables on predictable page numbers, so callers that did not create
+    /// the table themselves must resolve its root page by name first. Returns
+    /// `Ok(None)` when the table is absent.
+    pub fn find_table_root(&mut self, name: &str) -> io::Result<Option<u32>> {
+        self.pager.find_table_root(name)
+    }
+
     /// Register an existing table (reads its rows from the b-tree root page).
-    /// `key_col` is the name of the TEXT primary key column.
-    pub(crate) fn attach_table(
+    /// `key_col` is the name of the TEXT primary key column; `root_page` is
+    /// the page the table's b-tree root was allocated on (returned by
+    /// [`Database::create_table`] when the table was created).
+    pub fn attach_table(
         &mut self,
         name: &str,
         columns: Vec<String>,
         key_col: &str,
-        root_page: PageNo,
+        root_page: u32,
     ) -> io::Result<()> {
         let key_col_idx = columns.iter().position(|c| c == key_col).ok_or_else(|| {
             io::Error::new(
@@ -231,12 +243,12 @@ impl Database {
     }
 
     /// Create a new empty table and attach it. Returns the root page number.
-    pub(crate) fn create_table(
+    pub fn create_table(
         &mut self,
         name: &str,
         columns: Vec<String>,
         key_col: &str,
-    ) -> io::Result<PageNo> {
+    ) -> io::Result<u32> {
         let root_page = self.pager.create_empty_table()?;
         let key_col_idx = columns.iter().position(|c| c == key_col).ok_or_else(|| {
             io::Error::new(
@@ -265,7 +277,7 @@ impl Database {
     }
 
     /// `SELECT columns FROM table WHERE predicate ORDER BY ... LIMIT ...`
-    pub(crate) fn select_rows(
+    pub fn select_rows(
         &self,
         table: &str,
         columns: &[String], // empty = all columns
@@ -331,12 +343,7 @@ impl Database {
 
     /// `INSERT INTO table (key_col, ...) VALUES (...)` — the key is the
     /// primary key; remaining values map to the non-key columns in order.
-    pub(crate) fn insert_row(
-        &mut self,
-        table: &str,
-        key: &str,
-        values: &[Value],
-    ) -> io::Result<u64> {
+    pub fn insert_row(&mut self, table: &str, key: &str, values: &[Value]) -> io::Result<u64> {
         let info = self
             .tables
             .get_mut(table)
@@ -366,7 +373,7 @@ impl Database {
     /// `UPDATE table SET assignments WHERE predicate` with compare-and-swap
     /// on the key: only update if the row exists and matches the predicate.
     /// Returns true if a row was updated.
-    pub(crate) fn update_row(
+    pub fn update_row(
         &mut self,
         table: &str,
         key: &str,
@@ -417,7 +424,7 @@ impl Database {
 
     /// `DELETE FROM table WHERE predicate` — delete the row with the given
     /// key if it matches the predicate. Returns true if a row was deleted.
-    pub(crate) fn delete_row(
+    pub fn delete_row(
         &mut self,
         table: &str,
         key: &str,
@@ -453,7 +460,7 @@ impl Database {
     }
 
     /// `SELECT COUNT(*) FROM table WHERE predicate`
-    pub(crate) fn count_rows(&self, table: &str, predicate: Option<&Predicate>) -> io::Result<i64> {
+    pub fn count_rows(&self, table: &str, predicate: Option<&Predicate>) -> io::Result<i64> {
         let info = self
             .tables
             .get(table)
@@ -471,7 +478,7 @@ impl Database {
     }
 
     /// `SELECT MAX(rowid) FROM table WHERE predicate`
-    pub(crate) fn max_rowid(&self, table: &str, predicate: Option<&Predicate>) -> io::Result<i64> {
+    pub fn max_rowid(&self, table: &str, predicate: Option<&Predicate>) -> io::Result<i64> {
         let info = self
             .tables
             .get(table)
@@ -524,7 +531,7 @@ impl Database {
     }
 
     /// Flush all dirty pages and the header to disk.
-    pub(crate) fn sync(&mut self) -> io::Result<()> {
+    pub fn sync(&mut self) -> io::Result<()> {
         self.pager.sync()
     }
 

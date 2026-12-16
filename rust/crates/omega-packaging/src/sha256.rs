@@ -78,18 +78,23 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     result
 }
 
-/// Helper to decode hex string to bytes (no external crate)
-#[allow(dead_code)]
-fn hex_decode(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_root(tag: &str) -> std::path::PathBuf {
+        // Use target/test-tmp to avoid /tmp quota issues
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmpdir = std::env::var("CARGO_TARGET_TMPDIR")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("target"));
+        let root = tmpdir.join(format!("test-tmp/{tag}-{}-{}", std::process::id(), unique));
+        std::fs::create_dir_all(&root).expect("create test root");
+        root
+    }
 
     #[test]
     fn test_sha256_empty() {
@@ -130,7 +135,7 @@ mod tests {
 
     #[test]
     fn test_sha256_file() {
-        let dir = std::env::temp_dir();
+        let dir = test_root("sha256");
         let test_file = dir.join("test_sha256_input");
         std::fs::write(&test_file, b"test content for hashing").unwrap();
 

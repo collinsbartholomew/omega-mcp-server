@@ -12,3 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 omega-jobs = { path = "../omega-jobs" }
+omega-middleware = { path = "../omega-middleware" }
+omega-health = { path = "../omega-health" }
+omega-config = { path = "../omega-config" }

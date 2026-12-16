@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::{JsonValue, object_get, parse_json_value};
 use crate::gemini::responses_error;
-use crate::http::{Request, Response};
+use crate::http::{MAX_REQUEST_BODY, Request, Response};
 use crate::server::{
     ChatChunk, ChatUsage, ForwardError, Server, limit_message, reader_of, retry_after_header,
     take_body,
@@ -1015,6 +1015,18 @@ impl Server {
                 .push(("Allow".to_string(), "POST".to_string()));
             return response;
         }
+        // Check body size before parsing JSON, matching Go's readChatBody
+        // which applies the 32 MiB cap so an oversized body gets 413
+        // instead of a JSON parse error.
+        if request.body.len() as u64 > MAX_REQUEST_BODY {
+            return responses_error(
+                413,
+                "request body too large",
+                "invalid_request_error",
+                "request_too_large",
+                0,
+            );
+        }
         let Some(parsed) = parse_request(&request.body) else {
             return responses_error(
                 400,
@@ -1092,7 +1104,7 @@ impl Server {
             );
         }
         if !account.is_empty() {
-            self.note_success(&account);
+            self.note_success(&account, &call.model);
         }
         // A client that asked for a stream, or a provider that answered with
         // one, gets the stream either way.
@@ -1129,7 +1141,7 @@ mod tests {
     use std::time::Duration;
 
     fn bridge(accounts: Vec<Account>) -> Server {
-        let mut server = Server::new(Config {
+        let server = Server::new(Config {
             bind: "127.0.0.1".to_string(),
             port: 0,
             auth_token: "tok".to_string(),
@@ -1137,6 +1149,7 @@ mod tests {
             state_dir: String::new(),
             accounts,
             cooldown: Duration::from_secs(120),
+            ..Default::default()
         });
         server.set_catalog(vec![CatalogEntry {
             seen_at: None,
@@ -1158,6 +1171,9 @@ mod tests {
             family: "thresp".to_string(),
             base_url: url.to_string(),
             key: format!("k{id}"),
+            free_suffix: false,
+            api_key_header: String::new(),
+            extra_headers: Default::default(),
         }
     }
 
@@ -1475,7 +1491,7 @@ mod tests {
 
     #[test]
     fn a_roster_model_answers_retryable_not_unknown() {
-        let mut server = bridge(vec![account("1", Loopback::json("{}").url())]);
+        let server = bridge(vec![account("1", Loopback::json("{}").url())]);
         // An empty catalog leaves the roster remembering the model it served,
         // so a gated model answers retryable rather than unknown.
         server.set_catalog(Vec::new());
@@ -1572,9 +1588,9 @@ mod tests {
         let response = server.route(&post(r#"{"model":"thresp/a:free","input":"hi"}"#));
         assert_eq!(response.status, 200, "{}", body_of(&response));
         assert!(body_of(&response).contains(r#""output_text":"rotated""#));
-        // The benched account is out of the rotation until its cooldown lifts.
-        assert!(server.account_cooling("1"));
-        assert!(!server.account_cooling("2"));
+        // The benched account is out of the rotation for that model until its cooldown lifts.
+        assert!(server.account_cooling("1", "thresp/a:free"));
+        assert!(!server.account_cooling("2", "thresp/a:free"));
     }
 
     #[test]

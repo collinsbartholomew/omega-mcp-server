@@ -11,4 +11,7 @@ name = "omega_packaging"
 path = "src/lib.rs"
 
 [dependencies]
-sha2 = { version = "0.10", default-features = false, features = ["std"] }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+flate2 = { workspace = true }

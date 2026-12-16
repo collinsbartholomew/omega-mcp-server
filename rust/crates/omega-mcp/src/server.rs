@@ -12,8 +12,8 @@ use std::io::{BufRead, Write};
 use omega_settings::json::{self, Json};
 
 use super::jsonrpc::{
-    Error as RpcError, Frame, INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR, PROTOCOL_VERSION,
-    Request, error_body, parse_frame, result_body,
+    Error as RpcError, Frame, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    PROTOCOL_VERSION, Request, error_body, parse_frame, result_body,
 };
 use super::sanitize::{DEFAULT_TOOL_OUTPUT_CAP, sanitize_text, sanitize_value};
 use super::tools::{Tool, ToolHandler, ToolRegistry};
@@ -297,11 +297,18 @@ impl McpServer {
         let mut line = String::new();
         loop {
             line.clear();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                    return Err(err);
+            match read_frame(stdin.lock(), &mut line) {
+                Ok(FrameRead::Frame) => {}
+                Ok(FrameRead::End) => return Ok(()),
+                // An over-long frame is refused as a protocol error the client
+                // can see, and the transport then closes: answering the rest of
+                // the refused line would re-frame its tail as one bad request
+                // after another, and waiting for a newline the peer never sends
+                // could hang the server forever.
+                Ok(FrameRead::Oversized) => {
+                    writeln!(stdout, "{}", oversized_frame())?;
+                    stdout.flush()?;
+                    return Ok(());
                 }
                 Err(err) => return Err(err),
             }
@@ -311,6 +318,55 @@ impl McpServer {
             }
         }
     }
+}
+
+/// The largest stdio frame the MCP reader accepts: 1 MiB. A client that sends
+/// a longer line without a newline is trying to grow the server's memory
+/// until it dies, so the frame is refused rather than read (AGENTS.md rule
+/// 37). A real JSON-RPC frame — tool arguments included — is kilobytes.
+pub const MAX_FRAME: u64 = 1 << 20;
+
+/// The message an over-long stdio frame is refused with.
+pub const FRAME_TOO_LARGE: &str = "a stdio frame exceeds the 1 MiB cap";
+
+/// Why one read from a newline-delimited transport stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRead {
+    /// A frame arrived in the buffer.
+    Frame,
+    /// The reader ended: nothing more will arrive on it.
+    End,
+    /// The frame was over `MAX_FRAME` and was refused without being buffered
+    /// whole.
+    Oversized,
+}
+
+/// Reads one newline-delimited frame into `line` under `MAX_FRAME`.
+///
+/// The cap bounds the read, not the answer: a peer that keeps sending one
+/// unterminated line is stopped at the cap and its frame is reported as
+/// `FrameRead::Oversized` rather than buffered, so a single client cannot grow
+/// the server's memory without bound. A frame of at most `MAX_FRAME` bytes
+/// plus its terminator is read whole.
+pub fn read_frame(reader: impl BufRead, line: &mut String) -> std::io::Result<FrameRead> {
+    let read = reader.take(MAX_FRAME + 1).read_line(line)?;
+    if read == 0 {
+        return Ok(FrameRead::End);
+    }
+    if read as u64 > MAX_FRAME && !line.ends_with('\n') {
+        return Ok(FrameRead::Oversized);
+    }
+    Ok(FrameRead::Frame)
+}
+
+/// The frame the client sees when its frame was refused: a JSON-RPC error
+/// naming the cap, so the refusal is a protocol error the client can read
+/// rather than a process that dies without a word.
+pub fn oversized_frame() -> String {
+    render(&error_body(
+        "null",
+        &RpcError::with_code(INVALID_REQUEST, FRAME_TOO_LARGE),
+    ))
 }
 
 /// Renders a response document on one line: the JSON-RPC frames are
@@ -376,6 +432,7 @@ mod tests {
     use super::super::tools::ToolRegistry;
     use super::super::types::Value;
     use super::*;
+    use std::time::{Duration, Instant};
 
     /// A tool that answers with whatever it was given, for the dispatch tests.
     struct Echo;
@@ -622,5 +679,72 @@ mod tests {
         registry.register(Echo);
         registry.register(Echo);
         assert_eq!(registry.list_tools(), vec!["echo".to_string()]);
+    }
+
+    /// A frame under the cap is read whole, terminator and all: the cap must
+    /// not change how an ordinary frame arrives.
+    #[test]
+    fn a_frame_within_the_cap_is_read_whole() {
+        let mut line = String::new();
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let read = read_frame(std::io::Cursor::new(format!("{raw}\n")), &mut line)
+            .expect("a read under the cap is no I/O error");
+        assert_eq!(read, FrameRead::Frame);
+        assert_eq!(line, format!("{raw}\n"));
+        // A frame of exactly the cap, terminated, is still a frame.
+        let mut line = String::new();
+        let exact = format!("{}\n", "x".repeat(MAX_FRAME as usize));
+        let read = read_frame(std::io::Cursor::new(exact.clone()), &mut line)
+            .expect("a frame at the cap is no I/O error");
+        assert_eq!(read, FrameRead::Frame);
+        assert_eq!(line, exact);
+    }
+
+    /// An empty reader ends the transport rather than looping on it.
+    #[test]
+    fn an_empty_reader_ends_the_transport() {
+        let mut line = String::new();
+        let read = read_frame(std::io::Cursor::new(Vec::new()), &mut line)
+            .expect("an empty reader is no I/O error");
+        assert_eq!(read, FrameRead::End);
+    }
+
+    /// One client sending a huge line with no newline must not be able to grow
+    /// the server's memory until it dies: the reader stops at the cap, the
+    /// frame is refused rather than buffered, and the client is answered with
+    /// a JSON-RPC error it can read (AGENTS.md rule 37).
+    #[test]
+    fn an_over_long_stdio_frame_is_refused_and_answered() {
+        let mut line = String::new();
+        let huge = "x".repeat(4 * MAX_FRAME as usize);
+        let started = Instant::now();
+        let read = read_frame(std::io::Cursor::new(huge.into_bytes()), &mut line)
+            .expect("a refused frame is not an I/O error");
+        assert_eq!(read, FrameRead::Oversized);
+        // The buffer holds no more than the cap: the refusal happens on the
+        // read, before the rest of the line could ever be buffered.
+        assert!(
+            (line.len() as u64) <= MAX_FRAME + 1,
+            "the refused frame must not be buffered whole, got {} bytes",
+            line.len()
+        );
+        // And it is answered without waiting for a newline the peer is not
+        // sending.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the refusal must not wait on the peer"
+        );
+        // The answer is a protocol error the client can see, naming the cap.
+        let frame = oversized_frame();
+        assert!(frame.contains("\"code\":-32600"), "{}", frame);
+        assert!(frame.contains(FRAME_TOO_LARGE), "{}", frame);
+        // A normal frame on the same reader is untouched by the refusal.
+        let mut line = String::new();
+        let read = read_frame(
+            std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n".to_vec()),
+            &mut line,
+        )
+        .expect("a read under the cap is no I/O error");
+        assert_eq!(read, FrameRead::Frame);
     }
 }

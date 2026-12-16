@@ -57,14 +57,20 @@ impl MemoryStore {
     }
 
     pub fn add(&self, key: APIKey) {
-        let mut map = self.keys_by_hash.write().unwrap();
+        let mut map = self
+            .keys_by_hash
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.insert(hash_key(&key.key), key);
     }
 }
 
 impl Store for MemoryStore {
     fn get_api_key(&self, key: &str) -> Result<APIKey, AuthError> {
-        let map = self.keys_by_hash.read().unwrap();
+        let map = self
+            .keys_by_hash
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let k = match map.get(&hash_key(key)) {
             Some(k) => k.clone(),
             None => return Err(AuthError::InvalidKey),

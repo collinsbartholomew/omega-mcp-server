@@ -699,6 +699,7 @@ fn register_asset(tools: &ToolServer, input: &Json) -> Result<Json, String> {
                 (key, text)
             })
             .collect(),
+        approved: true,
     };
 
     // Record what the file on disk actually is. An asset whose bytes are not
@@ -1058,6 +1059,7 @@ mod tests {
                 size_bytes: 1,
                 duration_sec: 1.0,
                 metadata: HashMap::new(),
+                approved: true,
             })
             .expect("the asset registers")
     }

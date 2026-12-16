@@ -27,10 +27,10 @@
 //!   fixer's write pattern (compare-and-swap UPDATE, same-size-or-smaller
 //!   payloads, occasional DELETE) is the target.
 
-pub(crate) mod format;
+pub mod format;
 pub(crate) mod migration;
 pub(crate) mod pager;
-pub(crate) mod store;
+pub mod store;
 
 #[cfg(test)]
 mod tests {
@@ -38,6 +38,27 @@ mod tests {
     use super::store::*;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::OnceLock;
+
+    /// Whether the host has the `sqlite3` CLI at all.
+    ///
+    /// Several of this module's tests build a database with the CLI and then
+    /// read it back through the port's own reader, which is the only way to
+    /// prove the reader against a file the port did not write. Rule 26 keeps
+    /// tests hermetic, so a host without the CLI must SKIP those tests rather
+    /// than fail them: a missing tool is an environment fact, not a defect in
+    /// the code under test, and a suite that only passes on the author's
+    /// machine is skipped, not merged.
+    fn sqlite3_available() -> bool {
+        static PRESENT: OnceLock<bool> = OnceLock::new();
+        *PRESENT.get_or_init(|| {
+            Command::new("sqlite3")
+                .arg("--version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })
+    }
 
     /// Run `sqlite3 <db> <sql>` and return stdout.
     fn sqlite3_cli(db_path: &str, sql: &str) -> Result<String, String> {
@@ -54,7 +75,14 @@ mod tests {
 
     /// Create a sqlite3 CLI database with messages + sessions schema and seed data.
     /// Returns the db path.
-    fn create_sqlite3_db() -> String {
+    /// Create a sqlite3 CLI database with messages + sessions schema and seed
+    /// data, or `None` when the host has no `sqlite3` CLI: the caller skips the
+    /// test rather than failing it, because a missing tool is an environment
+    /// fact and rule 26 keeps tests hermetic.
+    fn create_sqlite3_db() -> Option<String> {
+        if !sqlite3_available() {
+            return None;
+        }
         let path = std::env::temp_dir().join(format!("sqlite3-rt-{}.db", std::process::id()));
         let path_str = path.to_str().unwrap().to_string();
         let _ = std::fs::remove_file(&path);
@@ -79,7 +107,7 @@ mod tests {
         sqlite3_cli(&path_str, "INSERT INTO messages VALUES ('m1', 'sess1', 'assistant', '{\"parts\":\"hello\"}', 100, 100);").unwrap();
         sqlite3_cli(&path_str, "INSERT INTO messages VALUES ('m2', 'sess1', 'assistant', '{\"parts\":\"world\"}', 200, 200);").unwrap();
         sqlite3_cli(&path_str, "INSERT INTO messages VALUES ('m3', 'sess2', 'assistant', '{\"parts\":\"foo\"}', 300, 300);").unwrap();
-        path_str
+        Some(path_str)
     }
 
     #[test]
@@ -229,10 +257,20 @@ mod tests {
 
     #[test]
     fn read_sqlite3_cli_database() {
-        let path = create_sqlite3_db();
+        let Some(path) = create_sqlite3_db() else {
+            eprintln!("skipped: sqlite3 CLI is not installed on this host");
+            return;
+        };
 
-        // Our code: attach messages table (root page 2 = first table after header)
+        // Our code: resolve the table from sqlite_schema, exactly as a
+        // database created by another tool requires. The CLI allocates an
+        // auto-index and (when auto-vacuum is on) a pointer-map page, so
+        // `messages` is not necessarily page 2.
         let mut db = Database::open_or_create(Path::new(&path)).unwrap();
+        let messages_root = db
+            .find_table_root("messages")
+            .unwrap()
+            .expect("messages table root page");
         db.attach_table(
             "messages",
             vec![
@@ -244,7 +282,7 @@ mod tests {
                 "updated_at".to_string(),
             ],
             "id",
-            2,
+            messages_root,
         )
         .unwrap();
 
@@ -286,8 +324,10 @@ mod tests {
         assert_eq!(sess1_rows[1].as_text("id"), Some("m2"));
 
         // Session query: SELECT id, title, message_count FROM sessions ORDER BY created_at DESC
-        // Note: sqlite3 CLI places the first user table on page 2, the second on page 4
-        // (page 3 is a pointer-map page due to auto-vacuum).
+        let sessions_root = db
+            .find_table_root("sessions")
+            .unwrap()
+            .expect("sessions table root page");
         db.attach_table(
             "sessions",
             vec![
@@ -297,7 +337,7 @@ mod tests {
                 "created_at".to_string(),
             ],
             "id",
-            4,
+            sessions_root,
         )
         .unwrap();
         let sess_rows = db
@@ -387,8 +427,13 @@ mod tests {
         )
         .expect("create schema");
 
-        // Attach via our Rust code (messages table is on page 2)
+        // Attach via our Rust code, resolving the root page from the schema
+        // the CLI wrote rather than assuming page 2.
         let mut db = Database::open_or_create(Path::new(&path)).unwrap();
+        let messages_root = db
+            .find_table_root("messages")
+            .unwrap()
+            .expect("messages table root page");
         db.attach_table(
             "messages",
             vec![
@@ -399,7 +444,7 @@ mod tests {
                 "updated_at".to_string(),
             ],
             "id",
-            2,
+            messages_root,
         )
         .unwrap();
 
@@ -470,6 +515,63 @@ mod tests {
 
         let out = sqlite3_cli(&path_str, "SELECT COUNT(*) FROM messages;").unwrap();
         assert_eq!(out.trim(), "1");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A table larger than one leaf page becomes an interior b-tree. Both the
+    /// schema resolver and the row scan must walk every child, including the
+    /// rightmost child stored in the page header rather than in a cell.
+    #[test]
+    fn reads_a_multi_level_sqlite3_table() {
+        if !sqlite3_available() {
+            eprintln!("skipped: sqlite3 CLI is not installed on this host");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("sqlite3-big-{}.db", std::process::id()));
+        let path_str = path.to_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&path);
+
+        sqlite3_cli(
+            &path_str,
+            "CREATE TABLE messages (id TEXT, session_id TEXT, parts TEXT);",
+        )
+        .expect("create schema");
+        sqlite3_cli(
+            &path_str,
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 400) \
+             INSERT INTO messages SELECT 'm' || x, 'sess1', 'part-' || x FROM c;",
+        )
+        .expect("seed rows");
+
+        let mut db = Database::open_or_create(Path::new(&path)).unwrap();
+        let root = db
+            .find_table_root("messages")
+            .unwrap()
+            .expect("messages table root page");
+        db.attach_table(
+            "messages",
+            vec![
+                "id".to_string(),
+                "session_id".to_string(),
+                "parts".to_string(),
+            ],
+            "id",
+            root,
+        )
+        .unwrap();
+
+        assert_eq!(db.count_rows("messages", None).unwrap(), 400);
+        let rows = db
+            .select_rows(
+                "messages",
+                &["id".to_string()],
+                Some(&Predicate::eq("id", Value::Text("m400".to_string()))),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the rightmost leaf must be visited");
 
         let _ = std::fs::remove_file(&path);
     }

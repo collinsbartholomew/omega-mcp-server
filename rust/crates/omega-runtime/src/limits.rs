@@ -37,6 +37,13 @@ pub fn apply_memory_limit(raw_mib: &str) -> i64 {
     mib
 }
 
+/// The Go-spelling alias of [`apply_memory_limit`] (`ApplyMemoryLimit` in
+/// the Go source).
+#[allow(non_snake_case)]
+pub fn ApplyMemoryLimit(raw_mib: &str) -> i64 {
+    apply_memory_limit(raw_mib)
+}
+
 /// The byte limit most recently applied by [`apply_memory_limit`] (0 until the
 /// first call). This is the value Go handed to `debug.SetMemoryLimit`.
 pub fn memory_limit_bytes() -> i64 {

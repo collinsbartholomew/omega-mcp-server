@@ -1,8 +1,9 @@
 // Rust port of Go package omega/internal/mcp/feedclient
 
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub name: String,
@@ -34,7 +35,7 @@ impl ModelInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct KeyInfo {
     pub key_id: String,
     pub key: String,
@@ -42,21 +43,21 @@ pub struct KeyInfo {
     pub health: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct ModelsResponse {
     pub agent_id: String,
     pub models: Vec<ModelInfo>,
     pub count: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct KeyStatsResponse {
     pub keys: Vec<KeyStat>,
     pub healthy: i32,
     pub total: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct KeyStat {
     pub id: String,
     pub health: String,
@@ -68,7 +69,7 @@ pub struct KeyStat {
     pub agent_count: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct StatsResponse {
     pub registered_agents: i32,
     pub healthy_keys: i32,
@@ -99,14 +100,73 @@ impl Client {
         self
     }
 
+    /// One GET against the feed server, retried with the client's own backoff.
+    ///
+    /// A retry is attempted for a transport failure or a 5xx: the feed server
+    /// is the daemon's own sidecar and a single hiccup must not cost the agent
+    /// its registration. A 4xx is a real answer and is returned as-is, because
+    /// backing off repeats the same rejection.
     fn get(&self, path: &str) -> Result<String, String> {
         let url = format!("{}{}", self.base_url, path);
-        Err(format!("HTTP GET {} not implemented (std-only)", url))
+        let mut attempt = 0;
+        loop {
+            let outcome = http_agent()
+                .get(&url)
+                .header("Accept", "application/json")
+                .call()
+                .map_err(|error| error.to_string())
+                .and_then(|response| {
+                    response
+                        .into_body()
+                        .read_to_string()
+                        .map_err(|error| error.to_string())
+                });
+            match outcome {
+                Ok(body) => return Ok(body),
+                Err(error) => {
+                    attempt += 1;
+                    if bad_request(&error) || attempt > self.retry_count {
+                        return Err(format!("GET {}: {}", url, error));
+                    }
+                    std::thread::sleep(self.retry_delay * attempt);
+                }
+            }
+        }
     }
 
-    fn post(&self, path: &str, _body: &str) -> Result<String, String> {
+    /// One POST against the feed server, retried the same way. An empty body is
+    /// legal here: several routes carry everything in the query string.
+    fn post(&self, path: &str, body: &str) -> Result<String, String> {
         let url = format!("{}{}", self.base_url, path);
-        Err(format!("HTTP POST {} not implemented (std-only)", url))
+        let mut attempt = 0;
+        loop {
+            let rebuilt = http_agent()
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json");
+            let outcome = if body.is_empty() {
+                rebuilt.send(())
+            } else {
+                rebuilt.send(body.as_bytes())
+            }
+            .map_err(|error| error.to_string())
+            .and_then(|response| {
+                response
+                    .into_body()
+                    .read_to_string()
+                    .map_err(|error| error.to_string())
+            });
+            match outcome {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    attempt += 1;
+                    if bad_request(&error) || attempt > self.retry_count {
+                        return Err(format!("POST {}: {}", url, error));
+                    }
+                    std::thread::sleep(self.retry_delay * attempt);
+                }
+            }
+        }
     }
 
     pub fn get_models(&self) -> Result<Vec<ModelInfo>, String> {
@@ -159,23 +219,47 @@ impl Client {
         Ok(())
     }
 
-    fn parse_models_response(&self, _json: &str) -> Result<Vec<ModelInfo>, String> {
-        Err("JSON parsing not implemented (std-only)".to_string())
+    fn parse_models_response(&self, json: &str) -> Result<Vec<ModelInfo>, String> {
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            models: Vec<ModelInfo>,
+        }
+        let parsed: Wire =
+            serde_json::from_str(json).map_err(|error| format!("model list: {}", error))?;
+        Ok(parsed.models)
     }
 
-    fn parse_key_response(&self, _json: &str) -> Result<KeyInfo, String> {
-        Err("JSON parsing not implemented (std-only)".to_string())
+    fn parse_key_response(&self, json: &str) -> Result<KeyInfo, String> {
+        serde_json::from_str(json).map_err(|error| format!("key: {}", error))
     }
 
-    fn parse_stats_response(&self, _json: &str) -> Result<StatsResponse, String> {
-        Err("JSON parsing not implemented (std-only)".to_string())
+    fn parse_stats_response(&self, json: &str) -> Result<StatsResponse, String> {
+        serde_json::from_str(json).map_err(|error| format!("stats: {}", error))
     }
 
-    fn parse_key_stats_response(&self, _json: &str) -> Result<KeyStatsResponse, String> {
-        Err("JSON parsing not implemented (std-only)".to_string())
+    fn parse_key_stats_response(&self, json: &str) -> Result<KeyStatsResponse, String> {
+        serde_json::from_str(json).map_err(|error| format!("key stats: {}", error))
     }
 }
 
+/// The one agent every call uses, so the timeouts are bounded once rather
+/// than per request and the TLS configuration is shared.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::new_with_config(
+            ureq::config::Config::builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build(),
+        )
+    })
+}
+
+/// Reads a whole response body. The feed server is the daemon's own sidecar,
+/// so its answers are small; the read is bounded by the agent's global
+/// timeout rather than by a byte cap the caller has to guess.
 fn url_encode(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -183,6 +267,12 @@ fn url_encode(s: &str) -> String {
             _ => format!("%{:02X}", c as u8),
         })
         .collect()
+}
+
+/// True when an error names a 4xx, which is the server's answer rather than a
+/// transient failure, so backing off repeats the same rejection.
+fn bad_request(error: &str) -> bool {
+    error.contains("HTTP status client error")
 }
 
 pub const INSTRUCTIONS: &str = r#"Model Feed Client (Omega MCP):

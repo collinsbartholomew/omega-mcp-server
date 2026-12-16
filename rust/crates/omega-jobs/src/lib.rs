@@ -221,7 +221,10 @@ impl InMemoryJobStore {
 
 impl JobStore for InMemoryJobStore {
     fn insert_job(&self, job: &Job) -> Result<Job, String> {
-        let mut store = self.inner.lock().unwrap();
+        let mut store = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Idempotency check - if key exists, return existing job
         if let Some(key) = &job.idempotency_key {
             for existing in store.values() {
@@ -237,11 +240,19 @@ impl JobStore for InMemoryJobStore {
     }
 
     fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
-        Ok(self.inner.lock().unwrap().get(job_id).cloned())
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(job_id)
+            .cloned())
     }
 
     fn update_job(&self, job: &Job) -> Result<(), String> {
-        let mut store = self.inner.lock().unwrap();
+        let mut store = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = store.get_mut(&job.id) {
             *existing = job.clone();
         }
@@ -249,7 +260,12 @@ impl JobStore for InMemoryJobStore {
     }
 
     fn clear_error(&self, job_id: &str) -> Result<(), String> {
-        if let Some(job) = self.inner.lock().unwrap().get_mut(job_id) {
+        if let Some(job) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(job_id)
+        {
             job.error = None;
         }
         Ok(())
@@ -292,7 +308,10 @@ impl InMemoryOrchestrator {
     /// Go insert does: a second submit with the same key returns the first
     /// job rather than creating a second one.
     pub fn submit(&self, job: Job) -> Result<Job, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(key) = &job.idempotency_key
             && let Some(existing_id) = inner.idempotency.get(key)
             && let Some(found) = inner.jobs.get(existing_id)
@@ -311,7 +330,7 @@ impl InMemoryOrchestrator {
     pub fn get_status(&self, job_id: &str) -> Result<Job, String> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .jobs
             .get(job_id)
             .cloned()
@@ -320,7 +339,10 @@ impl InMemoryOrchestrator {
 
     /// Cancel moves a job to cancelled if it has not finished.
     pub fn cancel(&self, job_id: &str) -> Result<(), String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let job = inner
             .jobs
             .get_mut(job_id)
@@ -336,7 +358,10 @@ impl InMemoryOrchestrator {
     /// Uses exponential backoff based on retry count.
     pub fn retry(&self, job_id: &str) -> Result<Job, String> {
         let job_id = job_id.to_string();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let job = inner
             .jobs
             .get_mut(&job_id)
@@ -361,13 +386,19 @@ impl InMemoryOrchestrator {
 
     /// Register a processor for jobs with a given model_id prefix.
     pub fn register_processor(&self, model_prefix: &str, processor: JobProcessor) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner.processors.insert(model_prefix.to_string(), processor);
     }
 
     /// Find a processor for a job's model.
     fn find_processor(&self, model_id: &str) -> Option<JobProcessor> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (prefix, processor) in inner.processors.iter() {
             if model_id.starts_with(prefix) {
                 return Some(processor.clone());
@@ -378,14 +409,24 @@ impl InMemoryOrchestrator {
 
     /// Every job, for the status surface.
     pub fn list(&self) -> Vec<Job> {
-        let mut jobs: Vec<Job> = self.inner.lock().unwrap().jobs.values().cloned().collect();
+        let mut jobs: Vec<Job> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .jobs
+            .values()
+            .cloned()
+            .collect();
         jobs.sort_by_key(|a| a.created_at);
         jobs
     }
 
     /// Reap old completed/failed jobs. Returns the count of jobs removed.
     pub fn reap_completed(&self, before_unix: i64) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let to_remove: Vec<String> = inner
             .jobs
             .iter()
@@ -433,15 +474,29 @@ impl WorkerPool {
             let orchestrator = orchestrator.clone();
             handles.push(std::thread::spawn(move || {
                 loop {
+                    // The lock is never held across a blocking receive: the
+                    // queue is Arc-shared, so a worker takes the guard only for
+                    // the instant it pulls a job and drops it before doing any
+                    // work. Holding it across recv() serialised every worker
+                    // into one (the lock waits for a job that only another
+                    // locked-out worker could produce), so a pool of N behaved
+                    // exactly like a pool of 1.
                     let job = {
-                        let guard = receiver.lock().unwrap();
-                        guard.recv()
-                    };
-                    let Ok(mut job) = job else {
-                        return;
+                        let Ok(guard) = receiver.lock() else {
+                            // A poisoned lock means a worker panicked while
+                            // holding it. Recovering the inner Receiver is not
+                            // sound, so this worker exits and the remaining
+                            // workers keep draining the queue.
+                            return;
+                        };
+                        let Ok(job) = guard.recv() else {
+                            // Every sender is gone: the queue is closed.
+                            return;
+                        };
+                        job
                     };
 
-                    // Transition: Pending -> Running
+                    let mut job = job;
                     job.status = JobStatus::Running;
                     let now = now_unix();
                     job.started_at = Some(now);
@@ -451,31 +506,52 @@ impl WorkerPool {
                     let model_id = job.model_id.clone();
                     let processor_result = orchestrator.find_processor(&model_id);
 
-                    let result = match processor_result {
-                        Some(processor) => {
-                            match processor(&job) {
-                                Ok(res) => res,
-                                Err(err) => {
-                                    // Transition: Running -> Failed
-                                    job.status = JobStatus::Failed;
-                                    job.error = Some(err);
-                                    job.updated_at = now_unix();
-                                    if job.completed_at.is_none() {
-                                        job.completed_at = Some(now_unix());
-                                    }
-                                    let _ = orchestrator.submit(job);
-                                    return;
-                                }
+                    // The processor runs inside catch_unwind: a panic must not
+                    // kill the worker. Before this, one panicking generation
+                    // silently shrank the pool by one and left the in-flight
+                    // job stuck in Running forever, so capacity drained away
+                    // and the lost job was never reaped.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        processor_result.map(|processor| processor(&job))
+                    }));
+                    let result = match outcome {
+                        Ok(Some(Ok(res))) => res,
+                        Ok(Some(Err(err))) => {
+                            // Transition: Running -> Failed
+                            job.status = JobStatus::Failed;
+                            job.error = Some(err);
+                            job.updated_at = now_unix();
+                            if job.completed_at.is_none() {
+                                job.completed_at = Some(now_unix());
                             }
+                            let _ = orchestrator.submit(job);
+                            continue;
                         }
-                        None => {
-                            // No processor registered - simulate completion (test mode)
+                        Ok(None) => {
+                            // No processor registered: complete without calling
+                            // a provider, matching the test-mode behaviour the
+                            // pool has always had.
                             GenerationResult {
                                 job_id: job.id.clone(),
                                 status: "completed".to_string(),
                                 model_id,
                                 ..Default::default()
                             }
+                        }
+                        Err(payload) => {
+                            // A panic in the processor: the worker survives, the
+                            // job is marked Failed rather than abandoned in
+                            // Running, and the panic is reported rather than
+                            // swallowed so the operator can see it.
+                            let detail = panic_text(&payload);
+                            job.status = JobStatus::Failed;
+                            job.error = Some(format!("the processor panicked: {detail}"));
+                            job.updated_at = now_unix();
+                            if job.completed_at.is_none() {
+                                job.completed_at = Some(now_unix());
+                            }
+                            let _ = orchestrator.submit(job);
+                            continue;
                         }
                     };
 
@@ -516,6 +592,18 @@ impl WorkerPool {
     }
 }
 
+/// panic_text renders a caught panic payload for a job's error message, so a
+/// panicking processor leaves evidence rather than a silent hang.
+pub fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "the panic carried no message".to_string()
+    }
+}
+
 /// now_unix is the timestamp the jobs carry.
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -552,6 +640,7 @@ impl Reaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn the_statuses_are_the_go_spellings() {
@@ -690,5 +779,104 @@ mod tests {
 
         let job = orchestrator.get_status("test-job").expect("read");
         assert_eq!(job.status, JobStatus::Completed);
+    }
+
+    #[test]
+    fn the_pool_runs_jobs_concurrently_not_one_at_a_time() {
+        // The shared queue is locked only for the instant a job is pulled, so a
+        // pool of four must overlap four jobs. If the lock were held across the
+        // blocking receive, the total would be the sum of the sleeps instead of
+        // the maximum, and this test fails on a two-processor CI machine too.
+        let orchestrator = InMemoryOrchestrator::new();
+        let sleep_for = Duration::from_millis(400);
+        let processor = Arc::new(move |job: &Job| -> Result<GenerationResult, String> {
+            std::thread::sleep(sleep_for);
+            Ok(GenerationResult {
+                job_id: job.id.clone(),
+                status: "completed".to_string(),
+                model_id: job.model_id.clone(),
+                ..Default::default()
+            })
+        });
+        orchestrator.register_processor("slow", processor);
+
+        let pool = WorkerPool::start(4, orchestrator.clone());
+        let started = Instant::now();
+        for index in 0..4 {
+            pool.submit(Job::new(format!("concurrent-{index}"), "slow-model"))
+                .expect("submit");
+        }
+        // Four jobs at 400 ms each: strictly concurrent finishes near 400 ms,
+        // strictly serial near 1600 ms. The generous bound keeps it a
+        // concurrency proof rather than a timing race.
+        for index in 0..4 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let job = orchestrator
+                    .get_status(&format!("concurrent-{index}"))
+                    .expect("read");
+                if job.status == JobStatus::Completed {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "job concurrent-{index} never completed: {job:?}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "four 400ms jobs took {elapsed:?}: the pool is serialising them"
+        );
+        pool.join();
+    }
+
+    #[test]
+    fn a_panicking_processor_fails_its_job_and_keeps_the_worker() {
+        // A panicking processor must not cost the worker: before catch_unwind,
+        // the thread died with the job stuck in Running forever.
+        let orchestrator = InMemoryOrchestrator::new();
+        let processor = Arc::new(|job: &Job| -> Result<GenerationResult, String> {
+            let _ = job;
+            panic!("the processor blew up on purpose");
+        });
+        orchestrator.register_processor("boom", processor);
+
+        let pool = WorkerPool::start(1, orchestrator.clone());
+        pool.submit(Job::new("exploding", "boom-model"))
+            .expect("submit");
+        let after = Arc::new(|job: &Job| -> Result<GenerationResult, String> {
+            Ok(GenerationResult {
+                job_id: job.id.clone(),
+                status: "completed".to_string(),
+                model_id: job.model_id.clone(),
+                ..Default::default()
+            })
+        });
+        orchestrator.register_processor("after", after);
+        pool.submit(Job::new("after-1", "after-model"))
+            .expect("submit");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = orchestrator.get_status("after-1").expect("read");
+            if job.status == JobStatus::Completed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the worker died with the pool: {job:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let exploded = orchestrator.get_status("exploding").expect("read");
+        assert_eq!(exploded.status, JobStatus::Failed);
+        let error = exploded.error.expect("a failure reason");
+        assert!(error.contains("the processor panicked"), "{error}");
+        assert!(error.contains("blew up on purpose"), "{error}");
+        pool.join();
     }
 }

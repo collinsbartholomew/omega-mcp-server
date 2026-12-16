@@ -14,9 +14,11 @@
 //! lets the daemon find its settings there) and rejects a relative home,
 //! because every state path is derived from it.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use omega_settings::home;
+use omega_settings::json::Json;
 use omega_settings::settings::{Agents, Clients, Memory, Settings};
 
 use crate::env::{
@@ -85,6 +87,17 @@ pub struct Provider {
     pub has_pricing: bool,
     /// The client API shape for this family (`chat` | `responses`).
     pub wire_api: String,
+    /// The header the family's key is sent in, named by
+    /// `providers.families.<n>.api_key_header` (`x-api-key` for an
+    /// Anthropic-shaped gateway). Empty means the historical bearer default:
+    /// `Authorization: Bearer <key>`, which is what every family got before
+    /// the setting existed.
+    pub api_key_header: String,
+    /// Headers every request to this family carries beside the credential,
+    /// from `providers.families.<n>.extra_headers` (the `anthropic-version`
+    /// and friends an Anthropic-shaped gateway insists on). Empty means "no
+    /// extra headers", the historical behaviour.
+    pub extra_headers: BTreeMap<String, String>,
 }
 
 impl Provider {
@@ -168,6 +181,238 @@ pub struct LoggingConfig {
     pub output: String,
 }
 
+/// One family's probe shape as the operator configures it: what this
+/// family's liveness answer looks like, and what the daemon must conclude
+/// from it.
+///
+/// A row is keyed by family prefix in [`ProbesShapesConfig`] — the id an
+/// account spells minus its trailing digits (`qianfan` for `qianfan2`), so
+/// the family is the key and the row does not repeat it. Each field mirrors
+/// the [`FamilyProbe`](crate::service::probeshape::FamilyProbe) row of the same
+/// name in `provider-probes.json`, which is where the shipped rows still
+/// live.
+///
+/// A settings row replaces that family's row wholesale — the same
+/// semantics the operator's own `provider-probes.json` has always had — so
+/// a row that sets one flag and omits the note resets the note too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeShapeRow {
+    /// The route this family's liveness answer is read from. `None` (the key
+    /// absent, or JSON null) keeps the daemon's own catalog route, which is
+    /// what every family whose list lives on the default route carries; a
+    /// route that is named must be a non-empty string.
+    pub liveness_route: Option<String>,
+    /// The family's liveness answer is a health answer that carries no model
+    /// data, so neither a 200 nor a 404 on that route is evidence that the
+    /// account serves anything.
+    pub liveness_is_health_answer: bool,
+    /// The gateway answers a rate limit before the credential check, so a
+    /// 429 on the liveness route is a limit and a rate-limit body on a
+    /// `401`/`403` is a limit too — never a verdict on the key.
+    pub rate_limit_before_auth: bool,
+    /// The consequence the operator reads in the log line, and the evidence
+    /// behind it.
+    pub note: String,
+}
+
+/// The per-family probe shapes as the operator configures them: the rows of
+/// [`probeshape`](crate::service::probeshape) as settings, keyed by family prefix.
+///
+/// Go has no counterpart — this is the Rust port's answer to the docs wave
+/// (AGENTS.md rules 8, 38 and 39: a provider family is a settings entry, a
+/// capability is probed rather than hardcoded, and nothing here carries a
+/// literal provider value). What the section adds to the embedded data file
+/// is the operator's `config set` path: a row can be written from the tool
+/// and the daemon's own validation sees it, instead of only the file beside
+/// the allowlists the daemon writes.
+///
+/// The section starts empty: the shipped rows in `provider-probes.json`
+/// remain the floor, so a fresh configuration loads them exactly as before
+/// and a family with no row is classified by status alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbesShapesConfig {
+    rows: BTreeMap<String, ProbeShapeRow>,
+}
+
+impl ProbesShapesConfig {
+    /// Decodes the `probes` section of a settings document.
+    ///
+    /// This is the document the settings loader hands the daemon once
+    /// `omega-settings` declares the key (a map of family prefix to row),
+    /// and it reads it the way the loader's own decoder does: a key the
+    /// section does not declare is refused, a value that does not fit its
+    /// field is refused, and every message names the settings path —
+    /// `Settings.probes.qianfan.liveness_is_health_answer` — so what an
+    /// operator reads here is what the loader will print. A document with
+    /// no `probes` key decodes to a section with no rows, which is what
+    /// every settings file written before the key existed carries.
+    ///
+    /// # Errors
+    ///
+    /// The parse error, or the first field that does not fit, naming the
+    /// settings path of the row and the field.
+    pub fn from_document(document: &str) -> Result<Self, String> {
+        let text = omega_settings::json::parse(document.as_bytes())
+            .map_err(|error| format!("settings: {error}"))?;
+        let Some(probes) = text.get("probes") else {
+            return Ok(Self::default());
+        };
+        let Some(rows) = probes.as_object() else {
+            return Err(format!(
+                "cannot unmarshal {} into Settings.probes of type map[string]settings.ProbeShape",
+                json_kind(probes)
+            ));
+        };
+        let mut section = Self::default();
+        for (family, row) in rows {
+            let path = format!("Settings.probes.{family}");
+            let mut shape = ProbeShapeRow::default();
+            if let Some(fields) = row.as_object() {
+                for (key, value) in fields {
+                    match key.as_str() {
+                        "liveness_route" => {
+                            shape.liveness_route = row_string(value, &path, key)?;
+                        }
+                        "liveness_is_health_answer" => {
+                            shape.liveness_is_health_answer = row_bool(value, &path, key)?;
+                        }
+                        "rate_limit_before_auth" => {
+                            shape.rate_limit_before_auth = row_bool(value, &path, key)?;
+                        }
+                        "note" => {
+                            shape.note = row_string(value, &path, key)?.unwrap_or_default();
+                        }
+                        other => {
+                            return Err(format!("unknown field \"{other}\" in {path}"));
+                        }
+                    }
+                }
+            } else if !matches!(row, Json::Null) {
+                return Err(format!(
+                    "cannot unmarshal {} into {path} of type settings.ProbeShape",
+                    json_kind(row)
+                ));
+            }
+            section.rows.insert(family.clone(), shape);
+        }
+        Ok(section)
+    }
+
+    /// The rows as the operator wrote them, keyed by family prefix.
+    ///
+    /// This is the seam the probe engine merges through
+    /// ([`ProbeShapes::override_with_settings`](crate::service::probeshape::ProbeShapes::override_with_settings)):
+    /// the key is the family, whatever spelling it carries, and the row is
+    /// that family's whole statement.
+    pub fn settings_rows(&self) -> impl Iterator<Item = (&String, &ProbeShapeRow)> {
+        self.rows.iter()
+    }
+
+    /// The row governing `family`, when the section has one. Any spelling
+    /// resolves to the same key, because [`paths::family_of`] normalises it
+    /// (`QIANFAN2` and `qianfan` reach the same row).
+    pub fn row(&self, family: &str) -> Option<&ProbeShapeRow> {
+        self.rows.get(&paths::family_of(family))
+    }
+
+    /// Reports whether the operator configured any row at all, which is what
+    /// the startup log line can carry.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// How many families the operator configured, for the startup log line.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Checks the section against the families the shipped data knows.
+    ///
+    /// The flags are booleans and the note is a string by construction, so a
+    /// malformed value is refused by the decoder that fills the section
+    /// naming the field; what can only be a semantic mistake is checked
+    /// here:
+    ///
+    /// * a row for a family no shipped row covers is refused naming the
+    ///   accepted set, because a row that silently matches no account reads
+    ///   as live data to the operator while the daemon trusts a 200 again,
+    ///   and
+    /// * a route that is named but empty is refused, because an absent
+    ///   route already means "the daemon's own catalog route".
+    ///
+    /// A family that opts in for the first time still adds its row to
+    /// `<config dir>/provider-probes.json`, which the daemon reads beside
+    /// the allowlists it writes; the accepted set is the shipped families
+    /// an operator row can override.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found, naming the family and the field.
+    pub fn validate(&self) -> Result<(), String> {
+        let accepted = crate::service::probeshape::ProbeShapes::shipped().families();
+        for (key, row) in &self.rows {
+            let family = paths::family_of(key);
+            if !accepted.contains(&family) {
+                return Err(format!(
+                    "unknown probe shape family {:?}; the accepted families are {}",
+                    key,
+                    accepted.join(", ")
+                ));
+            }
+            if let Some(route) = &row.liveness_route
+                && route.trim().is_empty()
+            {
+                return Err(format!(
+                    "probe shape {key}: liveness_route must be a non-empty string"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The JSON kind of a value, the word the settings decoder's messages use
+/// for what a value is.
+fn json_kind(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "bool",
+        Json::Number(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }
+}
+
+/// Reads one string field of a probe-shape row. A JSON null leaves the
+/// field at the value the row already carries, the way the settings
+/// decoder's own setters do, and any other type is refused naming the
+/// settings path and the field.
+fn row_string(value: &Json, path: &str, key: &str) -> Result<Option<String>, String> {
+    match value {
+        Json::Null => Ok(None),
+        Json::String(text) => Ok(Some(text.clone())),
+        other => Err(format!(
+            "cannot unmarshal {} into {path}.{key} of type string",
+            json_kind(other)
+        )),
+    }
+}
+
+/// Reads one flag of a probe-shape row: a boolean, a null that keeps the
+/// row's own value, and every other type refused naming the settings path
+/// and the field.
+fn row_bool(value: &Json, path: &str, key: &str) -> Result<bool, String> {
+    match value {
+        Json::Null => Ok(false),
+        Json::Bool(flag) => Ok(*flag),
+        other => Err(format!(
+            "cannot unmarshal {} into {path}.{key} of type bool",
+            json_kind(other)
+        )),
+    }
+}
+
 /// The daemon's whole runtime configuration.
 ///
 /// Go: `type Config struct` — the 60-field runtime view the daemon, the
@@ -228,6 +473,21 @@ pub struct Config {
     pub bridge_allow_anonymous: bool,
     pub bridge_rotation: String,
     pub bridge_cooldown: Duration,
+    /// The bridge's runtime tunables (`settings.bridge`): the values the
+    /// bridge reads in place of the constants it was compiled with. They sit
+    /// beside `bridge_cooldown` because they answer the same question — how
+    /// the bridge behaves at runtime — and they are the operator's to set.
+    /// An unset file leaves each one where the bridge has always been,
+    /// because the settings defaults carry exactly those numbers.
+    pub bridge_call_timeout: Duration,
+    pub bridge_warmup_budget: Duration,
+    pub bridge_overload_bench: Duration,
+    pub bridge_accept_poll: Duration,
+    pub bridge_max_connections: i64,
+    pub bridge_read_timeout: Duration,
+    pub bridge_write_timeout: Duration,
+    pub bridge_roster_ttl: Duration,
+    pub bridge_models_timeout: Duration,
     pub bridge_models_policy: String,
     /// The MCP context-management policy.
     pub memory: Memory,
@@ -261,6 +521,11 @@ pub struct Config {
     pub mcp_models: Vec<String>,
     /// Bounds every MCP tool result in characters.
     pub mcp_tool_output_cap: i64,
+    /// The per-family probe shapes the operator configured
+    /// (`settings.probes`), keyed by family prefix. Empty until the settings
+    /// file carries a row, and the shipped rows in `provider-probes.json`
+    /// stay the floor the probe engine reads.
+    pub probe_shapes: ProbesShapesConfig,
 }
 impl Config {
     /// Loads the runtime configuration from the settings system: defaults,
@@ -345,6 +610,13 @@ impl Config {
         if self.probing_enabled && self.providers.is_empty() {
             return Err("no provider credentials found; export NVIDIA_AGENT_1 / TOKENHARBOR_AGENT_1 (or set providers.keys_file in the settings file)".to_string());
         }
+
+        // The per-family probe shapes the operator configured. They are
+        // checked here rather than only where the engine reads them, so a
+        // typo in a settings row is refused by `config validate` and by
+        // every daemon start instead of quietly running rows the operator
+        // believes are live.
+        self.probe_shapes.validate()?;
 
         if self.model_feed.enabled {
             if self.model_feed.auth_token.is_empty() {
@@ -459,6 +731,19 @@ pub fn is_secure_base_url(raw: &str) -> bool {
 ///
 /// The home-resolution error, the `"HOME must be an absolute path, got %q"`
 /// error for a relative home, or the settings load error.
+/// Mints and pins the bridge token when the bridge is enabled and no token is
+/// set (AGENTS.md rule 55).
+///
+/// The command layer calls this before [`Config::load`] for the commands that
+/// serve the bridge or write client configs, so the token exists by the time
+/// the config (and the bridge runtime built from it) is read. It is a no-op
+/// when the bridge is disabled, anonymous access is allowed, or a token is
+/// already set in the file or by the environment.
+pub fn ensure_bridge_token() -> Result<(), String> {
+    let lookup = default_lookup();
+    omega_settings::ensure_bridge_token(&*lookup)
+}
+
 pub fn load_config(lookup: &dyn Fn(&str) -> String) -> Result<Config, String> {
     let home = home::resolve_home(lookup)?;
     if !paths::is_abs(&home) {
@@ -561,6 +846,15 @@ pub fn config_from_settings(
         bridge_allow_anonymous: settings.bridge.allow_anonymous,
         bridge_rotation: settings.bridge.rotation.clone(),
         bridge_cooldown: duration(&settings.bridge.cooldown),
+        bridge_call_timeout: duration(&settings.bridge.call_timeout),
+        bridge_warmup_budget: duration(&settings.bridge.warmup_budget),
+        bridge_overload_bench: duration(&settings.bridge.overload_bench),
+        bridge_accept_poll: duration(&settings.bridge.accept_poll),
+        bridge_max_connections: settings.bridge.max_connections,
+        bridge_read_timeout: duration(&settings.bridge.read_timeout),
+        bridge_write_timeout: duration(&settings.bridge.write_timeout),
+        bridge_roster_ttl: duration(&settings.bridge.roster_ttl),
+        bridge_models_timeout: duration(&settings.bridge.models_timeout),
         bridge_models_policy: settings
             .bridge
             .model_policy_effective(&settings.providers.models),
@@ -600,6 +894,15 @@ pub fn config_from_settings(
         mcp_enabled: settings.mcp.enabled,
         mcp_models: settings.mcp.models.clone(),
         media_fix: crate::mediafix::media_fix_from_settings(&settings.media_fix),
+        // The operator's probe-shape rows, mapped from the settings tree.
+        // This is where `omega-settings` hands the section over once it
+        // declares the `probes` key: `settings.probes` is a map of family
+        // prefix to row carrying the same four keys [`ProbeShapeRow`] does,
+        // so the mapping is 1:1 (a route spelled as a string maps to its
+        // `Some`, an absent one to `None`). Until the key exists the loader
+        // refuses a file that names it, so the section stays empty and the
+        // shipped data file is the floor.
+        probe_shapes: ProbesShapesConfig::default(),
     };
     cfg.provider_dir = paths::join(&[&cfg.state_dir, "providers"]);
     cfg.lock_file = paths::join(&[&cfg.state_dir, "lock"]);
@@ -920,12 +1223,23 @@ mod tests {
         );
     }
 
+    /// The cold-start scenario: a system unit runs with an almost empty
+    /// environment — no HOME at all — and the account database is the only
+    /// source that knows where the operator's config lives. The test empties
+    /// HOME for the duration of the load and asserts the config still
+    /// resolves, the way the daemon resolves it under systemd.
     #[test]
     fn load_config_without_home_env() {
+        // The lock serialises this test with `env.rs`'s
+        // `default_lookup_precedence`, the crate's other env-mutating test:
+        // an empty HOME observed mid-mutation would send the other test
+        // reading the operator's own environment (rule 26).
+        let _env = crate::env::tests::env_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let settings_path = dir.path().join("settings.json");
         std::fs::write(&settings_path, b"{}").unwrap();
-        // SAFETY: no other thread reads HOME while this test runs.
+        // SAFETY: the env test lock is held, so no other thread in this
+        // binary mutates or reads HOME while the test runs.
         unsafe {
             std::env::set_var("HOME", "");
         }
@@ -985,6 +1299,207 @@ mod tests {
         assert!(no_keys.validate().is_err());
         no_keys.probing_enabled = false;
         assert!(no_keys.validate().is_ok());
+    }
+
+    #[test]
+    fn a_fresh_config_keeps_the_shipped_probe_shapes_as_the_floor() {
+        let home = test_home();
+        let mut cfg = load(&[("HOME", home.as_str()), ("NVIDIA_AGENT_1", "nvapi-test-1")]).unwrap();
+        // The section carries no row of its own on a fresh install: the
+        // shipped data file is the floor, and it reaches the probe engine
+        // through the merge, not through the settings file.
+        assert!(
+            cfg.probe_shapes.is_empty(),
+            "a fresh config configured no probe shape row"
+        );
+        cfg.validate().unwrap();
+
+        let mut shapes = crate::service::probeshape::ProbeShapes::shipped();
+        shapes.override_with_settings(&cfg.probe_shapes);
+        assert_eq!(
+            shapes,
+            crate::service::probeshape::ProbeShapes::shipped(),
+            "an empty section changed the shipped rows"
+        );
+        assert!(
+            shapes
+                .row("githubmodels1")
+                .expect("the retired family's row")
+                .liveness_is_health_answer
+        );
+        assert!(
+            shapes.row("nvidia1").is_none(),
+            "a family with no row must stay status-only"
+        );
+    }
+
+    /// The settings file carries the rows under a `probes` key once
+    /// `omega-settings` declares it; this is that document, shape for shape.
+    const PROBE_SHAPES_DOCUMENT: &str = r#"{
+      "probes": {
+        "qianfan": {
+          "rate_limit_before_auth": true,
+          "note": "operator row: the gateway answers a limit first"
+        },
+        "hyperbolic": {
+          "liveness_route": "/v1/models",
+          "note": "operator row: the list lives off the default route"
+        }
+      }
+    }"#;
+
+    /// A configuration that passes `validate`, for the probe-shape tests.
+    fn valid_config() -> Config {
+        Config {
+            base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+            interval: Duration::from_secs(60),
+            model_list_refresh_interval: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(60),
+            concurrency: 2,
+            max_probe_concurrency: 2,
+            healthy_recheck_interval: Duration::from_secs(60),
+            media_recheck_interval: Duration::from_secs(60),
+            config_dir: "/tmp/config".to_string(),
+            state_dir: "/tmp/state".to_string(),
+            probing_enabled: false,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn a_settings_probe_shape_row_round_trips_into_the_config() {
+        let section = ProbesShapesConfig::from_document(PROBE_SHAPES_DOCUMENT).unwrap();
+        assert_eq!(section.len(), 2);
+        let row = section.row("qianfan2").expect("the qianfan row");
+        assert!(row.rate_limit_before_auth);
+        assert_eq!(row.note, "operator row: the gateway answers a limit first");
+
+        let mut cfg = valid_config();
+        cfg.probe_shapes = section;
+        cfg.validate().unwrap();
+
+        // The engine reads the rows through the merge, and a family with no
+        // row of its own keeps the shipped one exactly as it is.
+        let mut shapes = crate::service::probeshape::ProbeShapes::shipped();
+        shapes.override_with_settings(&cfg.probe_shapes);
+        let qianfan = shapes.row("qianfan2").expect("the operator's row");
+        assert!(qianfan.rate_limit_before_auth);
+        assert_eq!(
+            qianfan.note,
+            "operator row: the gateway answers a limit first"
+        );
+        let hyperbolic = shapes.row("hyperbolic").expect("the operator's row");
+        assert_eq!(hyperbolic.liveness_route, "/v1/models");
+        let github = shapes.row("githubmodels1").expect("the untouched row");
+        assert!(github.liveness_is_health_answer);
+        assert_eq!(
+            github.note,
+            crate::service::probeshape::ProbeShapes::shipped()
+                .row("githubmodels1")
+                .unwrap()
+                .note
+        );
+        assert!(
+            shapes.row("nvidia1").is_none(),
+            "a family with no row behaves exactly as today"
+        );
+    }
+
+    #[test]
+    fn a_malformed_probe_shape_flag_is_refused_naming_the_field() {
+        let error = ProbesShapesConfig::from_document(
+            r#"{"probes":{"qianfan":{"liveness_is_health_answer":"yes"}}}"#,
+        )
+        .expect_err("a flag that is not a boolean must not pass");
+        assert!(
+            error.contains("liveness_is_health_answer"),
+            "the error names the field: {error}"
+        );
+        assert!(
+            error.contains("qianfan"),
+            "the error names the family: {error}"
+        );
+        // A key the section does not declare is refused the same way.
+        let error = ProbesShapesConfig::from_document(r#"{"probes":{"qianfan":{"note_typo":""}}}"#)
+            .expect_err("an unknown key must not pass");
+        assert!(
+            error.contains("note_typo"),
+            "the error names the key: {error}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_probe_shape_route_is_refused_naming_the_field() {
+        // A route that is named must be a non-empty string; an absent one
+        // keeps the daemon's own catalog route.
+        let section =
+            ProbesShapesConfig::from_document(r#"{"probes":{"qianfan":{"liveness_route":""}}}"#)
+                .unwrap();
+        let error = section.validate().expect_err("an empty route is a typo");
+        assert!(
+            error.contains("liveness_route"),
+            "the error names the field: {error}"
+        );
+        let error =
+            ProbesShapesConfig::from_document(r#"{"probes":{"qianfan":{"liveness_route":7}}}"#)
+                .expect_err("a route that is not a string must not pass");
+        assert!(
+            error.contains("liveness_route"),
+            "the error names the field: {error}"
+        );
+        // Absent and null both keep the default route.
+        let section = ProbesShapesConfig::from_document(r#"{"probes":{"qianfan":{}}}"#).unwrap();
+        section.validate().unwrap();
+        let section = ProbesShapesConfig::from_document(r#"{"probes":{"qianfan":null}}"#).unwrap();
+        section.validate().unwrap();
+        // A settings file with no probes key at all is a section with no
+        // rows, which is every file written before the key existed.
+        let section = ProbesShapesConfig::from_document(r#"{"providers":{}}"#).unwrap();
+        assert!(section.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_probe_shape_family_is_refused_naming_the_accepted_set() {
+        let section =
+            ProbesShapesConfig::from_document(r#"{"probes":{"githubmodel":{}}}"#).unwrap();
+        let error = section.validate().expect_err("a typo must not pass");
+        assert!(
+            error.contains("githubmodel"),
+            "the error names what the operator wrote: {error}"
+        );
+        for family in ["githubmodels", "hyperbolic", "qianfan"] {
+            assert!(
+                error.contains(family),
+                "the error names the accepted set ({family}): {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_broken_probe_shape_section() {
+        let mut cfg = valid_config();
+        cfg.validate().unwrap();
+
+        cfg.probe_shapes = ProbesShapesConfig::from_document(
+            r#"{"probes":{"qianfan":{"rate_limit_before_auth":true}}}"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+
+        cfg.probe_shapes =
+            ProbesShapesConfig::from_document(r#"{"probes":{"qianfan":{"liveness_route":""}}}"#)
+                .unwrap();
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            "probe shape qianfan: liveness_route must be a non-empty string"
+        );
+
+        cfg.probe_shapes =
+            ProbesShapesConfig::from_document(r#"{"probes":{"nosuchfamily":{}}}"#).unwrap();
+        assert!(
+            cfg.validate().unwrap_err().contains("nosuchfamily"),
+            "the daemon refuses a row for a family it does not know"
+        );
     }
 
     #[test]
@@ -1052,5 +1567,185 @@ mod tests {
             cfg.update_interval_or(Duration::from_secs(6 * 3600)),
             Duration::from_secs(60)
         );
+    }
+
+    /// The nine bridge tunables cross the settings tree into the daemon's
+    /// view: an operator who writes two of them has them, and the seven they
+    /// leave out stay where the bridge has always been. This is the half of
+    /// the last mile that lives in this crate;
+    /// `omega-cmd-auto-services`'s `bridge_tunables` is the half that hands
+    /// them to the bridge.
+    #[test]
+    fn the_bridge_tunables_come_from_the_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"bridge":{"call_timeout":"90s","max_connections":64}}"#,
+        )
+        .unwrap();
+        let home = test_home();
+        let settings_file = settings_path.to_string_lossy().into_owned();
+        let cfg = load(&[
+            ("HOME", home.as_str()),
+            ("OMEGA_SETTINGS_FILE", settings_file.as_str()),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cfg.bridge_call_timeout,
+            Duration::from_secs(90),
+            "call_timeout did not reach the daemon"
+        );
+        assert_eq!(
+            cfg.bridge_max_connections, 64,
+            "max_connections did not reach the daemon"
+        );
+
+        // The seven the file leaves out are not zeroed by the two it names:
+        // the settings defaults carry the bridge's own numbers.
+        let bridge = omega_bridge::BridgeTunables::default();
+        assert_eq!(cfg.bridge_warmup_budget, bridge.warmup_budget);
+        assert_eq!(cfg.bridge_overload_bench, bridge.overload_bench);
+        assert_eq!(cfg.bridge_accept_poll, bridge.accept_poll);
+        assert_eq!(cfg.bridge_read_timeout, bridge.read_timeout);
+        assert_eq!(cfg.bridge_write_timeout, bridge.write_timeout);
+        assert_eq!(cfg.bridge_roster_ttl, bridge.roster_ttl);
+        assert_eq!(cfg.bridge_models_timeout, bridge.models_timeout);
+    }
+
+    /// The operator's live settings file, carried by a family whose gateway
+    /// auths Anthropic-style: the file loads through the settings tree and
+    /// every account of that family arrives at the daemon already carrying
+    /// `api_key_header` plus the extra headers the WAF demands. A daemon
+    /// that dropped them here could read the operator's config but could not
+    /// route through it — both the model fetch and the chat turn would be
+    /// answered with the bearer default.
+    #[test]
+    fn the_operator_files_family_auth_reaches_the_daemons_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"providers":{"families":[
+            {"prefix":"AGENTROUTER","display_name":"AgentRouter","key_prefix":"sk-",
+             "base_url":"https://agentrouter.org/v1","client_base_url":"https://agentrouter.org/v1",
+             "enabled":true,
+             "api_key_header":"x-api-key",
+             "extra_headers":{
+                "User-Agent":"claude-cli/2.1.258 (external, sdk-cli)",
+                "anthropic-version":"2023-06-01",
+                "anthropic-beta":"max-tokens-2024-04-09"}}],
+             "accounts":{"AGENTROUTER_AGENT_1":"sk-live-one"}}}"#,
+        )
+        .unwrap();
+        let home = test_home();
+        let settings_file = settings_path.to_string_lossy().into_owned();
+        let cfg = load(&[
+            ("HOME", home.as_str()),
+            ("OMEGA_SETTINGS_FILE", settings_file.as_str()),
+        ])
+        .unwrap();
+
+        let agentrouter = cfg
+            .providers
+            .iter()
+            .find(|provider| provider.family() == "agentrouter")
+            .expect("the agentrouter account was discovered");
+        assert_eq!(
+            agentrouter.key, "sk-live-one",
+            "the key itself still resolves"
+        );
+        assert_eq!(agentrouter.api_key_header, "x-api-key");
+        assert_eq!(
+            agentrouter.extra_headers.len(),
+            3,
+            "{:?}",
+            agentrouter.extra_headers
+        );
+        assert_eq!(
+            agentrouter
+                .extra_headers
+                .get("anthropic-version")
+                .map(String::as_str),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            agentrouter
+                .extra_headers
+                .get("User-Agent")
+                .map(String::as_str),
+            Some("claude-cli/2.1.258 (external, sdk-cli)")
+        );
+        assert_eq!(
+            agentrouter
+                .extra_headers
+                .get("anthropic-beta")
+                .map(String::as_str),
+            Some("max-tokens-2024-04-09")
+        );
+
+        // The save/load round trip keeps both fields, so a reload — the
+        // daemon watching the file, or `config show --raw` reading it back —
+        // shows the same family the operator wrote.
+        let settings =
+            omega_settings::load(&settings_file, &lookup_from(&[("HOME", home.as_str())]))
+                .expect("the operator's settings reload");
+        assert_eq!(
+            settings
+                .providers
+                .families
+                .iter()
+                .find(|family| family.prefix == "AGENTROUTER")
+                .map(|family| family.api_key_header.as_str()),
+            Some("x-api-key")
+        );
+        let saved = dir.path().join("saved.json");
+        omega_settings::save(saved.to_str().expect("path"), &settings).expect("save");
+        let reloaded = omega_settings::load(
+            saved.to_str().expect("path"),
+            &lookup_from(&[("HOME", home.as_str())]),
+        )
+        .expect("reload");
+        let family = reloaded
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "AGENTROUTER")
+            .expect("agentrouter family survives the round trip");
+        assert_eq!(family.api_key_header, "x-api-key");
+        assert_eq!(family.extra_headers.len(), 3, "{:?}", family.extra_headers);
+        assert_eq!(
+            family
+                .extra_headers
+                .get("anthropic-version")
+                .map(String::as_str),
+            Some("2023-06-01")
+        );
+    }
+
+    /// A file that names none of the nine leaves the daemon holding exactly
+    /// the bridge's own table, field for field — the assertion that keeps the
+    /// settings defaults and `omega_bridge::BridgeTunables::defaults()` from
+    /// drifting apart, so "the operator changed nothing" still means "the
+    /// behaviour did not change".
+    #[test]
+    fn an_unset_file_leaves_the_bridge_tunables_at_the_bridge_defaults() {
+        let home = test_home();
+        let cfg = load(&[("HOME", home.as_str())]).unwrap();
+
+        let bridge = omega_bridge::BridgeTunables::default();
+        assert_eq!(cfg.bridge_call_timeout, bridge.call_timeout);
+        assert_eq!(cfg.bridge_warmup_budget, bridge.warmup_budget);
+        assert_eq!(cfg.bridge_overload_bench, bridge.overload_bench);
+        assert_eq!(cfg.bridge_accept_poll, bridge.accept_poll);
+        assert_eq!(
+            usize::try_from(cfg.bridge_max_connections).unwrap(),
+            bridge.max_connections
+        );
+        assert_eq!(cfg.bridge_read_timeout, bridge.read_timeout);
+        assert_eq!(cfg.bridge_write_timeout, bridge.write_timeout);
+        assert_eq!(cfg.bridge_roster_ttl, bridge.roster_ttl);
+        assert_eq!(cfg.bridge_models_timeout, bridge.models_timeout);
     }
 }

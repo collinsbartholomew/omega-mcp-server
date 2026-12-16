@@ -856,6 +856,232 @@ mod tests {
             (0, 0)
         );
     }
+
+    // ---------------------------------------------------------------
+    // Real-database sweep tests: the media fixer over an actual SQLite
+    // `crush.db` built with `omega_database::store::Database` and swept
+    // through `DatabaseStore` (the real `SessionStore`), matching Go's
+    // discovery/skip/keep/CAS/sanitise behaviour end to end.
+    // ---------------------------------------------------------------
+
+    use crate::mediafix_store::DatabaseStore;
+    use omega_database::format::Value;
+    use omega_database::store::Database;
+    use std::path::{Path, PathBuf};
+
+    /// Builds a real `crush.db` in `dir` whose `messages` table holds
+    /// `media_count` media messages (newest last, `created_at` rising with
+    /// insertion order) followed by `clean_count` text messages, plus one
+    /// `sessions` row. Returns the database path and the root pages allocated
+    /// to `messages` and `sessions` (2 and 3 when `messages` is created
+    /// first, matching `service.rs`'s hard-coded attach pages). The writes are
+    /// synced to disk before returning so a second handle can reopen the file.
+    fn build_real_crush_db(
+        dir: &Path,
+        session_id: &str,
+        media_count: usize,
+        clean_count: usize,
+    ) -> std::io::Result<(PathBuf, u32, u32)> {
+        let db_path = dir.join("crush.db");
+        let mut db = Database::open_or_create(&db_path)?;
+        let messages_root = db.create_table(
+            "messages",
+            vec![
+                "id".to_string(),
+                "session_id".to_string(),
+                "parts".to_string(),
+                "created_at".to_string(),
+            ],
+            "id",
+        )?;
+        let sessions_root = db.create_table(
+            "sessions",
+            vec![
+                "id".to_string(),
+                "title".to_string(),
+                "message_count".to_string(),
+                "created_at".to_string(),
+            ],
+            "id",
+        )?;
+        db.insert_row(
+            "sessions",
+            session_id,
+            &[
+                Value::Text(session_id.to_string()),
+                Value::Text(session_id.to_string()),
+                Value::Integer((media_count + clean_count) as i64),
+                Value::Integer(1),
+            ],
+        )?;
+        let mut created_at: i64 = 1;
+        for i in 0..media_count {
+            // Single-char seeds keep each payload under one 4095-byte leaf
+            // page (the pager writes every row of a table to one page).
+            let payload = media_payload(&format!("{i}"));
+            let parts = binary_parts(&payload);
+            db.insert_row(
+                "messages",
+                &format!("msg-media-{i}"),
+                &[
+                    Value::Text(session_id.to_string()),
+                    Value::Text(parts),
+                    Value::Integer(created_at),
+                ],
+            )?;
+            created_at += 1;
+        }
+        for i in 0..clean_count {
+            db.insert_row(
+                "messages",
+                &format!("msg-clean-{i}"),
+                &[
+                    Value::Text(session_id.to_string()),
+                    Value::Text(r#"[{"data":{"text":"clean"},"type":"text"}]"#.to_string()),
+                    Value::Integer(created_at),
+                ],
+            )?;
+            created_at += 1;
+        }
+        db.sync()?;
+        Ok((db_path, messages_root, sessions_root))
+    }
+
+    fn real_db_cfg() -> MediaFixConfig {
+        MediaFixConfig {
+            enabled: true,
+            keep: 1,
+            threshold: 2,
+            ..MediaFixConfig::default()
+        }
+    }
+
+    /// Go: `TestFixSessionKeepsMostRecentImage` over a real SQLite `crush.db`.
+    /// The sweep strips all-but-recent-`keep` media via CAS and the post-write
+    /// verification count passes.
+    #[test]
+    fn real_db_sweep_keeps_recent_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, messages_root, sessions_root) =
+            build_real_crush_db(dir.path(), "session-real", 3, 1).unwrap();
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let store = DatabaseStore::open(&db_path, messages_root, sessions_root).unwrap();
+        let cfg = real_db_cfg();
+        let scans = SessionScanCache::new();
+        let fixed =
+            run_media_fix_on_db(&store, &db_path_str, &cfg, &quiet_logger(), &scans, None).unwrap();
+        assert_eq!(fixed, 1, "one session was fixed");
+        // The most recent media message keeps its payload.
+        let newest = store.message_parts("msg-media-2").unwrap().unwrap();
+        assert!(
+            newest.contains(&media_payload("2")),
+            "newest media was stripped: {newest}"
+        );
+        // Older media messages are blanked.
+        let oldest = store.message_parts("msg-media-0").unwrap().unwrap();
+        assert!(
+            !oldest.contains(&media_payload("0")),
+            "oldest media survived: {oldest}"
+        );
+        // The verification pass: exactly the kept blob remains.
+        assert_eq!(
+            count_media_blobs(&store, "session-real").unwrap(),
+            1,
+            "one blob should remain"
+        );
+    }
+
+    /// `keep = 0` strips every media blob.
+    #[test]
+    fn real_db_sweep_keep_zero_strips_all_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, messages_root, sessions_root) =
+            build_real_crush_db(dir.path(), "session-zero", 2, 0).unwrap();
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let store = DatabaseStore::open(&db_path, messages_root, sessions_root).unwrap();
+        let mut cfg = real_db_cfg();
+        cfg.keep = 0;
+        let scans = SessionScanCache::new();
+        let fixed =
+            run_media_fix_on_db(&store, &db_path_str, &cfg, &quiet_logger(), &scans, None).unwrap();
+        assert_eq!(fixed, 1, "one session was fixed");
+        for id in ["msg-media-0", "msg-media-1"] {
+            let parts = store.message_parts(id).unwrap().unwrap();
+            assert!(
+                !parts.contains(&media_payload("0")) && !parts.contains(&media_payload("1")),
+                "{id} still carries media: {parts}"
+            );
+        }
+        assert_eq!(
+            count_media_blobs(&store, "session-zero").unwrap(),
+            0,
+            "no blobs should remain"
+        );
+    }
+
+    /// Control bytes (`\u00`, `\u{7f}`, `\u{1b}` as Go's JSON escapes) are
+    /// sanitised through the compare-and-swap UPDATE.
+    #[test]
+    fn real_db_sanitize_control_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, messages_root, sessions_root) =
+            build_real_crush_db(dir.path(), "session-ctrl", 0, 1).unwrap();
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let store = DatabaseStore::open(&db_path, messages_root, sessions_root).unwrap();
+        let raw = store.message_parts("msg-clean-0").unwrap().unwrap();
+        // Poison the clean message with every control escape Go's encoder
+        // writes: NUL (\u0000), DEL (\u007f) and ESC (\u001b). A raw string
+        // keeps the backslash sequences literal, exactly as JSON stores them.
+        let poisoned = r#"[{"data":{"text":"a\u0000b\u007fc\u001bd"},"type":"text"}]"#;
+        assert!(
+            store.update_parts("msg-clean-0", poisoned, &raw).unwrap(),
+            "the poisoned parts were written"
+        );
+        let updated = sanitize_session_controls(&store, 0, &quiet_logger(), &db_path_str);
+        assert_eq!(updated, 1, "one message was sanitised");
+        let got = store.message_parts("msg-clean-0").unwrap().unwrap();
+        assert!(
+            !got.contains("\\u00") && !got.contains('\u{7f}') && !got.contains('\u{1b}'),
+            "control escapes survived: {got}"
+        );
+        assert!(got.contains("abcd"), "surrounding text was lost: {got}");
+    }
+
+    /// A database over `max_db_bytes` is skipped without being touched.
+    #[test]
+    fn real_db_skips_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("crush.db");
+        std::fs::write(&db_path, vec![0u8; 1024]).unwrap();
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        // `MemoryStore` is never consulted: the oversize check returns first.
+        let store = MemoryStore::new();
+        let mut cfg = real_db_cfg();
+        cfg.max_db_bytes = 1;
+        let scans = SessionScanCache::new();
+        let fixed =
+            run_media_fix_on_db(&store, &db_path_str, &cfg, &quiet_logger(), &scans, None).unwrap();
+        assert_eq!(fixed, 0, "oversized database was skipped");
+    }
+
+    /// A second sweep over an unchanged database skips every session via the
+    /// scan cache (keyed `db_path\0session_id`).
+    #[test]
+    fn real_db_second_sweep_skips_via_scan_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, messages_root, sessions_root) =
+            build_real_crush_db(dir.path(), "session-cache", 3, 0).unwrap();
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        let store = DatabaseStore::open(&db_path, messages_root, sessions_root).unwrap();
+        let cfg = real_db_cfg();
+        let scans = SessionScanCache::new();
+        let first =
+            run_media_fix_on_db(&store, &db_path_str, &cfg, &quiet_logger(), &scans, None).unwrap();
+        assert_eq!(first, 1, "the first sweep fixed a session");
+        let second =
+            run_media_fix_on_db(&store, &db_path_str, &cfg, &quiet_logger(), &scans, None).unwrap();
+        assert_eq!(second, 0, "the unchanged session was skipped");
+    }
 }
 /// One message as the fixer sees it.
 ///
@@ -932,7 +1158,7 @@ impl MemoryStore {
     pub fn message_parts(&self, id: &str) -> Option<String> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .messages
             .iter()
             .find(|m| m.id == id)
@@ -943,7 +1169,7 @@ impl MemoryStore {
     fn message_count(&self, session_id: &str) -> i64 {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .messages
             .iter()
             .filter(|m| m.session_id == session_id)
@@ -996,7 +1222,7 @@ impl SessionStore for MemoryStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .sessions
             .iter()
             .rev()
@@ -1076,7 +1302,7 @@ impl SessionStore for MemoryStore {
         Ok(self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .messages
             .iter()
             .filter(|m| m.session_id == session_id)
@@ -1869,9 +2095,15 @@ pub fn find_crush_dbs(
         }
     };
 
-    let mut home = std::env::var("HOME").unwrap_or_default();
-    if home.trim().is_empty() {
-        home = lookup("HOME");
+    // The injected lookup wins. Reading the process environment first made the
+    // lookup dead in every real run and, in the test, walked the operator's
+    // own $HOME up to a ten-second budget (AGENTS.md rule 26: no absolute
+    // paths from a developer machine, no shared state). The environment is the
+    // fallback for the production path, whose lookup is itself the
+    // environment.
+    let mut home = lookup("HOME").trim().to_string();
+    if home.is_empty() {
+        home = std::env::var("HOME").unwrap_or_default();
     }
 
     // Well-known locations cost a handful of stats, so they are always checked.
@@ -2269,6 +2501,121 @@ impl MediaFixSlot {
 /// # Errors
 ///
 /// The discovery error, prefixed with `"discover crush DBs: "`.
+/// One sweep of one database.
+///
+/// Go: the database loop of `func (s *Service) runMediaFix` for one `dbPath`.
+/// The caller owns the sweep slot for the whole call.
+///
+/// # Errors
+///
+/// A read error on `session_state` or `plan_session_images` aborts this
+/// database and the sweep reports it; the remaining databases are still
+/// swept by [`run_media_fix`].
+pub fn run_media_fix_on_db(
+    store: &dyn SessionStore,
+    db_path: &str,
+    cfg: &MediaFixConfig,
+    logger: &omega_logging::Logger,
+    session_scans: &SessionScanCache,
+    deadline: Option<Instant>,
+) -> Result<i64, String> {
+    use omega_logging::Attr;
+    if cfg.max_db_bytes > 0
+        && let Ok(info) = std::fs::metadata(db_path)
+        && info.len() > cfg.max_db_bytes as u64
+    {
+        logger.warn(
+            "media-fix skipped oversized database",
+            &[
+                Attr::string("db", db_path.to_string()),
+                num("size_bytes", info.len() as i64),
+                num("max_bytes", cfg.max_db_bytes),
+            ],
+        );
+        return Ok(0);
+    }
+    let db_name = crate::paths::base(&crate::paths::dir(db_path));
+
+    let sessions = match store.sessions() {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            // Go: `listSessions` failure skips the database, not the sweep.
+            logger.warn(
+                "media-fix could not list sessions",
+                &[
+                    Attr::string("db", db_name.clone()),
+                    Attr::string("error", error),
+                ],
+            );
+            return Ok(0);
+        }
+    };
+    let mut fixed: i64 = 0;
+    for session in sessions {
+        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+            return Ok(fixed);
+        }
+        let state = store.session_state(&session.id)?;
+        let state = SessionScanState {
+            messages: state.0,
+            max_row_id: state.1,
+        };
+        let key = format!("{db_path}\u{0}{}", session.id);
+        if session_scans.get(&key) == Some(state) {
+            continue;
+        }
+        let plan = plan_session_images(store, &session.id)?;
+        if (plan.images.len() as i64) < cfg.threshold {
+            session_scans.set(&key, state);
+            continue;
+        }
+        match apply_session_plan(store, &plan, cfg.keep) {
+            Ok((updated, removed)) => {
+                session_scans.set(&key, state);
+                if updated > 0 {
+                    logger.info(
+                        "media-fix stripped images",
+                        &[
+                            Attr::string("db", db_name.clone()),
+                            Attr::string("session", session_label(&session.id)),
+                            num("images_before", plan.media_messages),
+                            num("messages_updated", updated),
+                            num("bytes_removed", removed),
+                            num("kept", cfg.keep),
+                        ],
+                    );
+                    fixed += 1;
+                }
+            }
+            Err(error) => {
+                logger.warn(
+                    "media-fix update failed",
+                    &[
+                        Attr::string("db", db_name.clone()),
+                        Attr::string("session", session_label(&session.id)),
+                        Attr::string("error", error),
+                    ],
+                );
+                continue;
+            }
+        }
+    }
+    if cfg.sanitize_controls {
+        fixed += sanitize_session_controls(store, cfg.control_rows_per_sweep(), logger, db_path);
+    }
+    Ok(fixed)
+}
+
+/// One sweep of every known database.
+///
+/// Go: `func (s *Service) runMediaFix(ctx context.Context, cfg MediaFixConfig)
+/// (int, error)` — the caller owns the sweep slot for the whole call. A sweep
+/// that finds another one already running returns immediately: one sweep at a
+/// time is all a session database can take.
+///
+/// # Errors
+///
+/// The discovery error, prefixed with `"discover crush DBs: "`.
 pub fn run_media_fix(
     store: &dyn SessionStore,
     cfg: &MediaFixConfig,
@@ -2278,7 +2625,6 @@ pub fn run_media_fix(
     deadline: Option<Instant>,
     lookup: &dyn Fn(&str) -> String,
 ) -> Result<i64, String> {
-    use omega_logging::Attr;
     if !cfg.enabled {
         return Ok(0);
     }
@@ -2291,74 +2637,7 @@ pub fn run_media_fix(
         if deadline.is_some_and(|deadline| Instant::now() > deadline) {
             return Ok(fixed);
         }
-        if cfg.max_db_bytes > 0
-            && let Ok(info) = std::fs::metadata(&db_path)
-            && info.len() > cfg.max_db_bytes as u64
-        {
-            logger.warn(
-                "media-fix skipped oversized database",
-                &[
-                    Attr::string("db", db_path.clone()),
-                    num("size_bytes", info.len() as i64),
-                    num("max_bytes", cfg.max_db_bytes),
-                ],
-            );
-            continue;
-        }
-        let db_name = crate::paths::base(&crate::paths::dir(&db_path));
-        for session in store.sessions()? {
-            if deadline.is_some_and(|deadline| Instant::now() > deadline) {
-                return Ok(fixed);
-            }
-            let state = store.session_state(&session.id)?;
-            let state = SessionScanState {
-                messages: state.0,
-                max_row_id: state.1,
-            };
-            let key = format!("{}\u{0}{}", db_path, session.id);
-            if session_scans.get(&key) == Some(state) {
-                continue;
-            }
-            let plan = plan_session_images(store, &session.id)?;
-            if (plan.images.len() as i64) < cfg.threshold {
-                session_scans.set(&key, state);
-                continue;
-            }
-            match apply_session_plan(store, &plan, cfg.keep) {
-                Ok((updated, removed)) => {
-                    session_scans.set(&key, state);
-                    if updated > 0 {
-                        logger.info(
-                            "media-fix stripped images",
-                            &[
-                                Attr::string("db", db_name.clone()),
-                                Attr::string("session", session_label(&session.id)),
-                                num("images_before", plan.media_messages),
-                                num("messages_updated", updated),
-                                num("bytes_removed", removed),
-                                num("kept", cfg.keep),
-                            ],
-                        );
-                        fixed += 1;
-                    }
-                }
-                Err(error) => {
-                    logger.warn(
-                        "media-fix update failed",
-                        &[
-                            Attr::string("db", db_name.clone()),
-                            Attr::string("session", session_label(&session.id)),
-                            Attr::string("error", error),
-                        ],
-                    );
-                    continue;
-                }
-            }
-        }
-        if cfg.sanitize_controls {
-            fixed +=
-                sanitize_session_controls(store, cfg.control_rows_per_sweep(), logger, &db_path);
-        }
+        fixed += run_media_fix_on_db(store, &db_path, cfg, logger, session_scans, deadline)?;
     }
     Ok(fixed)
 }

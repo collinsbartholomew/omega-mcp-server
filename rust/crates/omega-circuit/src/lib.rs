@@ -6,13 +6,25 @@
 //! slog, so the transition logs are events a caller can observe rather than
 //! log lines.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// A snapshot of a breaker's state, the analogue of the Go stats the
+/// daemon exposes for every circuit.
+#[derive(Clone, Debug, Default)]
+pub struct BreakerStats {
+    pub name: String,
+    pub state: State,
+    pub failures: usize,
+    pub successes: usize,
+    pub total_requests: usize,
+}
+
 /// The breaker states, in the Go spelling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
     /// Normal operation, requests pass through.
+    #[default]
     Closed,
     /// The circuit is open, requests fail fast.
     Open,
@@ -135,7 +147,10 @@ impl Breaker {
     /// open. The function's own error is returned unchanged.
     pub fn execute(&self, f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         {
-            let mut inner = self.mu.lock().unwrap();
+            let mut inner = self
+                .mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // An open circuit whose timeout has passed becomes half-open, with
             // the counters reset exactly as the Go code does.
             if inner.state == State::Open
@@ -164,7 +179,10 @@ impl Breaker {
 
         let result = f();
 
-        let mut inner = self.mu.lock().unwrap();
+        let mut inner = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &result {
             Err(_) => {
                 inner.failures += 1;
@@ -203,13 +221,96 @@ impl Breaker {
 
     /// The state right now.
     pub fn state(&self) -> State {
-        self.mu.lock().unwrap().state
+        self.mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state
     }
 
     /// The transitions since the last drain, in order.
     pub fn take_events(&self) -> Vec<Event> {
-        std::mem::take(&mut self.mu.lock().unwrap().events)
+        std::mem::take(
+            &mut self
+                .mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .events,
+        )
     }
+
+    /// A point-in-time snapshot of this breaker.
+    pub fn stats(&self) -> BreakerStats {
+        let inner = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        BreakerStats {
+            name: self.config.name.clone(),
+            state: inner.state,
+            failures: inner.failures,
+            successes: inner.successes,
+            total_requests: inner.total_requests,
+        }
+    }
+}
+
+/// A registry of named breakers, the Go `DefaultConfig`/`GetOrCreateBreaker`
+/// surface: look up an existing circuit by name or create it with the default
+/// configuration on first use.
+pub struct Registry {
+    breakers: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Breaker>>>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Registry {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self {
+            breakers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Returns the breaker for `name`, creating it with [`DefaultConfig`]
+    /// (named after `name`) when it does not exist yet.
+    pub fn get_or_create_breaker(&self, name: &str) -> std::sync::Arc<Breaker> {
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(breaker) = breakers.get(name) {
+            return Arc::clone(breaker);
+        }
+        let breaker = std::sync::Arc::new(Breaker::new(Config::named(name)));
+        breakers.insert(name.to_string(), Arc::clone(&breaker));
+        breaker
+    }
+
+    /// A snapshot of every registered breaker.
+    pub fn get_all_stats(&self) -> Vec<BreakerStats> {
+        let breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        breakers.values().map(|breaker| breaker.stats()).collect()
+    }
+}
+
+/// The Go-spelling constructor of a breaker (`NewBreaker` in the Go source).
+#[allow(non_snake_case)]
+pub fn NewBreaker(config: Config) -> Breaker {
+    Breaker::new(config)
+}
+
+/// The default configuration for a circuit (`DefaultConfig` in the Go
+/// source).
+#[allow(non_snake_case)]
+pub fn DefaultConfig() -> Config {
+    Config::default()
 }
 
 /// now_unix is the timestamp the daemon records next to its state.
@@ -308,5 +409,42 @@ mod tests {
     #[test]
     fn now_unix_is_a_plausible_timestamp() {
         assert!(now_unix() > 1_700_000_000);
+    }
+
+    #[test]
+    fn new_breaker_is_the_default_constructor() {
+        let breaker = NewBreaker(Config {
+            name: "one".to_string(),
+            ..DefaultConfig()
+        });
+        assert_eq!(breaker.state(), State::Closed);
+        assert_eq!(breaker.stats().failures, 0);
+    }
+
+    #[test]
+    fn default_config_has_the_go_defaults() {
+        let cfg = DefaultConfig();
+        assert_eq!(cfg.max_failures, 5);
+        assert_eq!(cfg.max_requests, 3);
+        assert_eq!(cfg.failure_threshold, 0.5);
+        assert_eq!(cfg.min_requests, 10);
+    }
+
+    #[test]
+    fn registry_creates_and_reuses_breakers() {
+        let registry = Registry::new();
+        let first = registry.get_or_create_breaker("alpha");
+        let second = registry.get_or_create_breaker("alpha");
+        let third = registry.get_or_create_breaker("beta");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(!std::sync::Arc::ptr_eq(&first, &third));
+
+        let _ = first.execute(|| Err("nope".to_string()));
+        let stats = registry.get_all_stats();
+        let by_name: std::collections::BTreeMap<String, BreakerStats> =
+            stats.into_iter().map(|s| (s.name.clone(), s)).collect();
+        assert_eq!(by_name.get("alpha").unwrap().failures, 1);
+        assert_eq!(by_name.get("beta").unwrap().failures, 0);
+        assert_eq!(by_name.get("alpha").unwrap().state, State::Closed);
     }
 }

@@ -133,6 +133,8 @@ pub fn discover_providers(
                 free_models_field: family.free_models_field,
                 has_pricing: family.has_pricing,
                 wire_api: family.wire_api.clone(),
+                api_key_header: family.api_key_header.clone(),
+                extra_headers: family.extra_headers.clone(),
             });
         }
     }
@@ -281,6 +283,8 @@ pub fn legacy_key_file_providers(
                 free_models_field: family.free_models_field,
                 has_pricing: family.has_pricing,
                 wire_api: family.wire_api.clone(),
+                api_key_header: family.api_key_header.clone(),
+                extra_headers: family.extra_headers.clone(),
             });
         }
     }
@@ -572,11 +576,27 @@ pub fn is_env_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Go: `familiesForTest()` — the built-in family list, which already
-    /// carries the NVIDIA, Token Harbor, 100milionseek and Coarena entries.
+    /// The process environment is shared state (AGENTS.md rule 26: no shared
+    /// state between tests), and Cargo runs `#[test]` functions on parallel
+    /// threads. The tests that mutate `HOME` and the credential variables —
+    /// this one and `config.rs`'s `load_config_without_home_env` — take this
+    /// lock for their whole body, so a mutated environment is never observed
+    /// by another test and no test reads the operator's own environment by
+    /// accident. The same pattern omega-config's tests use with their
+    /// `EnvGuard`. The lock lives here (crate-visible) because `config.rs`
+    /// needs the same one.
+    pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Go: `familiesForTest()` — the built-in family list: the researched
+    /// inventory, which carries the NVIDIA, Token Harbor, 100milionseek and
+    /// Coarena entries among the rest, with the families the research proves
+    /// cannot serve shipped disabled.
     fn families_for_test() -> Vec<Family> {
         omega_settings::defaults("/home/test").providers.families
     }
@@ -605,14 +625,23 @@ mod tests {
             ("TOKENHARBOR_AGENT_4", "thk_live_four"),
         ]);
         let (providers, warnings) = discover_providers(&lookup, &families_for_test(), 99, "");
-        // The disabled coarena family warns once; every enabled family is clean.
+        // The exported accounts are clean: every warning is the standing
+        // notice a family the research proves cannot serve ships with
+        // (`live: false`), never a verdict on an account the operator
+        // exported.
         for warning in &warnings {
             assert!(
-                warning.contains("Coarena"),
-                "unexpected warnings: {:?}",
-                warnings
+                warning.contains("accounts skipped: the family is disabled"),
+                "an exported account must not warn: {warning}"
             );
         }
+        // The deferred Coarena family is among the standing notices: the
+        // operator said "don't integrate yet", so its whole family is
+        // skipped as a family, not probed account by account.
+        assert!(
+            warnings.iter().any(|w| w.contains("Coarena")),
+            "the deferred family ships a standing notice: {warnings:?}"
+        );
         let want: Vec<String> = ["nvidia1", "nvidia3", "tokenharbor", "tokenharbor4"]
             .iter()
             .map(|s| s.to_string())
@@ -765,11 +794,17 @@ declare -x NVIDIA_AGENT_9=nvapi-nine
         // Go: TestDefaultLookupPrecedence — process env, then the keys file,
         // then the shell rc. HOME is pinned to a temp dir so the ambient
         // machine cannot contribute its own rc files.
+        // The lock serialises this test with the crate's other env-mutating
+        // test (`config.rs`'s `load_config_without_home_env`), so neither
+        // observes the other's environment mid-mutation and neither can fall
+        // through to the operator's own environment.
+        let _env = env_test_lock();
         let home = tempfile::tempdir().unwrap();
         // The ambient environment may already export credential variables;
         // Go's `t.Setenv(name, "")` clears them so the precedence under test is
         // deterministic.
-        // SAFETY: no other thread reads these variables while the test runs.
+        // SAFETY: the env test lock is held, so no other thread in this
+        // binary mutates or reads these variables while the test runs.
         unsafe {
             std::env::set_var("HOME", home.path());
             for name in [
@@ -897,5 +932,127 @@ declare -x NVIDIA_AGENT_9=nvapi-nine
             providers.is_empty(),
             "the file must not shadow the environment"
         );
+    }
+
+    /// The NVIDIA family reshaped the way the operator's AGENTROUTER
+    /// (agentrouter.org) sits in the live settings file: Anthropic-style
+    /// auth, so `x-api-key` instead of a bearer token, plus the Claude Code
+    /// wire-image headers its WAF only answers to. This is the
+    /// `providers.families.<n>.api_key_header` / `.extra_headers` pair
+    /// reaching the daemon through `settings`.
+    fn agentrouter_shaped_family() -> Family {
+        let mut family = families_for_test()
+            .into_iter()
+            .find(|family| family.prefix == "NVIDIA")
+            .expect("the shipped NVIDIA family");
+        family.api_key_header = "x-api-key".to_string();
+        family.extra_headers = [
+            (
+                "User-Agent".to_string(),
+                "claude-cli/2.1.258 (external, sdk-cli)".to_string(),
+            ),
+            ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            (
+                "anthropic-beta".to_string(),
+                "max-tokens-2024-04-09".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        family
+    }
+
+    /// The operator's environment account carries the family's auth all the
+    /// way to the daemon: a gateway that answers only to `x-api-key` gets it
+    /// on the model-discovery fetch, because the header rode on the account
+    /// rather than being re-derived somewhere later.
+    #[test]
+    fn the_env_account_carries_the_familys_key_header_and_extra_headers() {
+        let families = vec![agentrouter_shaped_family()];
+        let lookup = lookup_from(&[("NVIDIA_AGENT_1", "nvapi-one")]);
+        let (providers, warnings) = discover_providers(&lookup, &families, 9, "");
+        assert!(!providers.is_empty(), "warnings: {:?}", warnings);
+        let provider = &providers[0];
+        assert_eq!(provider.id, "nvidia1");
+        assert_eq!(provider.api_key_header, "x-api-key");
+        assert_eq!(
+            provider
+                .extra_headers
+                .get("anthropic-version")
+                .map(String::as_str),
+            Some("2023-06-01")
+        );
+        assert_eq!(provider.extra_headers.len(), 3);
+        assert_eq!(
+            provider
+                .extra_headers
+                .get("anthropic-beta")
+                .map(String::as_str),
+            Some("max-tokens-2024-04-09")
+        );
+        assert_eq!(
+            provider.extra_headers.get("User-Agent").map(String::as_str),
+            Some("claude-cli/2.1.258 (external, sdk-cli)")
+        );
+    }
+
+    /// The legacy key-file account — an operator who never moved the key out
+    /// of `nim.env` — is the same story on the other discovery path: the
+    /// account still arrives with its family's auth, or that host's model
+    /// list stays unreadable.
+    #[test]
+    fn the_key_file_account_carries_the_familys_key_header_and_extra_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("nim.env"),
+            "export NVIDIA_NIM_API_KEY=nvapi-from-file\n",
+        )
+        .unwrap();
+        let families = vec![agentrouter_shaped_family()];
+        let (providers, warnings) =
+            legacy_key_file_providers(&dir.path().to_string_lossy(), &families, &[], "");
+        assert!(!providers.is_empty(), "warnings: {:?}", warnings);
+        let provider = &providers[0];
+        assert_eq!(provider.id, "nvidia1");
+        assert_eq!(provider.key, "nvapi-from-file");
+        assert_eq!(provider.api_key_header, "x-api-key");
+        assert_eq!(
+            provider
+                .extra_headers
+                .get("anthropic-version")
+                .map(String::as_str),
+            Some("2023-06-01")
+        );
+        assert_eq!(provider.extra_headers.len(), 3);
+    }
+
+    /// Every family that names neither field — which is every shipped family
+    /// — keeps the bearer default it has always had, on both paths, so an
+    /// existing install changes nothing.
+    #[test]
+    fn a_family_without_the_fields_keeps_the_bearer_default_on_both_paths() {
+        // Discovery from the environment.
+        let lookup = lookup_from(&[("NVIDIA_AGENT_1", "nvapi-one")]);
+        let (providers, _) = discover_providers(&lookup, &families_for_test(), 9, "");
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id == "nvidia1")
+            .expect("the nvidia account");
+        assert!(provider.api_key_header.is_empty(), "{:?}", provider);
+        assert!(provider.extra_headers.is_empty(), "{:?}", provider);
+
+        // Discovery from a legacy key file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("nim.env"),
+            "export NVIDIA_NIM_API_KEY=nvapi-from-file\n",
+        )
+        .unwrap();
+        let (providers, warnings) =
+            legacy_key_file_providers(&dir.path().to_string_lossy(), &families_for_test(), &[], "");
+        assert!(!providers.is_empty(), "warnings: {:?}", warnings);
+        let provider = &providers[0];
+        assert!(provider.api_key_header.is_empty(), "{:?}", provider);
+        assert!(provider.extra_headers.is_empty(), "{:?}", provider);
     }
 }

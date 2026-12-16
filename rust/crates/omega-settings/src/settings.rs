@@ -35,6 +35,12 @@ pub struct Settings {
     pub memory: Memory,
     pub clients: Clients,
     pub agents: Agents,
+    /// Software is the researched inventory of every client the tool
+    /// populates (AGENTS.md rule 44). One entry per software family, each
+    /// carrying its per-platform config path, its MCP registration shape and
+    /// its transport support, so a writer reads data instead of branching on
+    /// a client name.
+    pub software: Vec<SoftwareTarget>,
 }
 
 /// Agents selects the account and model the downstream coding agents default
@@ -163,6 +169,82 @@ pub struct ClientTarget {
     pub enabled: bool,
     pub path: String,
     pub only_if_installed: bool,
+}
+
+/// SoftwareTarget is one researched software family in `settings.software`:
+/// a client the tool populates with every available provider (AGENTS.md rule
+/// 44) and registers its one MCP server in.
+///
+/// The inventory is `rust/configs/software.40.md` (41 rows), the per-client
+/// research is `rust/docs/software/<slug>/`, and the MCP registration shapes
+/// are `rust/verify/research/PLUGIN-MCP-SURFACE.md`. Every field below is a
+/// settings datum, never a branch in a writer (AGENTS.md rule 8, rule 39 and
+/// rule 50: "tools of the same kind must have the same topology"), so adding
+/// a 42nd client is a new entry here and not a new `match` arm somewhere.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SoftwareTarget {
+    /// Slug is the `rust/docs/software/<slug>/` folder name, which is also
+    /// the stable identity of the entry. It never changes when the display
+    /// name does.
+    pub slug: String,
+    /// Name is the client's own display name ("Claude Code", "avante.nvim").
+    pub name: String,
+    /// Enabled is the writer switch. A client whose config path is not
+    /// established ships with this false rather than missing: rule 44 wants
+    /// every client present, and an entry that says "not established" is
+    /// honest where a missing entry is invisible.
+    pub enabled: bool,
+    /// ConfigPathLinux is the user-global config path on Linux. `~` is
+    /// expanded by the writer against the running user's home, so no entry
+    /// carries an absolute path from a developer machine (AGENTS.md rule
+    /// 26 and rule 54).
+    pub config_path_linux: String,
+    /// ConfigPathDarwin is the same on macOS.
+    pub config_path_darwin: String,
+    /// ConfigPathWindows is the same on Windows; `%USERPROFILE%` and
+    /// `%APPDATA%` are expanded by the writer.
+    pub config_path_windows: String,
+    /// Format is the file's wire format: `json`, `jsonc`, `toml`, `yaml`,
+    /// `lua`, `env`, `sqlite` or `app-store`. A writer picks its renderer
+    /// from this, not from the slug.
+    pub format: String,
+    /// McpKey is the key an MCP server registration lands under:
+    /// `mcpServers` (the 21-member shared cluster), `context_servers` (Zed's
+    /// only difference), `extensions` (goose), `mcp_servers` (Codex's TOML
+    /// tables), `mcp` (Crush and Kilo Code), or empty for a client with no
+    /// file-shaped MCP store.
+    pub mcp_key: String,
+    /// McpVerdict is the PLUGIN-MCP-SURFACE.md automation verdict: `FILE`
+    /// (the tool can write it), `CLI` (a documented `… mcp add` channel),
+    /// `MARKETPLACE-GUI` (an operator action, with the dialog named),
+    /// `NONE` (established absence of an MCP surface) or `UNKNOWN` (nothing
+    /// recorded, with what was checked named in the research).
+    pub mcp_verdict: String,
+    /// FileInstallable is true for the 25 FILE clients: the ones whose MCP
+    /// registration is a file the tool can merge into without an operator.
+    pub file_installable: bool,
+    /// Transports are the MCP transports the client accepts: any of `stdio`,
+    /// `sse`, `streamable_http`. Goose is the documented case that excludes
+    /// `sse` ("migrate old SSE configurations to streamable_http").
+    pub transports: Vec<String>,
+    /// ProjectPath is the project-scoped config file where the client has
+    /// one (`.mcp.json`, `.cursor/mcp.json`, `.trae/mcp.json`, …). Empty
+    /// means user-global only. The writer defaults to the user-global file
+    /// and touches a project file only when the operator asks, because
+    /// several clients refuse a project file that chooses credentials.
+    pub project_path: String,
+    /// OnlyIfInstalled skips writing when the client is not present.
+    pub only_if_installed: bool,
+    /// Rotation selects how credentials are used: "bridge" (default) points
+    /// this client at the local bridge, which holds the keys and rotates
+    /// them; "direct" points it at the family's own endpoint without
+    /// rotation.
+    pub rotation: String,
+    /// Notes carries the documented uniqueness case a client needs, cited to
+    /// the research that establishes it (AGENTS.md rule 6: a branch that is
+    /// genuinely unique must be documented where it is). Empty means the
+    /// client follows the shared shape with no exception.
+    pub notes: String,
 }
 
 /// CodexTarget is Codex's `config.toml` plus the ChatGPT-plan accounts. Those
@@ -328,6 +410,33 @@ pub struct Bridge {
     pub rotation: String,
     /// Cooldown pauses an account after a 429/403 from that account.
     pub cooldown: Duration,
+    /// CallTimeout bounds how long one non-streaming upstream call may take
+    /// before it is abandoned.
+    pub call_timeout: Duration,
+    /// WarmupBudget bounds the per-account warmup: the connect plus one cheap
+    /// answer the bridge spends to learn whether a key still works.
+    pub warmup_budget: Duration,
+    /// OverloadBench is the short stand-down after an overload (a busy queue)
+    /// on one account.
+    pub overload_bench: Duration,
+    /// AcceptPoll is how long an accept call waits for a connection before it
+    /// returns so the loop can re-check the stop flag.
+    pub accept_poll: Duration,
+    /// MaxConnections bounds how many connections may be in flight at once;
+    /// above it the bridge answers 503 with `Retry-After` instead of parking
+    /// another thread.
+    pub max_connections: i64,
+    /// ReadTimeout bounds how long one connection may take to deliver its
+    /// request.
+    pub read_timeout: Duration,
+    /// WriteTimeout bounds how long a buffered answer may take to reach the
+    /// client.
+    pub write_timeout: Duration,
+    /// RosterTTL is how long a roster entry is remembered as "served before".
+    pub roster_ttl: Duration,
+    /// ModelsTimeout bounds one models-endpoint fetch during a catalog
+    /// refresh.
+    pub models_timeout: Duration,
     /// Models overrides providers.models for bridge catalog only: inherit,
     /// free_only or all.
     pub models: String,
@@ -465,6 +574,30 @@ pub struct Providers {
     pub families: Vec<Family>,
 }
 
+/// The free-id marker a family carries when nothing in `defaults.rs` says
+/// otherwise: the `:free` spelling, which is what every family whose
+/// `free_suffix` is true does today, so pinning the marker as a settings
+/// datum changes no shipped family's behaviour.
+///
+/// The empty string and "none" are the "this family marks nothing" values
+/// (NVIDIA serves every model free, so an id needs no marker); "-free" and
+/// "both" are the other conventions a probed catalog has been seen to use.
+pub const FREE_MARKER_DEFAULT: &str = ":free";
+
+/// The `-free` spelling: a family whose probed catalog marks free ids with a
+/// dash and never a colon. ZenMux is the shipped case — its catalog carries
+/// `z-ai/glm-4.7-flash-free` and `z-ai/glm-4.6v-flash-free`
+/// (`rust/docs/providers/ZENMUX/`, corrected 2026-12-14).
+pub const FREE_MARKER_DASH: &str = "-free";
+
+/// The "both spellings" value: a family whose catalog publishes the `-free`
+/// and `:free` markers side by side, so a consumer must accept either.
+/// TokenRouter is the shipped case — its sitemap carries
+/// `deepseek/deepseek-v4.1-flash-1017-free` AND
+/// `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`, both at $0.0000
+/// (`rust/docs/providers/TOKENROUTER/`, corrected 2026-12-14).
+pub const FREE_MARKER_BOTH: &str = "both";
+
 /// Family is one account family (NVIDIA, Token Harbor, ...).
 ///
 /// Ported from `omega/internal/settings/settings.go` (`Family`).
@@ -497,6 +630,18 @@ pub struct Family {
     /// FreeSuffix marks free models with the `:free` suffix when the
     /// provider mixes free and paid ids (Token Harbor).
     pub free_suffix: bool,
+    /// FreeMarker is how this family's ids spell a free model: `""` or
+    /// "none" mark nothing, `":free"`, `"-free"` and `"both" are the
+    /// conventions a catalog has been probed to use.
+    ///
+    /// The marker is a settings datum, never a code constant (AGENTS.md
+    /// rule 8 and rule 39: a provider family is a settings entry), so the
+    /// consumer reads the row instead of a table in its own source. The
+    /// value every family that keeps the default carries is
+    /// [`FREE_MARKER_DEFAULT`], which is the spelling `free_suffix` has
+    /// always meant; see `defaults.rs` for the value each shipped family
+    /// carries and the probe evidence behind it.
+    pub free_marker: String,
     /// HasPricing means the catalog carries per-model pricing, so free/paid
     /// can be classified from it. Without it (NVIDIA) the whole family is
     /// free.
@@ -512,6 +657,63 @@ pub struct Family {
     /// FreeModelsField means the tier endpoint lists the free model ids the
     /// key may call right now (Token Harbor's allowance API).
     pub free_models_field: bool,
+    /// APIKeyHeader is the header name that carries the API key. Empty means
+    /// the default `Authorization: Bearer`; a family whose upstream
+    /// authenticates Anthropic-style (AgentRouter.org) names `x-api-key`
+    /// instead, and the key is then sent as that header's bare value rather
+    /// than a bearer token.
+    pub api_key_header: String,
+    /// ExtraHeaders are additional headers sent with every request the
+    /// family's upstream needs on top of the key header. AgentRouter's
+    /// /v1/models route only answers to the Claude Code wire-image headers
+    /// (User-Agent, anthropic-version, anthropic-beta), so they ride along
+    /// as settings data rather than a table in a consumer's source.
+    pub extra_headers: BTreeMap<String, String>,
+    /// Auth is how this family's credential travels, which is the datum
+    /// AGENTS.md rule 15 turns on: "the auth token never travels in a URL
+    /// query string except on the Gemini surface".
+    ///
+    /// The accepted spellings, and what each means:
+    ///
+    /// - `""` or `"bearer"` — `Authorization: Bearer <key>`, the default
+    ///   every OpenAI-compatible surface uses;
+    /// - `"header"` — the family's own header, named in [`Family::api_key_header`],
+    ///   carrying the bare key with no `Bearer ` prefix (Anthropic's
+    ///   `x-api-key`, Cloudflare's `cf-aig-authorization`);
+    /// - `"query"` — the credential lands in a URL query string (`?key=`).
+    ///   Exactly one shipped family may carry this value: GEMINI, whose
+    ///   `generativelanguage.googleapis.com` contract requires it. Every
+    ///   other family with this value is a rule-15 violation and
+    ///   `Settings::validate` refuses it;
+    /// - `"signature"` — a signed request rather than a key (AWS SigV4 on
+    ///   Bedrock and OCI, Tencent's TC3-HMAC-SHA256 on Hunyuan);
+    /// - `"basic"` — an HTTP Basic credential built from two secrets
+    ///   (iFlytek Spark's base64 `APIKey:APISecret`);
+    /// - `"none"` — the family needs no credential at all (a local runtime
+    ///   on loopback, or a keyless public endpoint).
+    ///
+    /// Like every other field here this is a settings datum, never a branch
+    /// in a consumer (AGENTS.md rule 8 and rule 39).
+    pub auth: String,
+    /// HealthCaveat records the case where a family's health answer is not a
+    /// health answer, so a discovery step that trusts a status code reaches
+    /// the wrong conclusion. It is prose, carried for the operator and for
+    /// the probe, and every value traces to a dated row in
+    /// `rust/docs/providers/<FAMILY>/behaviours.md`.
+    ///
+    /// The shapes the research found:
+    ///
+    /// - a retired service whose edge answers a plain-text `OK` on *every*
+    ///   route (GITHUBMODELS);
+    /// - a decommissioned inference API whose root still answers `200` while
+    ///   every model call returns `404 40401` (HYPERBOLIC);
+    /// - a gateway that charges its budget *after* the response completes, so
+    ///   the request that exhausts a limit is the one that succeeds
+    ///   (ENVOYGATEWAY), and a runtime that answers `429` rather than
+    ///   queueing (LOCALAI).
+    ///
+    /// Empty means the family's health answer is a health answer.
+    pub health_caveat: String,
 }
 
 /// Feed configures the model feed HTTP server and its key pool.
@@ -679,6 +881,10 @@ impl Settings {
             ("memory".into(), self.memory.to_json()),
             ("clients".into(), self.clients.to_json()),
             ("agents".into(), self.agents.to_json()),
+            (
+                "software".into(),
+                Json::Array(self.software.iter().map(SettingsJson::to_json).collect()),
+            ),
         ])
     }
 }
@@ -715,9 +921,25 @@ fn bool_field(key: &str, value: bool, omitempty: bool) -> Option<(String, Json)>
 }
 
 /// A string-list field: always present unless the tag says `omitempty`.
+///
+/// Go's `encoding/json` marshals a nil slice as `null`, and the one slice in
+/// this tree that is neither `omitempty` nor always populated (`mcp.models`) is
+/// nil after a load that did not set it — which is what `config show` and the
+/// written settings file must carry. A Rust `Vec` cannot tell "never set" from
+/// "explicitly set to the empty list", so the empty case is written as `null`:
+/// the nil case is the one the settings files and the parity harness use.
+///
+/// The trade-off is deliberate and observable in exactly one direction: a
+/// hand-written file that sets the key to an explicit `[]` makes Go print `[]`
+/// where this port prints `null`. Closing that gap would mean an
+/// `Option<Vec<String>>` through the whole `MCP` section, and the nil case is
+/// the one the generated files and the parity harness both use.
 fn vec_field(key: &str, value: &[String], omitempty: bool) -> Option<(String, Json)> {
     if omitempty && value.is_empty() {
         return None;
+    }
+    if value.is_empty() {
+        return Some((key.to_string(), Json::Null));
     }
     Some((
         key.to_string(),
@@ -741,12 +963,20 @@ fn size_field(key: &str, value: Size) -> Option<(String, Json)> {
     Some((key.to_string(), Json::Number(value.marshal_json())))
 }
 
-/// The string-map field of the providers section.
-fn accounts_field(accounts: &BTreeMap<String, String>) -> Option<(String, Json)> {
-    if accounts.is_empty() {
+/// A `map[string]string` field. Go's `encoding/json` omits a map whose tag
+/// says `omitempty` when it has no entries, and writes the surviving
+/// entries with their keys sorted, which is what a `BTreeMap` iteration
+/// already gives.
+fn map_field(key: &str, value: &BTreeMap<String, String>) -> Option<(String, Json)> {
+    if value.is_empty() {
         return None;
     }
-    Some(("accounts".to_string(), json::object_from_map(accounts)))
+    Some((key.to_string(), json::object_from_map(value)))
+}
+
+/// The string-map field of the providers section.
+fn accounts_field(accounts: &BTreeMap<String, String>) -> Option<(String, Json)> {
+    map_field("accounts", accounts)
 }
 
 impl SettingsJson for Agents {
@@ -941,6 +1171,33 @@ impl SettingsJson for ClientTarget {
     }
 }
 
+impl SettingsJson for SoftwareTarget {
+    fn to_json(&self) -> Json {
+        json::object(
+            [
+                str_field("slug", &self.slug, false),
+                str_field("name", &self.name, false),
+                bool_field("enabled", self.enabled, false),
+                str_field("config_path_linux", &self.config_path_linux, false),
+                str_field("config_path_darwin", &self.config_path_darwin, false),
+                str_field("config_path_windows", &self.config_path_windows, false),
+                str_field("format", &self.format, false),
+                str_field("mcp_key", &self.mcp_key, true),
+                str_field("mcp_verdict", &self.mcp_verdict, false),
+                bool_field("file_installable", self.file_installable, false),
+                vec_field("transports", &self.transports, true),
+                str_field("project_path", &self.project_path, true),
+                bool_field("only_if_installed", self.only_if_installed, false),
+                str_field("rotation", &self.rotation, false),
+                str_field("notes", &self.notes, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+}
+
 impl SettingsJson for Memory {
     fn to_json(&self) -> Json {
         json::object(
@@ -1005,6 +1262,15 @@ impl SettingsJson for Bridge {
                 bool_field("allow_anonymous", self.allow_anonymous, false),
                 str_field("rotation", &self.rotation, false),
                 duration_field("cooldown", self.cooldown),
+                duration_field("call_timeout", self.call_timeout),
+                duration_field("warmup_budget", self.warmup_budget),
+                duration_field("overload_bench", self.overload_bench),
+                duration_field("accept_poll", self.accept_poll),
+                int_field("max_connections", self.max_connections, false),
+                duration_field("read_timeout", self.read_timeout),
+                duration_field("write_timeout", self.write_timeout),
+                duration_field("roster_ttl", self.roster_ttl),
+                duration_field("models_timeout", self.models_timeout),
                 str_field("models", &self.models, false),
                 sub_field("mcp", &self.mcp),
             ]
@@ -1177,10 +1443,15 @@ impl SettingsJson for Family {
                 str_field("reasoning_effort", &self.reasoning_effort, true),
                 str_field("tier_url", &self.tier_url, true),
                 bool_field("free_suffix", self.free_suffix, true),
+                str_field("free_marker", &self.free_marker, true),
                 bool_field("has_pricing", self.has_pricing, true),
                 str_field("wire_api", &self.wire_api, true),
                 str_field("models", &self.models, true),
                 bool_field("free_models_field", self.free_models_field, true),
+                str_field("api_key_header", &self.api_key_header, true),
+                map_field("extra_headers", &self.extra_headers),
+                str_field("auth", &self.auth, true),
+                str_field("health_caveat", &self.health_caveat, true),
             ]
             .into_iter()
             .flatten()

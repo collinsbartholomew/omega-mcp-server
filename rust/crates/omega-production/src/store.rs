@@ -40,6 +40,8 @@ pub struct Asset {
     pub size_bytes: i64,
     pub duration_sec: f64,
     pub metadata: HashMap<String, String>,
+    /// Whether the asset has been approved for production use.
+    pub approved: bool,
 }
 
 impl Default for Asset {
@@ -52,6 +54,7 @@ impl Default for Asset {
             size_bytes: 0,
             duration_sec: 0.0,
             metadata: HashMap::new(),
+            approved: false,
         }
     }
 }
@@ -123,16 +126,22 @@ impl StoreBackend for InMemoryStore {
             asset.id = new_id("asset");
         }
         let id = asset.id.clone();
-        self.assets.lock().unwrap().insert(id.clone(), asset);
+        self.assets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.clone(), asset);
         Ok(id)
     }
 
-    fn set_asset_approved(&self, asset_id: &str, _approved: bool) -> Result<(), StoreError> {
-        let assets = self.assets.lock().unwrap();
-        if !assets.contains_key(asset_id) {
+    fn set_asset_approved(&self, asset_id: &str, approved: bool) -> Result<(), StoreError> {
+        let mut assets = self
+            .assets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(asset) = assets.get_mut(asset_id) else {
             return Err(StoreError::new(format!("asset {} not found", asset_id)));
-        }
-        // In a real implementation, we'd update the asset
+        };
+        asset.approved = approved;
         Ok(())
     }
 
@@ -141,7 +150,10 @@ impl StoreBackend for InMemoryStore {
             return Err(StoreError::new("no clips requested"));
         }
 
-        let assets = self.assets.lock().unwrap();
+        let assets = self
+            .assets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut clips = Vec::with_capacity(asset_ids.len());
 
         for (i, id) in asset_ids.iter().enumerate() {
@@ -180,13 +192,16 @@ impl StoreBackend for InMemoryStore {
         }
         self.timelines
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(timeline.id.clone(), timeline.clone());
         Ok(())
     }
 
     fn set_timeline_status(&self, timeline_id: &str, _status: &str) -> Result<(), StoreError> {
-        let timelines = self.timelines.lock().unwrap();
+        let timelines = self
+            .timelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !timelines.contains_key(timeline_id) {
             return Err(StoreError::new(format!(
                 "timeline {} not found",
@@ -197,7 +212,10 @@ impl StoreBackend for InMemoryStore {
     }
 
     fn get_timeline(&self, timeline_id: &str) -> Result<Timeline, StoreError> {
-        let timelines = self.timelines.lock().unwrap();
+        let timelines = self
+            .timelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         timelines
             .get(timeline_id)
             .cloned()
@@ -205,7 +223,10 @@ impl StoreBackend for InMemoryStore {
     }
 
     fn record_export(&self, export: &Export) -> Result<(), StoreError> {
-        let mut exports = self.exports.lock().unwrap();
+        let mut exports = self
+            .exports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         exports.insert(export.id.clone(), export.clone());
         Ok(())
     }
@@ -219,4 +240,139 @@ fn new_id(prefix: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{}_{:016x}", prefix, nanos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Clip, InMemoryStore, StoreBackend, Timeline};
+
+    fn asset(id: &str, uri: &str) -> Asset {
+        Asset {
+            id: id.to_string(),
+            r#type: "video".to_string(),
+            mime_type: "video/mp4".to_string(),
+            uri: uri.to_string(),
+            size_bytes: 100,
+            duration_sec: 1.0,
+            metadata: Default::default(),
+            approved: false,
+        }
+    }
+
+    #[test]
+    fn register_asset_assigns_an_id_and_starts_unapproved() {
+        let store = InMemoryStore::new();
+        let asset = asset("clip-1", "storage/assets/video/clip-1.mp4");
+        let id = store
+            .register_asset(asset.clone())
+            .expect("the asset registers");
+        assert!(!id.is_empty());
+        assert_eq!(id, asset.id);
+        let guard = store.assets.lock().unwrap();
+        let approved = guard
+            .get(&id)
+            .expect("the stored asset is readable")
+            .approved;
+        drop(guard);
+        assert!(!approved, "a new asset is not approved");
+    }
+
+    #[test]
+    fn set_asset_approved_flips_the_flag_and_reports_missing_assets() {
+        let store = InMemoryStore::new();
+        let id = store
+            .register_asset(asset("clip-1", "storage/assets/video/clip-1.mp4"))
+            .unwrap();
+        store
+            .set_asset_approved(&id, true)
+            .expect("approving an existing asset succeeds");
+        let guard = store.assets.lock().unwrap();
+        let approved = guard
+            .get(&id)
+            .expect("the stored asset is readable")
+            .approved;
+        drop(guard);
+        assert!(approved, "the asset is now approved");
+        let err = store
+            .set_asset_approved("no-such-asset", true)
+            .expect_err("approving a missing asset fails");
+        assert!(err.to_string().contains("not found"), "{}", err);
+    }
+
+    #[test]
+    fn video_clips_builds_ordered_clips_from_registered_assets() {
+        let store = InMemoryStore::new();
+        let ids: Vec<String> = [
+            asset("clip-a", "storage/assets/video/a.mp4"),
+            asset("clip-b", "storage/assets/video/b.mp4"),
+        ]
+        .into_iter()
+        .map(|a| store.register_asset(a).unwrap())
+        .collect();
+        let clips = store.video_clips(&ids).expect("the clips resolve");
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].asset_ref, "storage/assets/video/a.mp4");
+        assert_eq!(clips[0].order_index, 0);
+        assert_eq!(clips[1].order_index, 1);
+        let err = store
+            .video_clips(&["no-such-asset".to_string()])
+            .expect_err("a missing clip is an error");
+        assert!(err.to_string().contains("not found"), "{}", err);
+    }
+
+    #[test]
+    fn timeline_round_trips_through_the_store() {
+        let store = InMemoryStore::new();
+        let mut timeline = Timeline::new("a timeline");
+        timeline.clips.push(Clip {
+            id: "c1".into(),
+            asset_ref: "storage/assets/video/a.mp4".into(),
+            start_time: 0.0,
+            duration_sec: 1.0,
+            order_index: 0,
+        });
+        store
+            .create_timeline(&mut timeline)
+            .expect("the timeline is created");
+        assert!(!timeline.id.is_empty(), "the timeline gets an id");
+        let loaded = store
+            .get_timeline(&timeline.id)
+            .expect("the timeline loads");
+        assert_eq!(loaded.clips.len(), 1);
+        store
+            .set_timeline_status(&timeline.id, "done")
+            .expect("the status is set");
+        let err = store
+            .set_timeline_status("no-such-timeline", "done")
+            .expect_err("setting a missing timeline's status fails");
+        assert!(err.to_string().contains("not found"), "{}", err);
+    }
+
+    #[test]
+    fn record_export_stores_the_export() {
+        let store = InMemoryStore::new();
+        let export = Export {
+            id: "export-1".into(),
+            timeline_id: "tl-1".into(),
+            format: "mp4".into(),
+            status: "done".into(),
+            download_url: "storage/assets/export/export-1.mp4".into(),
+        };
+        store
+            .record_export(&export)
+            .expect("the export is recorded");
+        // Re-registering the same id overwrites, which is what record_export is
+        // for: an insert or an update.
+        let updated = Export {
+            id: "export-1".into(),
+            timeline_id: "tl-1".into(),
+            format: "mp4".into(),
+            status: "ready".into(),
+            download_url: "storage/assets/export/export-1.mp4".into(),
+        };
+        store
+            .record_export(&updated)
+            .expect("the export is updated");
+    }
 }

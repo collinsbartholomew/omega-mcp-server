@@ -82,7 +82,9 @@ pub fn reexec(binary_path: &str) -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     cmd.args(&args);
 
-    let child = cmd
+    // The child is spawned and detached: the exit below hands it to the
+    // service manager, so no handle is kept and nothing waits on it.
+    let _child = cmd
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("spawn {binary_path}: {e}")))?;
 
@@ -91,12 +93,6 @@ pub fn reexec(binary_path: &str) -> io::Result<()> {
 
     // Exit the current process.
     std::process::exit(0);
-
-    #[allow(unreachable_code)]
-    {
-        let _ = child;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

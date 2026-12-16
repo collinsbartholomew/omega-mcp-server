@@ -55,6 +55,62 @@ pub fn load(path: &str, lookup: &dyn Fn(&str) -> String) -> Result<Settings, Str
     Ok(current)
 }
 
+/// Mints a random bridge token and pins it in the settings file when the
+/// bridge is enabled, no token is set and anonymous access is not allowed.
+///
+/// The bridge is the default routing for every client and ships enabled, but
+/// its auth token fronts the paid provider keys, so it is never empty. Rather
+/// than demand an operator-minted token, the command layer calls this before
+/// loading the config for the commands that serve the bridge or write client
+/// configs; [`load`] itself stays a pure read, so tests and read-only commands
+/// never see a write. The first call mints a token and pins it (0600, beside
+/// the settings), so every process — daemon, sync, writers, the bridge itself
+/// — serves and joins the same bridge. A token set in the file or by the
+/// environment always wins and is never overwritten.
+pub fn ensure_bridge_token(lookup: &dyn Fn(&str) -> String) -> Result<(), String> {
+    let path = crate::paths::settings_path(lookup);
+    if path.is_empty() {
+        // No home directory can be resolved, so there is no file to pin to.
+        return Ok(());
+    }
+    let mut settings = load(&path, lookup)?;
+    if !settings.bridge.enabled
+        || settings.bridge.allow_anonymous
+        || !settings.bridge.auth_token.trim().is_empty()
+    {
+        return Ok(());
+    }
+    settings.bridge.auth_token = generate_bridge_token();
+    save(&path, &settings)
+        .map_err(|error| format!("pin the generated bridge token in {}: {}", path, error))?;
+    Ok(())
+}
+
+/// A random 192-bit bridge token in lowercase hex.
+///
+/// Reads 24 bytes from `/dev/urandom` where it exists. Where it does not, the
+/// fallback is a time/pid mixture (the same source the bridge uses for
+/// synthetic response ids): the token fronts a loopback listener, and the
+/// fallback is documented rather than silently weak.
+fn generate_bridge_token() -> String {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = fs::File::open("/dev/urandom") {
+            let mut bytes = [0u8; 24];
+            if file.read_exact(&mut bytes).is_ok() {
+                return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            }
+        }
+    }
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:024x}", nanos ^ ((std::process::id() as u128) << 64))
+}
+
 /// Parses the file as generic JSON so a family entry that omits a newer
 /// capability key can be backfilled from defaults (arrays decode as a whole
 /// unit, so absent fields would otherwise fall back to zero values).
@@ -179,6 +235,21 @@ fn apply_family_defaults(settings: &mut Settings, document: Option<Json>) {
                 *field = value as i64;
             }
         };
+        // A string-map field, replaced when the entry carries an object:
+        // the file's headers win over the default family's, and an absent
+        // key leaves the default's map alone the way the scalars do.
+        let set_map = |field: &mut std::collections::BTreeMap<String, String>, name: &str| {
+            if let Some(Json::Object(headers)) = entry.get(name) {
+                let mut out = std::collections::BTreeMap::new();
+                for (header, value) in headers {
+                    out.insert(
+                        header.clone(),
+                        value.as_str().map(str::to_string).unwrap_or_default(),
+                    );
+                }
+                *field = out;
+            }
+        };
         set_string(&mut family.prefix, "prefix");
         set_string(&mut family.display_name, "display_name");
         set_string(&mut family.key_prefix, "key_prefix");
@@ -190,6 +261,7 @@ fn apply_family_defaults(settings: &mut Settings, document: Option<Json>) {
         set_string(&mut family.reasoning_effort, "reasoning_effort");
         set_string(&mut family.tier_url, "tier_url");
         set_string(&mut family.wire_api, "wire_api");
+        set_string(&mut family.free_marker, "free_marker");
         set_bool(&mut family.free_only, "free_only");
         set_bool(&mut family.enabled, "enabled");
         set_bool(&mut family.bare_first_id, "bare_first_id");
@@ -197,6 +269,10 @@ fn apply_family_defaults(settings: &mut Settings, document: Option<Json>) {
         set_bool(&mut family.free_suffix, "free_suffix");
         set_bool(&mut family.has_pricing, "has_pricing");
         set_bool(&mut family.free_models_field, "free_models_field");
+        set_string(&mut family.api_key_header, "api_key_header");
+        set_map(&mut family.extra_headers, "extra_headers");
+        set_string(&mut family.auth, "auth");
+        set_string(&mut family.health_caveat, "health_caveat");
         set_int(&mut family.default_max_tokens, "default_max_tokens");
         resolved.push(family);
     }
@@ -231,6 +307,17 @@ pub fn normalize(settings: &mut Settings) {
         }
         if *field > maximum {
             *field = maximum;
+        }
+    };
+    // The duration twin of `clamp_range`: a window, where `clamp_interval`
+    // only has a floor. Both ends matter for a polling interval, which has
+    // a too-fast failure mode (a busy loop) as well as a too-slow one.
+    let clamp_duration_range = |field: &mut Duration, minimum: i64, maximum: i64| {
+        if field.0 < minimum {
+            *field = Duration(minimum);
+        }
+        if field.0 > maximum {
+            *field = Duration(maximum);
         }
     };
     clamp_interval(&mut settings.auto_services.interval, 30 * 1_000_000_000);
@@ -275,6 +362,31 @@ pub fn normalize(settings: &mut Settings) {
     clamp_interval(&mut settings.media_fix.interval, 10 * 1_000_000_000);
     clamp_interval(&mut settings.update.check_interval, 10 * 60 * 1_000_000_000);
     clamp_interval(&mut settings.bridge.cooldown, 1_000_000_000);
+    // The nine bridge tunables, each held at the point below which it stops
+    // bounding anything: a zero timeout abandons every call, a zero poll
+    // spins, a zero ceiling refuses every connection. Two of them need more
+    // than a floor and get it below.
+    clamp_interval(&mut settings.bridge.call_timeout, 1_000_000_000);
+    clamp_interval(&mut settings.bridge.warmup_budget, 1_000_000_000);
+    clamp_interval(&mut settings.bridge.overload_bench, 1_000_000_000);
+    clamp_interval(&mut settings.bridge.models_timeout, 1_000_000_000);
+    clamp_interval(&mut settings.bridge.read_timeout, 1_000_000_000);
+    clamp_interval(&mut settings.bridge.write_timeout, 1_000_000_000);
+    // A roster entry forgotten the moment it is written would be re-served
+    // as new on the next pass, so the floor is a minute rather than a
+    // nanosecond.
+    clamp_interval(&mut settings.bridge.roster_ttl, 60 * 1_000_000_000);
+    // The accept poll spins in the accept loop: zero is a busy loop and a
+    // huge value delays shutdown, so it gets a window instead of a floor.
+    clamp_duration_range(
+        &mut settings.bridge.accept_poll,
+        100_000_000,
+        10 * 1_000_000_000,
+    );
+    // No ceiling: above the limit the bridge answers 503 with `Retry-After`
+    // instead of parking another thread, so a large count is the operator's
+    // choice and only zero (which would refuse every connection) is refused.
+    clamp_range(&mut settings.bridge.max_connections, 1, i64::MAX);
 
     clamp_range(&mut settings.auto_services.concurrency, 1, 64);
     clamp_range(&mut settings.auto_services.max_probe_concurrency, 1, 64);
@@ -404,9 +516,111 @@ mod tests {
         );
         assert_eq!(loaded.auto_services.concurrency, 3);
         assert!(loaded.auto_services.probing_enabled);
-        assert_eq!(loaded.providers.families.len(), 4);
+        // A fresh config is the whole researched inventory, not a subset:
+        // rule 46 ("a fresh config can always be generated from the
+        // defaults"), and the file-missing path must not trim what the
+        // defaults seed. The comparison is against the pure defaults, so a
+        // loader that filtered families away would disagree with itself.
+        let expected = defaults_for(dir.to_str().expect("utf8 home"), &home_lookup(&dir));
+        assert_eq!(
+            loaded.providers.families.len(),
+            expected.providers.families.len()
+        );
+        // The deferred family is present as an entry even though the
+        // research proves it cannot serve: it is off by its flag alone,
+        // and an operator turns it on with one `config set`.
+        assert!(
+            loaded.family("COARENA").is_some(),
+            "the deferred family ships as a complete entry"
+        );
         assert_eq!(loaded.media_fix.threshold, 2);
         assert!(loaded.media_fix.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_bridge_token_mints_and_pins_when_enabled_with_no_token() {
+        let dir = temp_dir("bridge-token-mint");
+        let lookup = home_lookup(&dir);
+        let path = crate::paths::settings_path(&lookup);
+        // No settings file yet: the bridge is enabled by default with no token,
+        // so the first ensure mints one and pins it in a new file.
+        ensure_bridge_token(&lookup).expect("mint");
+        let loaded = load(&path, &lookup).expect("load");
+        assert!(loaded.bridge.enabled);
+        assert!(
+            !loaded.bridge.auth_token.trim().is_empty(),
+            "an enabled bridge with no token must have one minted"
+        );
+        // The pinned token is stable: a second call does not change it.
+        let pinned = loaded.bridge.auth_token.clone();
+        ensure_bridge_token(&lookup).expect("mint again");
+        let again = load(&path, &lookup).expect("load");
+        assert_eq!(
+            again.bridge.auth_token, pinned,
+            "the pinned token must be stable across calls"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_bridge_token_keeps_an_existing_token() {
+        let dir = temp_dir("bridge-token-keep");
+        let lookup = home_lookup(&dir);
+        let path = crate::paths::settings_path(&lookup);
+        std::fs::create_dir_all(
+            std::path::Path::new(&path)
+                .parent()
+                .expect("settings parent"),
+        )
+        .expect("mkdir settings parent");
+        std::fs::write(
+            &path,
+            r#"{"bridge":{"enabled":true,"auth_token":"operator-token"}}"#,
+        )
+        .expect("write");
+        ensure_bridge_token(&lookup).expect("ensure");
+        let loaded = load(&path, &lookup).expect("load");
+        assert_eq!(
+            loaded.bridge.auth_token, "operator-token",
+            "an existing token must never be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_bridge_token_is_a_noop_when_disabled_or_anonymous() {
+        let dir = temp_dir("bridge-token-noop");
+        let lookup = home_lookup(&dir);
+        let path = crate::paths::settings_path(&lookup);
+        std::fs::create_dir_all(
+            std::path::Path::new(&path)
+                .parent()
+                .expect("settings parent"),
+        )
+        .expect("mkdir settings parent");
+
+        // A disabled bridge mints no token.
+        std::fs::write(&path, r#"{"bridge":{"enabled":false}}"#).expect("write");
+        ensure_bridge_token(&lookup).expect("ensure");
+        let loaded = load(&path, &lookup).expect("load");
+        assert!(
+            loaded.bridge.auth_token.is_empty(),
+            "a disabled bridge must not mint a token"
+        );
+
+        // An anonymous bridge mints no token.
+        std::fs::write(
+            &path,
+            r#"{"bridge":{"enabled":true,"allow_anonymous":true}}"#,
+        )
+        .expect("write");
+        ensure_bridge_token(&lookup).expect("ensure");
+        let loaded = load(&path, &lookup).expect("load");
+        assert!(
+            loaded.bridge.auth_token.is_empty(),
+            "an anonymous bridge must not mint a token"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -493,12 +707,57 @@ mod tests {
         let nvidia = family("NVIDIA");
         assert_eq!(nvidia.wire_api, "chat");
         assert!(!nvidia.has_pricing);
+        // The backfill covers the marker too: a file written before the
+        // field existed keeps the value defaults.rs pins.
+        assert_eq!(nvidia.free_marker, "");
         let tokenharbor = family("TOKENHARBOR");
         assert_eq!(tokenharbor.wire_api, "responses");
         assert!(tokenharbor.has_pricing);
         assert!(!tokenharbor.tier_url.is_empty());
         assert!(tokenharbor.free_suffix);
         assert!(tokenharbor.free_models_field);
+        assert_eq!(tokenharbor.free_marker, ":free");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The marker is a settings field, so a file can set it and the written
+    // document carries it back: a load/save round trip must not drop it.
+    #[test]
+    fn free_marker_survives_a_load_and_save_round_trip() {
+        let dir = temp_dir("load-free-marker");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","free_marker":"-free"}]}}"#,
+        )
+        .expect("load");
+        let nvidia = loaded
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "NVIDIA")
+            .expect("nvidia family");
+        assert_eq!(nvidia.free_marker, "-free");
+
+        let saved = dir.join("saved.json");
+        save(saved.to_str().expect("path"), &loaded).expect("save");
+        let reloaded = load(saved.to_str().expect("path"), &home_lookup(&dir)).expect("reload");
+        let nvidia = reloaded
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "NVIDIA")
+            .expect("nvidia family");
+        assert_eq!(nvidia.free_marker, "-free");
+
+        // A value outside the accepted set is refused on load, naming the
+        // spellings the field takes.
+        let error = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","free_marker":"colon"}]}}"#,
+        )
+        .expect_err("an unknown spelling must be refused");
+        assert!(error.contains("free_marker"), "{error}");
+        assert!(error.contains(":free"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -557,6 +816,325 @@ mod tests {
             "https://api.mylab.example/v1"
         );
         assert_eq!(loaded.providers.families[0].key_prefix, "ml_");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The agentrouter.org family the Go daemon writes into the operator's
+    // settings file: Anthropic-shaped auth (`api_key_header` `x-api-key`,
+    // so no `Authorization: Bearer`) plus the Claude Code wire-image headers
+    // its WAF requires. Both fields must load from a file and survive the
+    // save, which is what lets the Rust port be pointed at the running
+    // configuration at all.
+    #[test]
+    fn agentrouter_family_survives_a_load_and_save_round_trip() {
+        let dir = temp_dir("load-agentrouter");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[
+            {"prefix":"AGENTROUTER","display_name":"AgentRouter","key_prefix":"sk-",
+             "base_url":"https://agentrouter.org/v1","client_base_url":"https://agentrouter.org/v1",
+             "wire_api":"chat","enabled":true,
+             "api_key_header":"x-api-key",
+             "extra_headers":{
+                "User-Agent":"claude-cli/2.1.258 (external, sdk-cli)",
+                "anthropic-beta":"max-tokens-2024-04-09,computer-use-2024-10-22,prompt-caching-2024-07-31",
+                "anthropic-version":"2023-06-01"}}]}}"#,
+        )
+        .expect("load");
+        let agentrouter = loaded
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "AGENTROUTER")
+            .expect("agentrouter family present");
+        assert_eq!(agentrouter.api_key_header, "x-api-key");
+        assert_eq!(agentrouter.extra_headers.len(), 3);
+        assert_eq!(
+            agentrouter.extra_headers["User-Agent"],
+            "claude-cli/2.1.258 (external, sdk-cli)"
+        );
+        assert_eq!(agentrouter.extra_headers["anthropic-version"], "2023-06-01");
+        assert_eq!(
+            agentrouter.extra_headers["anthropic-beta"],
+            "max-tokens-2024-04-09,computer-use-2024-10-22,prompt-caching-2024-07-31"
+        );
+
+        let saved = dir.join("saved.json");
+        save(saved.to_str().expect("path"), &loaded).expect("save");
+        let written = std::fs::read_to_string(&saved).expect("read saved file");
+        assert!(
+            written.contains("\"api_key_header\": \"x-api-key\""),
+            "{written}"
+        );
+        assert!(
+            written.contains("\"anthropic-beta\": \"max-tokens-2024-04-09"),
+            "{written}"
+        );
+
+        let reloaded = load(saved.to_str().expect("path"), &home_lookup(&dir)).expect("reload");
+        let agentrouter = reloaded
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "AGENTROUTER")
+            .expect("agentrouter family present");
+        assert_eq!(agentrouter.api_key_header, "x-api-key");
+        assert_eq!(
+            agentrouter.extra_headers,
+            loaded.providers.families[0].extra_headers
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // An empty `api_key_header` means the default `Authorization: Bearer`
+    // auth, and an empty `extra_headers` means "no extra headers": neither
+    // may appear in the written document, because Go's `omitempty` leaves
+    // them out and a key written as `""` reads back as a family that opted
+    // into something it never asked for.
+    #[test]
+    fn an_empty_key_header_means_the_default_and_writes_nothing() {
+        let dir = temp_dir("load-bearer-default");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","api_key_header":"","extra_headers":{}}]}}"#,
+        )
+        .expect("load");
+        let nvidia = &loaded.providers.families[0];
+        assert!(nvidia.api_key_header.is_empty());
+        assert!(nvidia.extra_headers.is_empty());
+
+        let saved = dir.join("saved.json");
+        save(saved.to_str().expect("path"), &loaded).expect("save");
+        let written = std::fs::read_to_string(&saved).expect("read saved file");
+        assert!(!written.contains("api_key_header"), "{written}");
+        assert!(!written.contains("extra_headers"), "{written}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A header name the HTTP stack cannot carry is refused on load, naming
+    // the offending header: a family configured with one would send every
+    // request anonymous and fail on every call.
+    #[test]
+    fn a_malformed_header_name_is_refused_by_name() {
+        let dir = temp_dir("load-bad-header");
+        let error = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","api_key_header":"x api key"}]}}"#,
+        )
+        .expect_err("a header name with spaces must be refused");
+        assert!(error.contains("api_key_header"), "{error}");
+        assert!(error.contains("x api key"), "{error}");
+
+        let error = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","extra_headers":{"bad header":"v"}}]}}"#,
+        )
+        .expect_err("an extra header name with spaces must be refused");
+        assert!(error.contains("extra_headers"), "{error}");
+        assert!(error.contains("bad header"), "{error}");
+
+        let error = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","api_key_header":"Authorization:"}]}}"#,
+        )
+        .expect_err("a header name with a colon must be refused");
+        assert!(error.contains("api_key_header"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A family that carries only `extra_headers` (the default Bearer auth,
+    // plus headers) loads, validates and round-trips: the two fields are
+    // independent, so one never requires the other.
+    #[test]
+    fn a_family_with_only_extra_headers_still_works() {
+        let dir = temp_dir("load-headers-only");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"providers":{"families":[{"prefix":"NVIDIA","display_name":"NVIDIA","key_prefix":"nvapi-","extra_headers":{"User-Agent":"claude-cli/2.1.258 (external, sdk-cli)"}}]}}"#,
+        )
+        .expect("load");
+        let nvidia = &loaded.providers.families[0];
+        assert!(
+            nvidia.api_key_header.is_empty(),
+            "an absent key header means the default Bearer auth"
+        );
+        assert_eq!(
+            nvidia.extra_headers["User-Agent"],
+            "claude-cli/2.1.258 (external, sdk-cli)"
+        );
+
+        let saved = dir.join("saved.json");
+        save(saved.to_str().expect("path"), &loaded).expect("save");
+        let reloaded = load(saved.to_str().expect("path"), &home_lookup(&dir)).expect("reload");
+        let nvidia = reloaded
+            .providers
+            .families
+            .iter()
+            .find(|family| family.prefix == "NVIDIA")
+            .expect("nvidia family present");
+        assert_eq!(
+            nvidia.extra_headers["User-Agent"],
+            "claude-cli/2.1.258 (external, sdk-cli)"
+        );
+        assert!(nvidia.api_key_header.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The nine bridge tunables load from the file, are visible to
+    // `config show` (which prints exactly this document), and survive a save
+    // and reload. The bridge is switched on in the file so the same document
+    // proves an operator's real configuration works: the keys below are the
+    // ones `omega-bridge/src/server.rs` used to keep as code constants.
+    #[test]
+    fn bridge_tunables_load_from_the_file_and_show() {
+        let dir = temp_dir("load-bridge-tunables");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"bridge":{"enabled":true,"auth_token":"bridge-tok",
+              "call_timeout":"90s","warmup_budget":"45s","overload_bench":"15s",
+              "accept_poll":"250ms","max_connections":64,
+              "read_timeout":"20s","write_timeout":"25s",
+              "roster_ttl":"2h","models_timeout":"15s"}}"#,
+        )
+        .expect("load");
+        let second = 1_000_000_000;
+        assert_eq!(loaded.bridge.call_timeout, Duration(90 * second));
+        assert_eq!(loaded.bridge.warmup_budget, Duration(45 * second));
+        assert_eq!(loaded.bridge.overload_bench, Duration(15 * second));
+        assert_eq!(loaded.bridge.accept_poll, Duration(250_000_000));
+        assert_eq!(loaded.bridge.max_connections, 64);
+        assert_eq!(loaded.bridge.read_timeout, Duration(20 * second));
+        assert_eq!(loaded.bridge.write_timeout, Duration(25 * second));
+        assert_eq!(loaded.bridge.roster_ttl, Duration(2 * 60 * 60 * second));
+        assert_eq!(loaded.bridge.models_timeout, Duration(15 * second));
+
+        // `config show` prints this document, so the keys an operator set
+        // must appear under their settings names with the Go duration
+        // spellings the file accepts back.
+        let shown = crate::json::marshal_indent(&loaded.to_json());
+        for want in [
+            "\"call_timeout\": \"1m30s\"",
+            "\"warmup_budget\": \"45s\"",
+            "\"overload_bench\": \"15s\"",
+            "\"accept_poll\": \"250ms\"",
+            "\"max_connections\": 64",
+            "\"read_timeout\": \"20s\"",
+            "\"write_timeout\": \"25s\"",
+            "\"roster_ttl\": \"2h0m0s\"",
+            "\"models_timeout\": \"15s\"",
+        ] {
+            assert!(
+                shown.contains(want),
+                "config show must carry {want}: {shown}"
+            );
+        }
+
+        let saved = dir.join("saved.json");
+        save(saved.to_str().expect("path"), &loaded).expect("save");
+        let reloaded = load(saved.to_str().expect("path"), &home_lookup(&dir)).expect("reload");
+        assert_eq!(reloaded.bridge, loaded.bridge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The bridge section still refuses a key it does not know: the strict
+    // decoder is the only thing standing between a typo and a tunable that
+    // silently keeps its default, so the rejection list has to grow with the
+    // struct and no further.
+    #[test]
+    fn an_unknown_bridge_key_is_still_refused() {
+        let dir = temp_dir("load-bridge-typo");
+        for typo in [
+            "call_timeoutt",
+            "warmupbudget",
+            "overload-bench",
+            "maxconnection",
+            "roster_ttl_s",
+        ] {
+            let error = load_with_file(&dir, &format!("{{\"bridge\":{{\"{typo}\":\"5s\"}}}}"))
+                .expect_err("a typo must be refused");
+            assert!(
+                error.contains(crate::decode::UNKNOWN_FIELD_ERROR),
+                "{error}"
+            );
+            assert!(error.contains(typo), "the error must name the key: {error}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Each tunable is clamped at the floor below which it stops bounding
+    // anything. A loader that left the zero in place would abandon every
+    // call, spin the accept loop, or forget a roster entry the moment it
+    // wrote it, so the clamp — not a validation error — is the answer.
+    #[test]
+    fn bridge_tunables_clamp_at_their_floors() {
+        let dir = temp_dir("load-bridge-clamp");
+        let loaded = load_with_file(
+            &dir,
+            r#"{"bridge":{"call_timeout":0,"warmup_budget":"-5s","overload_bench":"0s",
+              "models_timeout":0,"read_timeout":0,"write_timeout":0,
+              "roster_ttl":"1s","accept_poll":"1ms","max_connections":0}}"#,
+        )
+        .expect("load");
+        let second = 1_000_000_000;
+        assert_eq!(loaded.bridge.call_timeout, Duration(second));
+        assert_eq!(loaded.bridge.warmup_budget, Duration(second));
+        assert_eq!(loaded.bridge.overload_bench, Duration(second));
+        assert_eq!(loaded.bridge.models_timeout, Duration(second));
+        assert_eq!(loaded.bridge.read_timeout, Duration(second));
+        assert_eq!(loaded.bridge.write_timeout, Duration(second));
+        assert_eq!(loaded.bridge.roster_ttl, Duration(60 * second));
+        // The accept poll has a window rather than a floor: 1ms is a busy
+        // loop, and the other end matters just as much.
+        assert_eq!(loaded.bridge.accept_poll, Duration(100_000_000));
+        assert_eq!(loaded.bridge.max_connections, 1);
+
+        let loaded = load_with_file(&dir, r#"{"bridge":{"accept_poll":"1m"}}"#).expect("load");
+        assert_eq!(loaded.bridge.accept_poll, Duration(10 * second));
+
+        // A value inside every window is left exactly as written.
+        let loaded = load_with_file(
+            &dir,
+            r#"{"bridge":{"roster_ttl":"30m","accept_poll":"2s","max_connections":4096}}"#,
+        )
+        .expect("load");
+        assert_eq!(loaded.bridge.roster_ttl, Duration(30 * 60 * second));
+        assert_eq!(loaded.bridge.accept_poll, Duration(2 * second));
+        assert_eq!(loaded.bridge.max_connections, 4096);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The power-loss scenario: a settings file truncated mid-write. The
+    /// bytes that survived are valid JSON up to the cut, so a reader that
+    /// trusts a prefix would silently load a config the operator no longer
+    /// has — the minted bridge token and every family entry go with the
+    /// lost tail, and every client suddenly points at a bridge nothing can
+    /// join. The loader must fail loudly instead, naming the file and the
+    /// cause, so the daemon refuses to run on a config it cannot read and
+    /// the operator's repair commands (dispatched before the config load)
+    /// stay reachable.
+    #[test]
+    fn a_file_truncated_mid_write_is_reported_not_loaded_as_defaults() {
+        let dir = temp_dir("load-truncated");
+        let whole = r#"{"bridge":{"auth_token":"abcdef0123456789abcdef0123456789abcdef01"},"logging":{"level":"info"}}"#;
+        // Every cut inside the document is refused: inside the first key,
+        // inside the token value, one byte before the close.
+        for cut in [10usize, 40, whole.len() - 5, whole.len() - 1] {
+            let truncated: String = whole.chars().take(cut).collect();
+            let path = write_file(&dir, "settings.json", &truncated);
+            let error =
+                load(&path, &home_lookup(&dir)).expect_err("a truncated file must not load");
+            assert!(error.contains("settings"), "names the loader: {error}");
+            assert!(error.contains("settings.json"), "names the file: {error}");
+        }
+        // The boundary the truncation reaches: a file cut to nothing is
+        // indistinguishable from a missing one, and a missing file is the
+        // documented fresh-install state — defaults, not an error.
+        let path = write_file(&dir, "settings.json", "");
+        let loaded = load(&path, &home_lookup(&dir)).expect("an empty file is a fresh install");
+        assert!(
+            loaded.bridge.enabled,
+            "the fresh-install default is the enabled bridge"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,27 +11,21 @@ mod deps;
 mod http;
 mod tools;
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
-use omega_config::{self, Config};
+use omega_mcp::server::{FrameRead, oversized_frame, read_frame};
 use omega_mcp::{Implementation, McpServer};
 use omega_production::Assembler;
 
 use backends::{ContinuityStoreImpl, JobStore, ModelCatalog};
-use deps::{
-    ContinuityStore, JobManager, MediaEngine, ModelSource, ProductionStore, sanitize_dsn_err,
-};
+use deps::{ContinuityStore, JobManager, MediaEngine, ModelSource, ProductionStore};
 use tools::ToolServer;
 
 /// The flag the signal handlers set and the idle loop polls: a std-only port
 /// has no `context.Context`, so the flag is the channel between the two.
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// How long the idle loop waits before it looks at the flag again.
-const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 // libc's `signal`, declared by hand because this crate takes no crates.io
 // dependencies. `std` links libc on unix already.
@@ -141,6 +135,10 @@ fn main() {
 
 /// Reads newline-delimited JSON-RPC frames and answers each one, until the
 /// reader ends or a signal asks the server to stop.
+///
+/// Every frame is read under the MCP crate's frame cap: a client that sends
+/// one huge line with no newline is refused rather than buffered, so it
+/// cannot grow the server's memory until it dies (AGENTS.md rule 37).
 fn serve_stdio(server: &McpServer) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -152,19 +150,32 @@ fn serve_stdio(server: &McpServer) -> std::io::Result<()> {
         line.clear();
         // A signal interrupts the blocking read: the read is retried after the
         // flag is honoured, so the loop notices the shutdown request.
-        let read = match stdin.lock().read_line(&mut line) {
-            Ok(read) => read,
+        match read_frame(stdin.lock(), &mut line) {
+            Ok(FrameRead::Frame) => {}
+            Ok(FrameRead::End) => return Ok(()),
+            // An over-long frame is refused as a protocol error the client can
+            // see, and the transport then closes: answering the rest of the
+            // refused line would re-frame its tail as one bad request after
+            // another, and waiting for a newline the peer never sends could
+            // hang the server forever.
+            Ok(FrameRead::Oversized) => {
+                writeln!(stdout, "{}", oversized_frame())?;
+                stdout.flush()?;
+                return Ok(());
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
-        };
-        if read == 0 {
-            return Ok(());
         }
         if let Some(frame) = server.dispatch(&line) {
             writeln!(stdout, "{}", frame)?;
             stdout.flush()?;
         }
-        std::thread::sleep(SHUTDOWN_POLL_INTERVAL / 5);
+        // No sleep here. The loop's only reason to pause was to notice a
+        // shutdown request, and the read above already does that: a signal
+        // interrupts it, the flag is honoured, and the loop returns. Sleeping
+        // after every frame capped the whole agentic surface at 25 responses
+        // per second, and 40 ms of pure waiting per tool call is latency the
+        // operator pays for on every turn.
     }
 }
 
@@ -174,13 +185,46 @@ fn model_catalogue_path() -> String {
     std::env::var("OMEGA_MODELS_FILE").unwrap_or_else(|_| "configs/models.json".to_string())
 }
 
-/// Writes a log line about a dependency that was not configured, the way the
-/// Go binary's "running without persistence" warnings did.
-#[allow(dead_code)]
-fn warn_unconfigured(_cfg: &Config, dependency: &str) {
-    eprintln!(
-        "Warning: {} is unavailable, running in-memory only: {}",
-        dependency,
-        sanitize_dsn_err(&format!("{} not configured", dependency))
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One client sending a huge line with no newline must not be able to grow
+    /// the server's memory until it dies: the frame is refused at the cap,
+    /// answered with a protocol error the client can read, and never buffered
+    /// whole (AGENTS.md rule 37).
+    #[test]
+    fn an_over_long_stdio_frame_is_refused_rather_than_buffered() {
+        let mut line = String::new();
+        // Four times the cap, with no newline anywhere in it.
+        let huge = "x".repeat(4 * 1024 * 1024);
+        let read = read_frame(std::io::Cursor::new(huge.into_bytes()), &mut line)
+            .expect("a refused frame is not an I/O error");
+        assert_eq!(read, FrameRead::Oversized);
+        assert!(
+            (line.len() as u64) <= omega_mcp::server::MAX_FRAME + 1,
+            "the refused frame must not be buffered whole, got {} bytes",
+            line.len()
+        );
+        // The answer is a JSON-RPC error naming the cap, so the client sees
+        // the refusal as a protocol error rather than a dead process.
+        let answer = oversized_frame();
+        assert!(answer.contains("\"code\":-32600"), "{answer}");
+        assert!(
+            answer.contains(omega_mcp::server::FRAME_TOO_LARGE),
+            "{answer}"
+        );
+    }
+
+    /// The cap does not change how an ordinary frame arrives: a frame under
+    /// it is read whole, terminator and all.
+    #[test]
+    fn a_frame_within_the_cap_is_read_whole() {
+        let mut line = String::new();
+        let raw = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let read = read_frame(std::io::Cursor::new(raw.as_bytes().to_vec()), &mut line)
+            .expect("a read under the cap is no I/O error");
+        assert_eq!(read, FrameRead::Frame);
+        assert_eq!(line, raw);
+    }
 }

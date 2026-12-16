@@ -89,3 +89,33 @@ impl<'a> ResponseWriter for WrappedWriter<'a> {
         self.status_code
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Recorder;
+
+    #[test]
+    fn logger_delegates_to_inner_and_forwards_status() {
+        let inner = |_req: &Request, res: &mut dyn ResponseWriter| {
+            res.write_header(StatusCode::OK);
+            let _ = res.write(b"ok");
+        };
+        let mw = LoggerMiddleware::new(inner);
+        let req = Request {
+            method: "GET".to_string(),
+            path: "/items".to_string(),
+            remote_addr: "10.0.0.1:54321".to_string(),
+            user_agent: "t/1.0".to_string(),
+            ..Request::default()
+        };
+        let mut r = Recorder::new();
+        mw.serve(&req, &mut r);
+        assert_eq!(r.code(), 200, "status must pass through the wrapped writer");
+        assert_eq!(
+            r.body_string(),
+            "ok",
+            "body must pass through the wrapped writer"
+        );
+    }
+}

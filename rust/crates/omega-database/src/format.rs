@@ -185,7 +185,7 @@ pub(crate) struct Record {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Value {
+pub enum Value {
     Null,
     Integer(i64),
     Real(f64),
@@ -460,6 +460,10 @@ pub(crate) struct Header {
     pub(crate) schema_cookie: u32,
     pub(crate) text_encoding: u32,
     pub(crate) user_version: u32,
+    /// The change counter the in-header database size is valid for.
+    /// Written together with `file_change_counter` so SQLite trusts the
+    /// in-header size (see the SQLite file-format spec).
+    pub(crate) version_valid_for: u32,
 }
 
 impl Header {
@@ -471,6 +475,7 @@ impl Header {
             schema_cookie: 0,
             text_encoding: 1, // UTF-8
             user_version: 0,
+            version_valid_for: 0,
         }
     }
 
@@ -496,8 +501,7 @@ impl Header {
         h[60..64].copy_from_slice(&self.user_version.to_be_bytes());
         h[64..68].copy_from_slice(&0u32.to_be_bytes()); // incremental vacuum
         h[68..72].copy_from_slice(&0u32.to_be_bytes()); // application id
-        // 72..92 reserved (zero)
-        h[92..96].copy_from_slice(&0u32.to_be_bytes()); // version-valid-for
+        h[92..96].copy_from_slice(&self.version_valid_for.to_be_bytes()); // version-valid-for
         h[96..100].copy_from_slice(&0u32.to_be_bytes()); // sqlite version
         h
     }
@@ -516,6 +520,7 @@ impl Header {
             schema_cookie: u32::from_be_bytes([buf[40], buf[41], buf[42], buf[43]]),
             text_encoding: u32::from_be_bytes([buf[56], buf[57], buf[58], buf[59]]),
             user_version: u32::from_be_bytes([buf[60], buf[61], buf[62], buf[63]]),
+            version_valid_for: u32::from_be_bytes([buf[92], buf[93], buf[94], buf[95]]),
         })
     }
 }
@@ -573,32 +578,36 @@ pub(crate) fn decode_cell(buf: &[u8]) -> Option<(Cell, usize)> {
 
 /// Decode a table b-tree interior page (type 0x05).
 ///
-/// Returns (leftmost_child_page, vec of (rowid, right_child_page)).
+/// Returns `(rightmost_child_page, vec of (rowid, left_child_page))`.
 pub(crate) fn decode_interior_table_page(data: &[u8]) -> Option<(u32, Vec<(u64, u32)>)> {
-    if data.is_empty() || data[0] != PAGE_TYPE_INTERIOR_TABLE {
+    if data.len() < 12 || data[0] != PAGE_TYPE_INTERIOR_TABLE {
         return None;
     }
-    let ncells = data[4] as usize;
-    let leftmost = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-    // Cell content: varint left-child-page, varint rowid, varint right-child-page?
-    // Actually interior table cells: varint page-number of left child, varint rowid.
-    // The right child pointer of the last cell is implicit from the page header?
-    // Let me re-check: interior table b-tree cell = varint left child page, varint rowid.
-    // The rightmost pointer is stored separately... actually each interior cell is:
-    //   varint: page number of left child
-    //   varint: rowid
-    // And cells point to subtrees where all keys < rowid go left, >= rowid go right.
-    // The pointers are stored in the cell pointer array like leaf pages.
+    let ncells = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let content_start = u16::from_be_bytes([data[5], data[6]]) as usize;
+    let rightmost = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
     let mut cells = Vec::with_capacity(ncells);
-    let mut offset = 12; // after header + leftmost pointer
-    for _ in 0..ncells {
-        let (left_child, n1) = decode_varint(data, offset)?;
-        offset += n1;
-        let (rowid, n2) = decode_varint(data, offset)?;
-        offset += n2;
-        cells.push((rowid, left_child as u32));
+    for i in 0..ncells {
+        let ptr = 12 + i * 2;
+        if ptr + 2 > data.len() {
+            return None;
+        }
+        let cell_off = u16::from_be_bytes([data[ptr], data[ptr + 1]]) as usize;
+        if cell_off < content_start || cell_off + 4 > data.len() {
+            return None;
+        }
+        // The left child is a 4-byte big-endian page number; the rowid that
+        // follows is a varint.
+        let left_child = u32::from_be_bytes([
+            data[cell_off],
+            data[cell_off + 1],
+            data[cell_off + 2],
+            data[cell_off + 3],
+        ]);
+        let (rowid, _) = decode_varint(data, cell_off + 4)?;
+        cells.push((rowid, left_child));
     }
-    Some((leftmost, cells))
+    Some((rightmost, cells))
 }
 
 // ---------------------------------------------------------------------------

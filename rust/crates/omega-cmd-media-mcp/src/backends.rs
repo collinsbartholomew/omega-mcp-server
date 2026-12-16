@@ -141,7 +141,7 @@ impl ContinuityStore for ContinuityStoreImpl {
     fn get_character_reference(&self, character_id: &str) -> Result<CharacterRef, String> {
         self.manager
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_character_reference(character_id)
             .map_err(|err| err.to_string())
     }
@@ -149,7 +149,7 @@ impl ContinuityStore for ContinuityStoreImpl {
     fn get_scene_spec(&self, shot_id: &str) -> Result<SceneSpec, String> {
         self.manager
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_scene_spec(shot_id)
             .map_err(|err| err.to_string())
     }
@@ -161,7 +161,7 @@ impl ContinuityStore for ContinuityStoreImpl {
     ) -> Result<ContinuityCheckResult, String> {
         self.manager
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .check_continuity(shot_id, next_shot_id)
             .map_err(|err| err.to_string())
     }

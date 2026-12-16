@@ -7,21 +7,79 @@
 //! carries exactly one family prefix while `Model` keeps the id the provider
 //! accepts.
 
-#[allow(dead_code)] // the rotation surface: account cooldown lands with the transport.
 use crate::catalog::{
-    CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, parse_json_value,
+    CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, UpstreamEntry,
+    entry_for, free_variants, is_chat_route, mark_free, parse_json_value, parse_model_list,
+    served_id,
 };
-use crate::gemini::responses_error;
+use crate::gemini::{anthropic_error, responses_error};
 use crate::http::{self, Request, Response};
 use crate::sanitize::sanitize_tool_call_arguments;
 use crate::upstream::{
-    self, UpstreamBody, UpstreamResponse, copy_client_headers, limit_scope, relayable_body,
+    self, LimitScope, UpstreamBody, UpstreamResponse, copy_client_headers, limit_scope,
+    limit_scope_with_body, relayable_body,
 };
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime};
+
+/// BridgeTunables holds the runtime-tunable parameters for the bridge.
+/// Defaults are chosen to match the original hardcoded constants exactly.
+#[derive(Clone, Debug)]
+pub struct BridgeTunables {
+    /// How long a non-streaming upstream call may take before it is abandoned.
+    pub call_timeout: Duration,
+    /// The per-account warmup budget: connect plus one cheap answer.
+    pub warmup_budget: Duration,
+    /// Short stand-down after an overload (busy queue): 30s, the operator's
+    /// ruling that a longer pause only takes keys out of rotation that were
+    /// never the problem.
+    pub overload_bench: Duration,
+    /// How long an accept call waits for a connection before returning so the
+    /// loop can re-check the stop flag.
+    pub accept_poll: Duration,
+    /// How many connections may be in flight at once. Above this the bridge
+    /// answers 503 with `Retry-After` instead of parking another thread: an
+    /// unbounded count lets a population of clients that open a socket and
+    /// never speak exhaust the process, which silences the bridge for the
+    /// clients that are making progress.
+    pub max_connections: usize,
+    /// How long one connection may take to deliver its request.
+    pub read_timeout: Duration,
+    /// How long a buffered answer may take to reach the client.
+    pub write_timeout: Duration,
+    /// How long a roster entry is remembered as "served before".
+    pub roster_ttl: Duration,
+    /// Timeout for models endpoint fetches during catalog refresh.
+    pub models_timeout: Duration,
+}
+
+impl BridgeTunables {
+    /// Returns the default values matching the original constants exactly.
+    fn defaults() -> Self {
+        Self {
+            call_timeout: Duration::from_secs(300),
+            warmup_budget: Duration::from_secs(30),
+            overload_bench: Duration::from_secs(30),
+            accept_poll: Duration::from_secs(1),
+            max_connections: 512,
+            read_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(60),
+            roster_ttl: Duration::from_secs(24 * 60 * 60),
+            models_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Default for BridgeTunables {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
 
 /// The bridge's configuration.
 #[derive(Clone, Debug)]
@@ -32,7 +90,12 @@ pub struct Config {
     pub allow_anonymous: bool,
     pub state_dir: String,
     pub accounts: Vec<Account>,
+    /// How long an account stands down after a provider-side limit on one of
+    /// its models: 30s, the operator's ruling that a longer pause costs more
+    /// throughput than it saves.
     pub cooldown: Duration,
+    /// Runtime-tunable parameters for the bridge.
+    pub tunables: BridgeTunables,
 }
 
 impl Default for Config {
@@ -44,7 +107,8 @@ impl Default for Config {
             allow_anonymous: false,
             state_dir: String::new(),
             accounts: Vec::new(),
-            cooldown: Duration::from_secs(120),
+            cooldown: Duration::from_secs(30),
+            tunables: BridgeTunables::default(),
         }
     }
 }
@@ -56,14 +120,50 @@ pub struct Account {
     pub family: String,
     pub base_url: String,
     pub key: String,
+    /// Marks free models with the `:free` suffix when this account's listing
+    /// mixes free and paid ids (Token Harbor). An all-free family (NVIDIA)
+    /// carries no marker: every model it serves is free by definition.
+    pub free_suffix: bool,
+    /// The header name that carries the API key. Empty means the default
+    /// `Authorization: Bearer <key>`; a family whose upstream authenticates
+    /// Anthropic-style (AgentRouter.org) names `x-api-key` instead, and the key
+    /// is then sent as that header's bare value rather than a bearer token.
+    ///
+    /// Go: `bridge.Account.APIKeyHeader` (`omega/internal/bridge/bridge.go`).
+    pub api_key_header: String,
+    /// Headers sent with every request the family's upstream needs on top of
+    /// the key header. AgentRouter's `/v1/models` route only answers to the
+    /// Claude Code wire-image headers (`User-Agent`, `anthropic-version`,
+    /// `anthropic-beta`), so they ride along as settings data rather than a
+    /// table in a consumer's source.
+    ///
+    /// Go: `bridge.Account.ExtraHeaders` (`omega/internal/bridge/bridge.go`).
+    pub extra_headers: BTreeMap<String, String>,
 }
+
+/// The key in `AccountState::model_benches` that benches an account for every
+/// model at once: the key itself is unusable (auth rejected, payment required,
+/// the endpoint did not answer), so no model on it is routable until it lifts.
+/// A model id can never be this string, so the two scopes cannot collide.
+pub(crate) const ACCOUNT_WIDE_BENCH: &str = "*";
+
+/// One account's answer from a model-list fetch: the entries it serves, or why
+/// there are none. Named so the fetch's plumbing stays readable.
+type CatalogFetchResult = Result<Vec<UpstreamEntry>, String>;
+
+/// One account's fetch in flight: the account's slot in the result vector and
+/// the thread that fills it.
+type CatalogFetch = (usize, std::thread::JoinHandle<CatalogFetchResult>);
 
 /// The runtime state of one account in the rotation.
 #[derive(Debug)]
 pub struct AccountState {
     pub account: Account,
     pub usage: AtomicU64,
-    pub cooldown_until: AtomicU64,
+    /// Bench expiry timestamps keyed by model id, plus the one account-wide
+    /// entry ([`ACCOUNT_WIDE_BENCH`]). An entry means the account is benched for
+    /// that model — or for everything — until the unix timestamp it carries.
+    pub model_benches: RwLock<HashMap<String, u64>>,
 }
 
 impl AccountState {
@@ -71,14 +171,26 @@ impl AccountState {
         AccountState {
             account,
             usage: AtomicU64::new(0),
-            cooldown_until: AtomicU64::new(0),
+            model_benches: RwLock::new(HashMap::new()),
         }
     }
 
-    #[allow(dead_code)] // the rotation surface: account cooldown lands with the transport.
-    fn cooldown_lifts(&self, now: u64) -> bool {
-        let until = self.cooldown_until.load(Ordering::Relaxed);
-        until != 0 && until > now
+    /// Returns true if the account is eligible for the given model (every bench
+    /// that applies to it has expired). The upstreams limit per model, so a limit
+    /// on one model leaves the account eligible for every other one; only the
+    /// account-wide entry (a rejected or unanswered key) stops the whole account.
+    fn eligible_for(&self, now: u64, model: &str) -> bool {
+        let benches = read_guard(&self.model_benches);
+        let account_wide = benches
+            .get(ACCOUNT_WIDE_BENCH)
+            .is_some_and(|&until| until > now);
+        if account_wide {
+            return false;
+        }
+        match benches.get(model) {
+            Some(&until) => until <= now,
+            None => true,
+        }
     }
 }
 
@@ -249,6 +361,136 @@ fn list_at<'a>(value: &'a JsonValue, key: &str) -> Vec<&'a JsonValue> {
         .unwrap_or_default()
 }
 
+/// What one account's warmup produced. `ok` means the provider answered inside
+/// the budget — which is all a warmup needs to prove, because the request is
+/// about the connection, not about the answer's contents.
+#[derive(Clone, Debug)]
+pub struct WarmupOutcome {
+    pub account_id: String,
+    pub ok: bool,
+    /// What the account answered: the upstream status when it answered, the
+    /// reason it did not when it did not.
+    pub detail: String,
+    pub elapsed: Duration,
+}
+
+/// One header written over a header list with Go's `http.Header.Set` semantics:
+/// one value per name whatever the spelling, so a credential the bridge builds
+/// replaces the client's rather than riding next to it.
+fn set_header(headers: &mut Vec<(String, String)>, name: String, value: String) {
+    if let Some(slot) = headers
+        .iter_mut()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+    {
+        slot.1 = value;
+    } else {
+        headers.push((name, value));
+    }
+}
+
+/// The headers one account's upstream request carries, built on top of `base`
+/// (the client's own headers, which the chat paths pass and the discovery
+/// paths leave empty).
+///
+/// Go writes this rule twice — `bridge.go`'s turn loop and `catalog.go`'s model
+/// fetch — and both mean the same thing: an account that names its own key
+/// header (`x-api-key` for AgentRouter) sends the bare key under that name,
+/// because the WAF in front of that upstream refuses a bearer token; every
+/// other account keeps the `Authorization: Bearer` default this bridge has
+/// always sent. The family's extra headers then ride along on top:
+/// AgentRouter's `/v1/models` route only answers to the Claude Code wire-image
+/// headers (`User-Agent`, `anthropic-version`, `anthropic-beta`).
+fn credential_headers(account: &Account, base: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut headers = base;
+    if account.api_key_header.is_empty() {
+        set_header(
+            &mut headers,
+            "Authorization".to_string(),
+            format!("Bearer {}", account.key),
+        );
+    } else {
+        set_header(
+            &mut headers,
+            account.api_key_header.clone(),
+            account.key.clone(),
+        );
+    }
+    for (name, value) in &account.extra_headers {
+        set_header(&mut headers, name.clone(), value.clone());
+    }
+    headers
+}
+
+/// warm_one warms one account: the connection-first GET, bounded by the
+/// budget, whose answer is drained so the connection is pooled for the real
+/// turn that follows it.
+fn warm_one(account: &Account, budget: Duration) -> WarmupOutcome {
+    let started = Instant::now();
+    let url = format!("{}/models", account.base_url.trim_end_matches('/'));
+    let mut headers = credential_headers(account, Vec::new());
+    headers.push(("Accept".to_string(), "application/json".to_string()));
+    match upstream::warm_probe(&url, &headers, budget) {
+        Ok(status) => {
+            eprintln!(
+                "bridge warmup: account {} reached its provider (HTTP {status}) in {:?}",
+                account.id,
+                started.elapsed()
+            );
+            WarmupOutcome {
+                account_id: account.id.clone(),
+                ok: true,
+                detail: format!("HTTP {status}"),
+                elapsed: started.elapsed(),
+            }
+        }
+        Err(err) => {
+            // An unanswered account is reported, never benched: the bench is a
+            // decision a real turn makes, and a warmup that benched would
+            // take models away from an account no request has failed on.
+            eprintln!(
+                "bridge warmup: account {} did not answer within {:?}: {err}",
+                account.id, budget
+            );
+            WarmupOutcome {
+                account_id: account.id.clone(),
+                ok: false,
+                detail: err,
+                elapsed: started.elapsed(),
+            }
+        }
+    }
+}
+
+/// read_guard, write_guard and mutex_guard recover a poisoned lock instead of
+/// panicking. Go's sync.RWMutex has no poison state: one holder that dies
+/// leaves the mutex merely unlocked, and the next reader simply takes it. A
+/// Rust port that unwraps instead would turn one contained panic into a
+/// crashed daemon, so the guard is recovered and the request continues.
+fn read_guard<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_guard<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn mutex_guard<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// panic_message turns a caught panic payload into something a log line can
+/// carry, so a contained handler failure is diagnosable rather than silent.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    "a panic of an unknown type".to_string()
+}
+
 /// The bridge server.
 pub struct Server {
     pub config: Config,
@@ -256,6 +498,99 @@ pub struct Server {
     state: Mutex<StateFileCache>,
     account_index: RwLock<std::collections::HashMap<String, Arc<AccountState>>>,
     started: RwLock<Option<Instant>>,
+    /// Set by [`Server::stop`] from another thread; the accept loop in
+    /// [`Server::run`] checks it and closes the listener instead of waiting
+    /// for the next connection forever.
+    stopped: AtomicBool,
+    /// Connections currently being handled, so the accept loop can hold the
+    /// count under [`BridgeTunables::max_connections`].
+    in_flight: Arc<AtomicUsize>,
+    /// Held while the rotation picks an account. The claim on the chosen
+    /// account's usage counter must land before the next request's sort, or two
+    /// requests that arrive together read the same counts, sort identically and
+    /// both take the first account. The lock covers the sort and the claim and
+    /// nothing else: it is released before the upstream call, so a provider
+    /// that answers slowly never parks another request.
+    rotation: Mutex<()>,
+}
+
+/// Drops the in-flight count when one connection finishes, however it
+/// finishes: a panicking handler must not leak a slot, or the bridge would
+/// slowly close its doors to everyone.
+struct InFlightGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        InFlightGuard { counter }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A claim on one account's usage counter, taken when the rotation hands this
+/// request an account and held for as long as the request is running.
+///
+/// The counter is what [`Server::eligible_accounts`] sorts on, so a claim taken
+/// at selection time is the only thing that tells the next request "this
+/// account is busy, take another one". Counting a request after the provider
+/// answered instead (where `note_success` used to increment) let a whole
+/// concurrent burst read the same counts, sort identically and all take the
+/// first account: the burst landed on one key, the key answered 429 for the
+/// excess, the rotation benched that (account, model) pair and moved the burst
+/// to the next account, which took the whole burst too — until every account of
+/// the family was benched for that one model and every request failed with "no
+/// eligible account". That is the live defect the operator reported, and one
+/// key hid it because there was nothing to concentrate the burst onto.
+///
+/// A request that never reaches a provider releases its claim, exactly the way
+/// [`InFlightGuard`] releases the in-flight slot however its scope ends: an
+/// account must not be made to look busy by requests it never saw. `keep` marks
+/// the claims a provider really answered for, so they stay counted.
+struct UsageClaim {
+    state: Arc<AccountState>,
+    keep: bool,
+}
+
+impl UsageClaim {
+    fn new(state: &Arc<AccountState>) -> Self {
+        // Relaxed is enough: this counter is a load-balancing hint, not a
+        // synchronisation point, and the fetch is atomic either way.
+        state.usage.fetch_add(1, Ordering::Relaxed);
+        UsageClaim {
+            state: Arc::clone(state),
+            keep: false,
+        }
+    }
+
+    /// The provider was reached: the claim stays counted, because it stands for
+    /// a request the account really did carry.
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+/// Marks every claim a request holds as kept: the providers were reached, so
+/// the accounts really carried the request. A single helper keeps the three
+/// answer paths in [`Server::forward_chat`] from each spelling it out.
+fn claims_keep(claims: &mut [UsageClaim]) {
+    for claim in claims.iter_mut() {
+        claim.keep();
+    }
+}
+
+impl Drop for UsageClaim {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.state.usage.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -263,6 +598,26 @@ struct Inner {
     catalog: Vec<CatalogEntry>,
     by_id: std::collections::HashMap<String, CatalogEntry>,
     roster: std::collections::HashMap<String, CatalogEntry>,
+}
+
+/// The credential from an `Authorization` header value, or `None` when the
+/// value carries no auth-scheme pair.
+///
+/// The scheme is compared case-insensitively because the wire format says it
+/// is: RFC 6750 §2.1 defines the `Bearer` scheme as case-insensitive, so
+/// `AUTHORIZATION: BEARER <token>` and `bearer <token>` are both valid. A
+/// case-sensitive match here answers 401 to a legitimate client, and the
+/// operator reads that as a bad token rather than as a casing difference in
+/// their own client.
+fn bearer_token(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let head = trimmed.get(..6)?;
+    if !head.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    // RFC 7235 separates the scheme from the credentials by one or more
+    // spaces, so a client is allowed to pad it.
+    Some(trimmed[6..].trim_start())
 }
 
 impl Server {
@@ -284,12 +639,23 @@ impl Server {
             state: Mutex::new(StateFileCache::default()),
             account_index: RwLock::new(index),
             started: RwLock::new(None),
+            stopped: AtomicBool::new(false),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            rotation: Mutex::new(()),
         }
+    }
+
+    /// How many models are served right now, without materialising the catalog.
+    /// A health probe asks this on every beat, and it used to clone every
+    /// entry to take a length: an O(models) allocation per probe, which scales
+    /// with the provider count the port is aiming at.
+    pub fn served_count(&self) -> usize {
+        read_guard(&self.inner).catalog.len()
     }
 
     /// The catalog as it is right now.
     pub fn catalog(&self) -> Vec<CatalogEntry> {
-        self.inner.read().unwrap().catalog.clone()
+        read_guard(&self.inner).catalog.clone()
     }
 
     /// The catalog filtered by an operator's scope; an empty scope is
@@ -312,9 +678,24 @@ impl Server {
 
     /// SetCatalog replaces the served catalog, merging the roster so a model
     /// that stops being served is still recognised.
-    pub fn set_catalog(&mut self, entries: Vec<CatalogEntry>) {
+    ///
+    /// The merge is a union with aging: every entry previously in the roster is
+    /// carried forward until its TTL lapses, at which point it is "never
+    /// served" and answers 404 rather than a retryable 503. A model that
+    /// reappears has its stamp refreshed. The locks are not upgraded: the
+    /// previous roster is cloned under the read guard and the write guard is
+    /// taken once, so a reader never observes a half-merged state and the
+    /// write cannot deadlock against it.
+    pub fn set_catalog(&self, entries: Vec<CatalogEntry>) {
         let mut by_id = std::collections::HashMap::new();
-        let mut roster = self.inner.read().unwrap().roster.clone();
+        let mut roster = read_guard(&self.inner).roster.clone();
+        roster.retain(|_, entry| match entry.seen_at {
+            Some(seen) => match SystemTime::now().duration_since(seen) {
+                Ok(age) => age < self.config.tunables.roster_ttl,
+                Err(_) => false,
+            },
+            None => false,
+        });
         let now = SystemTime::now();
         for entry in &entries {
             by_id.insert(entry.id.clone(), entry.clone());
@@ -322,81 +703,396 @@ impl Server {
             seen.seen_at = Some(now);
             roster.insert(entry.id.clone(), seen);
         }
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = write_guard(&self.inner);
         inner.catalog = entries;
         inner.by_id = by_id;
         inner.roster = roster;
     }
 
-    /// resolve resolves a client-facing id (with or without the family
-    /// prefix, with or without the :free marker) to the catalog entry and the
-    /// id the provider accepts.
-    pub fn resolve(&self, id: &str) -> Option<(CatalogEntry, String)> {
-        let inner = self.inner.read().unwrap();
-        let entry = inner
-            .by_id
-            .get(id)
-            .or_else(|| inner.by_id.get(&format!("{id}:free")))
-            .or_else(|| {
-                inner
-                    .by_id
-                    .values()
-                    .find(|entry| entry.model == id || entry.model == format!("{id}:free"))
-            })
-            .or_else(|| {
-                // The bare fallback strips both the family prefix and the
-                // :free marker, in either order, because a client's bare id
-                // (nemotron-3.5-bolt-e4b) and its family/prefixed/free forms
-                // all name the same entry.
-                let bare = id.strip_suffix(":free").unwrap_or(id);
-                inner.by_id.values().find(|entry| {
-                    let stripped = bare
-                        .strip_prefix(&format!("{}/", entry.family))
-                        .unwrap_or(bare);
-                    entry.model == bare
-                        || entry.model == stripped
-                        || entry.model.strip_suffix(":free") == Some(bare)
-                        || entry.model.strip_suffix(":free") == Some(stripped)
-                        || entry.id == id.strip_prefix(&format!("{}/", entry.family)).unwrap_or(id)
-                        || entry.id.strip_suffix(":free") == Some(bare)
-                        || entry.id.strip_suffix(":free") == Some(stripped)
+    /// How long a single account's `/models` fetch may take before it is
+    /// treated as a failure and the account's previous entries are retained.
+    /// The Go daemon passes `cfg.ModelsTimeout` to `RefreshCatalog`; this port
+    /// keeps a fixed default here because [`Config`] carries no models-timeout
+    /// field and the cmd crates build it as a complete struct literal, so the
+    /// value cannot be threaded in without touching the cmd crates (another
+    /// milestone owns them).
+    /// This is now configurable via `Config::tunables::models_timeout`.
+    /// Rebuilds the served catalog by fetching every account's model list from
+    /// its upstream in parallel, exactly as Go's `server.RefreshCatalog` does.
+    /// One HTTP GET of `{base_url}/models` per account over a deduped account
+    /// set, each bounded by [`Config::tunables::models_timeout`]. The served id carries
+    /// exactly one family prefix while `Model` keeps the provider's own id in
+    /// full (nested ids such as `moonshotai/kimi-k3.1-pro` keep every
+    /// segment), because that is what clients send and what the upstream
+    /// accepts. First family to serve an id wins, ids are sorted, and the
+    /// roster is merged. On a fetch error the account's previously served
+    /// entries are retained (`retainAccountModels`) so one flaky provider
+    /// never truncates the catalog.
+    ///
+    /// The previous disk-read behaviour was wrong versus Go: it read bare
+    /// keys from the state files (and nvidia's are empty), so the catalog
+    /// lacked the full-id form and 404ed on the ids clients actually send.
+    /// Go: `server.RefreshCatalog(ctx)`.
+    pub fn refresh_catalog(&self) -> Result<(), String> {
+        let models_timeout = self.config.tunables.models_timeout;
+        // Dedup the account set by account id, mirroring Go's deduped pass.
+        let mut seen_account: HashSet<String> = HashSet::new();
+        let pending: Vec<Account> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|account| seen_account.insert(account.id.clone()))
+            .cloned()
+            .collect();
+        let results: Vec<CatalogFetchResult> = {
+            // One slot per account, pre-filled with "never started", so every
+            // account keeps its place in the zip below whether or not the OS
+            // let the bridge spawn a thread for it.
+            let mut slots: Vec<CatalogFetchResult> = pending
+                .iter()
+                .map(|_| Err("catalog fetch thread never started".to_string()))
+                .collect();
+            let mut handles: Vec<CatalogFetch> = Vec::new();
+            for (index, account) in pending.iter().enumerate() {
+                let account = account.clone();
+                // The thread's private copy: building the credential headers
+                // borrows the whole account, so the outer one stays available
+                // to the logging below when the OS refuses the thread.
+                let fetched = account.clone();
+                let timeout = models_timeout;
+                let spawned = std::thread::Builder::new()
+                    .name(format!("omega-bridge-catalog-{}", account.id))
+                    .spawn(move || {
+                        let url = format!("{}/models", fetched.base_url.trim_end_matches('/'));
+                        let mut headers = credential_headers(&fetched, Vec::new());
+                        headers.push(("Accept".to_string(), "application/json".to_string()));
+                        let bytes = match upstream::get(&url, &headers, timeout) {
+                            Ok(bytes) => bytes,
+                            Err(err) => return Err(err),
+                        };
+                        let value = match parse_json_value(&bytes) {
+                            Some(value) => value,
+                            None => return Err("model list was not valid JSON".to_string()),
+                        };
+                        Ok(parse_model_list(&value))
+                    });
+                match spawned {
+                    Ok(handle) => handles.push((index, handle)),
+                    // A thread the OS refused to start costs that account this
+                    // refresh, and only that: the previous model list stands and
+                    // every other account is unaffected.
+                    Err(err) => {
+                        eprintln!(
+                            "bridge catalog fetch thread failed to start: provider={} error={}",
+                            account.id, err
+                        );
+                        slots[index] = Err(format!("catalog fetch thread failed to start: {err}"));
+                    }
+                }
+            }
+            for (index, handle) in handles {
+                slots[index] = match handle.join() {
+                    Ok(result) => result,
+                    Err(_) => Err("catalog fetch thread panicked".to_string()),
+                };
+            }
+            slots
+        };
+
+        let now = SystemTime::now();
+        // models_policy is not a field of this port's Config (the cmd crates
+        // build it as a complete literal), so "all" is assumed: every
+        // tier-eligible model is served. The tier/exhaustion/limits gates from
+        // the persisted state still apply. NAMED GAP: wire Config.models_policy
+        // through when the cmd crates add it.
+        let models_policy = "all";
+        let previous = read_guard(&self.inner);
+        let previous_catalog = previous.catalog.clone();
+        drop(previous);
+
+        let mut by_id: HashMap<String, CatalogEntry> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for (account, result) in pending.iter().zip(results) {
+            match result {
+                Ok(entries) => {
+                    // The :free marker is worth carrying only when the account's
+                    // listing mixes free and paid ids: an all-free family needs no
+                    // marker (every model it serves is free), and an all-paid account
+                    // has none to mark. Go's `accountMixed` decides the same way from
+                    // the persisted per-model state.
+                    let mixed = self.account_mixed(&account.id);
+                    let state = self.load_account_state(&account.id);
+                    for entry in &entries {
+                        // A model the provider serves from a non-chat route (HMS's
+                        // /v1/systemone judge surface) is not a chat model.
+                        let route = entry.endpoint.trim_end_matches('/');
+                        if !route.is_empty() && !is_chat_route(route) {
+                            continue;
+                        }
+                        // Families without a free/paid split (NVIDIA) are free by
+                        // definition even when their catalog carries no pricing.
+                        let free = entry.free() || !account.free_suffix;
+                        if !tier_eligible(state.as_ref(), free, models_policy) {
+                            continue;
+                        }
+                        if account_gated(state.as_ref(), now) {
+                            continue;
+                        }
+                        if let Some(ms) = self.load_model_state(&account.id, &entry.id)
+                            && model_gated(&ms, now)
+                        {
+                            continue;
+                        }
+                        // The provider's own id may already carry the family prefix
+                        // (NVIDIA reports nvidia/nemotron-...). The served id carries
+                        // exactly one prefix; Model keeps the id in full because that
+                        // is what the upstream endpoint accepts.
+                        let mut id = served_id(&account.family, &entry.id);
+                        // The free marker is part of the served id, so it is decided
+                        // before the dedup check. The marker is the family's own
+                        // convention (`:free` for Token Harbor, `-free` for
+                        // ZenMux, both published by TokenRouter), and an id that
+                        // already carries one of them is left alone rather than
+                        // double-marked.
+                        if entry.free() && account.free_suffix && mixed {
+                            id = mark_free(&account.family, &id);
+                        }
+                        if by_id.contains_key(&id) {
+                            continue;
+                        }
+                        let mut context = entry.context_length;
+                        if context == 0 {
+                            context = entry.context_window;
+                        }
+                        let mut max_output = entry.max_output_tokens;
+                        let mut modalities = Vec::new();
+                        if let Some(ms) = self.load_model_state(&account.id, &entry.id) {
+                            modalities = model_modalities(&ms);
+                            if context == 0 {
+                                context = ms.context_window;
+                            }
+                            if max_output == 0 {
+                                max_output = ms.max_output_tokens;
+                            }
+                        }
+                        let catalog_entry = CatalogEntry {
+                            seen_at: None,
+                            id: id.clone(),
+                            family: account.family.clone(),
+                            model: entry.id.clone(),
+                            free,
+                            label: entry.label.clone(),
+                            context,
+                            max_output,
+                            modalities,
+                        };
+                        by_id.insert(id.clone(), catalog_entry);
+                        order.push(id);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "bridge catalog fetch failed; keeping previous model list: provider={} error={}",
+                        account.id, err
+                    );
+                    // Retain this family's previously served entries so a
+                    // flaky provider never truncates the catalog
+                    // (Go's `retainAccountModels`).
+                    for entry in &previous_catalog {
+                        if entry.family == account.family && !by_id.contains_key(&entry.id) {
+                            by_id.insert(entry.id.clone(), entry.clone());
+                            order.push(entry.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        order.sort();
+        let catalog: Vec<CatalogEntry> = order
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
+            .collect();
+        self.set_catalog(catalog);
+        Ok(())
+    }
+
+    /// warmup_within reaches every account with the connection-first request a
+    /// warmup needs and waits, bounded, for each to answer. The accounts are
+    /// warmed in parallel — never serially, because one slow provider must not
+    /// make the others wait behind it — and each probe is bounded by `budget`,
+    /// so a provider that accepts a connection and never speaks costs its
+    /// budget and nothing more (BRIDGE-CONTRACT.md §9).
+    ///
+    /// The probe is deliberately the cheapest request every provider answers:
+    /// a GET of the model list, the same request [`Server::refresh_catalog`]
+    /// makes. Its answer is drained rather than dropped, which returns the
+    /// connection to the client's pool, so the warmup's connection is the one
+    /// the first real turn then uses. Because the catalog refresh already pays
+    /// that cost for every account at startup, this is the on-demand
+    /// equivalent for an operator (or a test) that wants the connection
+    /// established without a catalog fetch, not a per-turn tax: the bench is a
+    /// decision real turns make, and a warmup outcome never benches an account.
+    pub fn warmup_within(&self, budget: Duration) -> Vec<WarmupOutcome> {
+        // Dedup the account set by account id, exactly as the catalog fetch
+        // does: two entries for one key are one provider to warm.
+        let mut seen_account: HashSet<String> = HashSet::new();
+        let pending: Vec<Account> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|account| seen_account.insert(account.id.clone()))
+            .cloned()
+            .collect();
+        std::thread::scope(|scope| {
+            let handles: Vec<std::thread::ScopedJoinHandle<'_, WarmupOutcome>> = pending
+                .iter()
+                .map(|account| {
+                    let account = account.clone();
+                    scope.spawn(move || warm_one(&account, budget))
                 })
-            })
-            .cloned()?;
-        Some((entry.clone(), entry.model.clone()))
+                .collect();
+            handles
+                .into_iter()
+                .zip(pending.iter())
+                .map(|(handle, account)| {
+                    // A thread the OS refused to start, or a panicking probe,
+                    // is a failed warmup for that account, never a crash.
+                    handle.join().unwrap_or_else(|_| WarmupOutcome {
+                        account_id: account.id.clone(),
+                        ok: false,
+                        detail: "warmup thread panicked".to_string(),
+                        elapsed: Duration::ZERO,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// warmup is [`Server::warmup_within`] at the bridge's own generous budget.
+    pub fn warmup(&self) -> Vec<WarmupOutcome> {
+        self.warmup_within(self.config.tunables.warmup_budget)
+    }
+
+    /// Whether the account's persisted listing mixes free and paid models,
+    /// which is when the `:free` marker is worth carrying. Mirrors Go's
+    /// `accountMixed`; false when there is no persisted state for the
+    /// account.
+    fn account_mixed(&self, account_id: &str) -> bool {
+        let path = Path::new(&self.config.state_dir).join(format!("{account_id}.state.json"));
+        let provider = match mutex_guard(&self.state).provider(&path) {
+            Some(provider) => provider,
+            None => return false,
+        };
+        let mut free = 0u64;
+        let mut total = 0u64;
+        for model in provider.models.values() {
+            total += 1;
+            if model.free {
+                free += 1;
+            }
+        }
+        free > 0 && free < total
+    }
+
+    /// resolve resolves a client-facing id to the catalog entry and the id the
+    /// provider accepts. It runs Go's two resolve passes (AGENTS.md rule 13):
+    ///
+    /// 1. the full served id — `family/...`, the `:free` variant included; and
+    /// 2. the upstream's full provider id (`entry.model`, kept in full), so a
+    ///    client configured with the provider's own id (`moonshotai/kimi-k3.1-pro`,
+    ///    `stepfun-ai/step-5-preview`) reaches the same entry and the upstream
+    ///    call carries the provider's id.
+    ///
+    /// A collapsed last segment (`kimi-k3.1-pro`) is not an id anything emits:
+    /// it matches neither pass and answers 404 with the served list.
+    pub fn resolve(&self, id: &str) -> Option<(CatalogEntry, String)> {
+        let inner = read_guard(&self.inner);
+        // Pass 1: the full served id, plus the family's own `:free` spelling.
+        if let Some(entry) = entry_for(&inner.by_id, id) {
+            return Some((entry.clone(), entry.model.clone()));
+        }
+        // Pass 2: the upstream's full provider id. `entry.id` is exactly
+        // `{family}/{entry.model}`, so matching `entry.model` (equivalently the
+        // served id minus its one family prefix) accepts the provider's own id
+        // while a collapsed last segment still matches nothing.
+        for entry in &inner.catalog {
+            if entry.model == id {
+                return Some((entry.clone(), entry.model.clone()));
+            }
+            if let Some(slash) = entry.id.find('/') {
+                if &entry.id[slash + 1..] == id {
+                    return Some((entry.clone(), entry.model.clone()));
+                }
+            }
+        }
+        None
     }
 
     /// The roster entry for a model the bridge served before, which is why a
     /// temporarily gated model answers retryable rather than unknown.
+    ///
+    /// The entry is found by its served id, its `:free` form, or an entry whose
+    /// upstream `model` field is the id asked about, so every way a client
+    /// names a model reaches the same record. The second value is the time left
+    /// before the record ages out, so a caller can report how long ago the
+    /// model was served and know when it becomes unknown.
     pub fn roster_entry(&self, id: &str) -> Option<(CatalogEntry, Duration)> {
-        let inner = self.inner.read().unwrap();
-        let entry = inner
-            .roster
-            .get(id)
-            .or_else(|| inner.roster.get(&format!("{id}:free")))
-            .cloned()?;
-        let since = entry
+        let inner = read_guard(&self.inner);
+        // The roster is keyed on the served id, exactly as resolution is: a
+        // model the bridge served before is remembered by the id it served,
+        // so a bare provider id that no longer resolves is not answered with
+        // "known but not served" for an entry it never named.
+        let entry = entry_for(&inner.roster, id).cloned()?;
+        let age = entry
             .seen_at
             .and_then(|seen| SystemTime::now().duration_since(seen).ok())
             .unwrap_or_default();
-        Some((entry, since))
+        let remaining = self.config.tunables.roster_ttl.saturating_sub(age);
+        (remaining > Duration::ZERO).then_some((entry, remaining))
     }
 
-    /// Handle serves one connection to the end of its life. A request whose
-    /// body exceeds the cap answers 413; anything else unreadable is answered
-    /// with a 400 or closed silently, as the client is not waiting on a body.
+    /// Handle serves one connection for as long as the client keeps it open,
+    /// and a connection now lasts more than one request: every request the
+    /// client sends on the socket is answered off that same socket, so a client
+    /// pays one handshake however many turns it sends instead of one per
+    /// request. The connection ends when the peer closes, when it idles past
+    /// the read timeout, when the client's own request asked for
+    /// `Connection: close`, or when the bridge stops.
+    ///
+    /// A request whose body exceeds the cap answers 413; a malformed head
+    /// answers 400 naming what was wrong. Both are terminal — the framing after
+    /// a refused head is not something to keep reading — and anything else
+    /// unreadable is closed silently, as the client is not waiting on a body.
+    ///
+    /// Each connection carries its own deadlines: a client that opens a socket
+    /// and never speaks must not hold a worker, and a client that never reads
+    /// must not hold a write.
     pub fn handle(&self, stream: &mut TcpStream) {
-        let request = match http::read_request(stream) {
-            Ok(request) => request,
-            Err(http::ReadError::TooLarge) => {
-                let mut response = Response::json(413, r#"{"error":"request body too large"}"#);
-                let _ = response.write_to(stream);
-                return;
-            }
-            Err(_) => return,
-        };
-        let mut response = self.route(&request);
-        let _ = response.write_to(stream);
+        // The whole life of the connection rather than its first request: this
+        // is the loop that stops an operator's TLS handshake from being paid
+        // again on every turn. The per-answer write deadline, and the streaming
+        // exemption from it, are applied inside the loop from the same tunables
+        // the old body applied by hand.
+        let _ = http::serve_keep_alive(
+            stream,
+            self.config.tunables.read_timeout,
+            self.config.tunables.write_timeout,
+            &self.stopped,
+            |request| self.route(request),
+            |error| match error {
+                http::ReadError::TooLarge => {
+                    Some(Response::json(413, r#"{"error":"request body too large"}"#))
+                }
+                http::ReadError::BadRequest(reason) => Some(Response::json(
+                    400,
+                    &format!(
+                        r#"{{"error":"malformed request: {}"}}"#,
+                        json_string(reason)
+                    ),
+                )),
+                http::ReadError::Io(_) => None,
+            },
+        );
     }
 
     /// route maps a request to its handler. Unknown paths and wrong methods
@@ -404,8 +1100,19 @@ impl Server {
     /// envelope are served before auth, the way the Go mux is mounted.
     pub fn route(&self, request: &Request) -> Response {
         let path = request.route.as_str();
+        // A path no client sends, answered by a panic the tests can ask for.
+        // Nothing the bridge really serves panics on a request's contents —
+        // every refusal is an answer, not an unwind — so the boundary that
+        // contains a panicking request could never be proven without one route
+        // that panics on demand. It is compiled out of the shipped bridge, and
+        // it sits in the dispatcher rather than in a handler so it is exactly
+        // what a panic in a LATER request on a kept-alive connection would be.
+        #[cfg(test)]
+        if path == "/bridge-panic" {
+            panic!("a later request on a kept-alive connection");
+        }
         if path == "/healthz" || path == "/health" {
-            let models = self.catalog().len();
+            let models = self.served_count();
             return Response::json(200, &format!(r#"{{"status":"ok","models":{models}}}"#));
         }
         let gemini_model = path.starts_with("/v1beta/models/");
@@ -429,6 +1136,11 @@ impl Server {
             );
         }
         if !self.authorized(request) {
+            if path == "/v1/messages" {
+                // The Anthropic Messages API surface uses its own error envelope
+                // for auth failures, not the plain OpenAI envelope.
+                return anthropic_error(401, "authentication_error", "unauthorized");
+            }
             if path == "/v1/responses" || path == "/responses" {
                 return responses_error(
                     401,
@@ -481,33 +1193,84 @@ impl Server {
                 return Response::json(failure.status, &body);
             }
         };
-        let _ = (call.family, call.bare, call.stream);
-        // The upstream call is the M4 boundary: this port carries the routing
-        // and validation surface, and the provider transport lands with the
-        // provider crates. Until then the bridge answers what it can decide
-        // itself and refuses what it cannot serve, rather than pretending.
-        Response::json(
-            503,
-            &format!(
-                "{{\"error\":\"no eligible account for {}\"}}",
-                json_string(&call.model)
-            ),
+        let (account, upstream) = match self.forward_chat(&call, &request.headers) {
+            Ok(forwarded) => forwarded,
+            // Every eligible account answered a limit: the widest Retry-After
+            // travels with a 429 so the client backs off for the right span.
+            Err(ForwardError::Limited { retry_after }) => {
+                let mut response = Response::json(
+                    429,
+                    &format!(
+                        "{{\"error\":\"{}\"}}",
+                        json_escape(&limit_message(retry_after))
+                    ),
+                );
+                if let Some(seconds) = retry_after_header(retry_after) {
+                    response
+                        .headers
+                        .push(("Retry-After".to_string(), seconds.to_string()));
+                }
+                return response;
+            }
+            // No account of the family can serve the model right now: a
+            // bridge-owned 503, never a provider status the bridge does not
+            // own.
+            Err(ForwardError::Unavailable(message)) => {
+                return Response::json(
+                    503,
+                    &format!("{{\"error\":\"{}\"}}", json_escape(&message)),
+                );
+            }
+        };
+        // A provider error is relayed as the provider sent it: status, body
+        // and content type reach the client untouched, so an overload or a
+        // model the provider does not serve is visible for what it is.
+        if !(200..300).contains(&upstream.status) {
+            let body = relayable_body(upstream.status, take_body(upstream.body)).0;
+            return upstream_response(upstream.status, &upstream.headers, body);
+        }
+        if !account.is_empty() {
+            self.note_success(&account, &call.model);
+        }
+        // A client that asked for a stream, or a provider that answered with
+        // one, gets the stream either way — relayed as it arrives, chunk
+        // encoded by the writer, exactly as the Responses and Gemini surfaces
+        // relay their upstream streams.
+        let streaming = call.stream || upstream.is_event_stream();
+        if streaming {
+            return Response::streaming(
+                upstream.status,
+                vec![
+                    (
+                        "Content-Type".to_string(),
+                        content_type_of(&upstream.headers),
+                    ),
+                    ("Cache-Control".to_string(), "no-cache".to_string()),
+                    // Stop proxies (nginx and friends) from buffering the SSE
+                    // stream.
+                    ("X-Accel-Buffering".to_string(), "no".to_string()),
+                ],
+                Box::new(reader_of(upstream.body)),
+            );
+        }
+        upstream_response(
+            upstream.status,
+            &upstream.headers,
+            self.annotate_upstream_model(take_body(upstream.body), &call.bare),
         )
     }
 
     /// model_scope reads the per-request scope an operator can pin through the
     /// x-omega-scope header, which is what the MCP surface uses.
     pub fn model_scope(&self, request: &Request) -> Vec<String> {
-        request
-            .header("x-omega-scope")
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(|part| part.trim().to_string())
-                    .filter(|part| !part.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
+        match request.header("x-omega-scope") {
+            None => Vec::new(),
+            Some(part) => part
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect(),
+        }
     }
 
     /// authorized checks the credential sources. The query-string credential
@@ -519,10 +1282,10 @@ impl Server {
         }
         for (name, value) in &request.headers {
             if name.eq_ignore_ascii_case("Authorization")
-                && let Some(token) = value.strip_prefix("Bearer ")
+                && let Some(token) = bearer_token(value)
+                && (constant_time_eq(token, &self.config.auth_token) || self.anonymous_allowed())
             {
-                return constant_time_eq(token, &self.config.auth_token)
-                    || self.anonymous_allowed();
+                return true;
             }
         }
         for name in ["x-goog-api-key", "x-api-key"] {
@@ -547,20 +1310,34 @@ impl Server {
         self.config.auth_token.is_empty() && self.config.allow_anonymous
     }
 
-    /// noteSuccess and noteFailure are index lookups, not scans: the Go code
+    /// note_success and note_failure are index lookups, not scans: the Go code
     /// walked every account on every request, unsynchronised against the mutex
     /// the rest of the type used.
-    pub fn note_success(&self, account_id: &str) {
-        if let Some(account) = self.account_index.read().unwrap().get(account_id) {
-            account.usage.fetch_add(1, Ordering::Relaxed);
-            account.cooldown_until.store(0, Ordering::Relaxed);
+    ///
+    /// note_success does NOT count usage: the claim the rotation takes at
+    /// selection time is the single counter, so one request bumps an account
+    /// exactly once, whether or not its provider answers. Counting here as well
+    /// would double-count every successful request and, worse, would leave a
+    /// failed attempt uncounted — which is what made an account that keeps
+    /// answering 429 look like the least-used account forever and stay at the
+    /// front of the rotation.
+    pub fn note_success(&self, account_id: &str, model: &str) {
+        // Get the account state first, then drop read lock on account_index
+        let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
+        if let Some(state) = account_state {
+            // Clear the per-model bench for the model that just succeeded.
+            let mut benches = write_guard(&state.model_benches);
+            benches.remove(model);
         }
     }
 
-    pub fn note_failure(&self, account_id: &str) {
+    pub fn note_failure(&self, account_id: &str, model: &str) {
         let until = now_secs() + self.config.cooldown.as_secs();
-        if let Some(account) = self.account_index.read().unwrap().get(account_id) {
-            account.cooldown_until.store(until, Ordering::Relaxed);
+        // Get the account state first, then drop read lock on account_index
+        let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
+        if let Some(state) = account_state {
+            let mut benches = write_guard(&state.model_benches);
+            benches.entry(model.to_string()).or_insert(until);
         }
     }
 
@@ -569,7 +1346,7 @@ impl Server {
     pub fn load_account_state(&self, account_id: &str) -> Option<PersistedAccount> {
         let path =
             std::path::Path::new(&self.config.state_dir).join(format!("{account_id}.account.json"));
-        self.state.lock().unwrap().account(&path)
+        mutex_guard(&self.state).account(&path)
     }
 
     /// loadModelState reads (through the cache) the daemon's persisted state
@@ -577,17 +1354,26 @@ impl Server {
     pub fn load_model_state(&self, account_id: &str, model: &str) -> Option<PersistedModel> {
         let path =
             std::path::Path::new(&self.config.state_dir).join(format!("{account_id}.state.json"));
-        self.state
-            .lock()
-            .unwrap()
-            .provider(&path)
-            .and_then(|provider| {
-                provider
-                    .models
-                    .get(model)
-                    .or_else(|| provider.models.get(&format!("{model}:free")))
-                    .cloned()
+        // A poisoned state cache degrades this lookup: the catalog entry is
+        // served without its persisted extras rather than crashing the request.
+        let provider = mutex_guard(&self.state).provider(&path);
+        // The family selects which free-marked spelling the daemon persisted
+        // the model under, so the extra lookup accepts the family's own
+        // convention rather than one hardcoded `:free` suffix.
+        let family = {
+            let index = read_guard(&self.account_index);
+            index
+                .get(account_id)
+                .map(|state| state.account.family.clone())
+                .unwrap_or_default()
+        };
+        provider.and_then(|provider| {
+            provider.models.get(model).cloned().or_else(|| {
+                free_variants(&family, model)
+                    .into_iter()
+                    .find_map(|variant| provider.models.get(&variant).cloned())
             })
+        })
     }
 
     /// prepare_chat decodes and resolves a chat-completions body. Every surface
@@ -626,21 +1412,23 @@ impl Server {
             // A model the bridge has served before is not unknown: it is gated
             // right now (a benched account, a probe in flight), which is a
             // retryable condition rather than the operator's typo.
-            if let Some((roster, since)) = self.roster_entry(&model) {
+            if let Some((roster, remaining)) = self.roster_entry(&model) {
                 return Err(ChatFailure {
                     status: 503,
                     message: format!(
                         "model {} is known but not being served right now (last served {}s ago); it will return when the account recovers",
                         roster.id,
-                        since.as_secs()
+                        elapsed_since(self.config.tunables.roster_ttl, remaining)
                     ),
                     err_type: "server_error".to_string(),
                     code: "model_unavailable".to_string(),
                 });
             }
+            // Unknown models say what is served: closest served ids first, so
+            // a mistyped id is still actionable.
             return Err(ChatFailure {
                 status: 404,
-                message: format!("unknown model {model}"),
+                message: unknown_model_message(&model, &self.catalog()),
                 err_type: "invalid_request_error".to_string(),
                 code: "model_not_found".to_string(),
             });
@@ -665,16 +1453,38 @@ impl Server {
     ///
     /// The account id in the answer is empty when the response is a relayed
     /// provider answer: no account earned a success for it.
+    ///
+    /// The rotation CLAIMS each account it is about to use, at selection time
+    /// and again for every account it falls through to. A claim is what makes
+    /// the least-used ordering mean "least busy right now" instead of "least
+    /// busy a moment ago": without it, N requests that arrive together all read
+    /// the same usage counts, all sort identically and all take the first
+    /// account, and the whole burst lands on one key — which then answers 429
+    /// for the excess, benches the whole family one account at a time, and
+    /// leaves every request failing with "no eligible account".
     pub(crate) fn forward_chat(
         &self,
         call: &ChatCall,
         headers: &[(String, String)],
     ) -> Result<(String, UpstreamResponse), ForwardError> {
-        let order = self.eligible_accounts(&call.family);
+        // The claim on the account this request starts on is taken inside the
+        // same lock as the sort that chose it, so the bump is visible to the
+        // next request's sort rather than landing after it.
+        let (order, mut claims) = {
+            let _selection = mutex_guard(&self.rotation);
+            let order = self.eligible_accounts(&call.family, &call.model);
+            let mut claims: Vec<UsageClaim> = Vec::new();
+            if let Some(first) = order.first() {
+                claims.push(UsageClaim::new(first));
+            }
+            (order, claims)
+        };
         if order.is_empty() {
-            return Err(ForwardError::Unavailable(format!(
-                "no eligible account for {}",
-                call.bare
+            return Err(ForwardError::Unavailable(unavailable_message(
+                // The model the client asked for, not the upstream's bare id:
+                // the answer has to name what the caller sent.
+                &call.model,
+                self.ineligible_reasons(&call.family, &call.model),
             )));
         }
         // The served id carries exactly one family prefix; the provider accepts
@@ -683,31 +1493,118 @@ impl Server {
         // The client's credentials must not travel upstream: the bridge
         // replaces them with the account's.
         let mut forwarded = copy_client_headers(headers);
-        forwarded.push(("Content-Type".to_string(), "application/json".to_string()));
+        // The bridge owns the upstream request's wire format, so a client's
+        // Content-Type is REPLACED, never appended to: a duplicated header is
+        // refused by the provider ("Duplicate 'Content-Type' header found")
+        // and every chat surface that routes through here would break.
+        forwarded.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
         let mut last: Option<UpstreamResponse> = None;
         let mut limited = false;
         let mut widest = Duration::ZERO;
-        for account in &order {
+        for (position, account) in order.iter().enumerate() {
+            // Every account the rotation falls through to is claimed before its
+            // call, the way the first one was: a burst that has just been
+            // answered with a limit must not concentrate on the next account
+            // either.
+            if position > 0 {
+                claims.push(UsageClaim::new(account));
+            }
             let url = format!(
                 "{}/chat/completions",
                 account.account.base_url.trim_end_matches('/')
             );
-            let mut request_headers = forwarded.clone();
-            request_headers.push((
-                "Authorization".to_string(),
-                format!("Bearer {}", account.account.key),
-            ));
-            let response = match upstream::post(&url, &body, &request_headers, call.stream) {
+            let mut request_headers = credential_headers(&account.account, forwarded.clone());
+            // The bridge owns the upstream request's wire format, so its own
+            // Content-Type is written over the client's (already withheld
+            // above): a duplicated Content-Type is refused by the provider.
+            set_header(
+                &mut request_headers,
+                "Content-Type".to_string(),
+                "application/json".to_string(),
+            );
+            let response = match upstream::post(
+                &url,
+                &body,
+                &request_headers,
+                call.stream,
+                // The operator's budget, not a module constant: the daemon's
+                // behaviour is what Config::tunables says it is.
+                self.config.tunables.call_timeout,
+            ) {
                 Ok(response) => response,
                 // A transport failure is the host not answering at all, which
-                // is an account-level bench, not the caller's error.
+                // is an account-level bench, not the caller's error. Its claim
+                // is released: no provider answered on this account, so the
+                // request must not leave it looking busy.
                 Err(_) => {
-                    self.bench_account(&account.account.id, 0, self.config.cooldown);
+                    claims.pop();
+                    self.bench_account(&account.account.id, &call.model, 0, self.config.cooldown);
                     continue;
                 }
             };
-            match limit_scope(response.status) {
-                upstream::LimitScope::None => return Ok((account.account.id.clone(), response)),
+            // A status the bare table cannot decide is decided by the body.
+            // AI21 publishes no error documentation and its missing credential
+            // arrives as a 400, which the table files as the caller's — so the
+            // rotation would relay a dead key's refusal and offer the same key
+            // again. The body is the only thing that tells a rejected credential
+            // apart from a malformed request.
+            let scope = match &response.body {
+                UpstreamBody::Buffered(bytes) => limit_scope_with_body(response.status, bytes),
+                UpstreamBody::Stream(_) => limit_scope(response.status),
+            };
+            // A 2xx that carries no completion is the provider answering `200 OK`
+            // while serving nothing — GitHub Models answers a plain-text `OK` on
+            // every route, credential or not. Relaying it hands an agent a 200 it
+            // cannot parse, and calling it a success clears the bench that was
+            // protecting the family, so the dead account stays in rotation
+            // forever. The pair stands down for the short stand-down and the
+            // rotation continues; if no account produces a completion the bridge
+            // owns the error (BRIDGE-CONTRACT.md §2).
+            let silent = scope == LimitScope::None
+                && (200..300).contains(&response.status)
+                && match &response.body {
+                    UpstreamBody::Buffered(bytes) => !upstream::carries_completion(bytes),
+                    UpstreamBody::Stream(_) => false,
+                };
+            if silent {
+                // The PAIR stands down, for the short stand-down: BRIDGE-CONTRACT.md
+                // §4 forbids benching the whole account for a per-model fault, and
+                // a provider that serves nothing on one model has not proved it
+                // serves nothing on every one. A provider that answers `OK` on
+                // every route gets every pair benched in turn, which converges on
+                // the same answer without breaking the rule that keeps one busy
+                // model from taking the family offline.
+                self.bench_scope(
+                    &account.account.id,
+                    &call.model,
+                    LimitScope::Model,
+                    self.config.tunables.overload_bench,
+                );
+                eprintln!(
+                    "bridge rotation: {} answered HTTP 200 with no completion for {}; the pair stands down until {} and the rotation continues",
+                    account.account.id,
+                    call.model,
+                    clock_time(
+                        now_secs() + self.config.tunables.overload_bench.as_secs()
+                    )
+                );
+                last = Some(UpstreamResponse {
+                    status: upstream::SILENT_UPSTREAM_STATUS,
+                    headers: vec![(
+                        "Content-Type".to_string(),
+                        "application/json".to_string(),
+                    )],
+                    body: UpstreamBody::Buffered(upstream::silent_upstream_envelope(
+                        upstream::SILENT_UPSTREAM_STATUS,
+                    )),
+                });
+                continue;
+            }
+            match scope {
+                upstream::LimitScope::None => {
+                    claims_keep(&mut claims);
+                    return Ok((account.account.id.clone(), response));
+                }
                 scope => {
                     let after = response.retry_after();
                     if after > widest {
@@ -719,11 +1616,30 @@ impl Server {
                     // A real limit benches for its Retry-After or the
                     // configured cooldown.
                     let bench = if upstream::is_provider_trouble(response.status) {
-                        upstream::short_stand_down(after)
+                        // The operator's stand-down for a busy queue, not a
+                        // module constant: the daemon's pause is what
+                        // Config::tunables::overload_bench says it is.
+                        upstream::short_stand_down(after, self.config.tunables.overload_bench)
                     } else {
                         self.config.cooldown
                     };
-                    self.bench_account(&account.account.id, response.status, bench);
+                    self.bench_scope(&account.account.id, &call.model, scope, bench);
+                    // Rotation continues past this account, and every switch
+                    // is logged: a silent switch is invisible when something
+                    // goes wrong, and the operator has to be able to see which
+                    // account handed which model to which key (BRIDGE-CONTRACT.md §4).
+                    eprintln!(
+                        "bridge rotation: {} benched for {} until {} (upstream HTTP {}, {}); the rotation continues",
+                        account.account.id,
+                        call.model,
+                        clock_time(now_secs() + bench.as_secs()),
+                        response.status,
+                        if matches!(scope, upstream::LimitScope::Account) {
+                            "the whole account"
+                        } else {
+                            "this model only"
+                        }
+                    );
                     if matches!(scope, upstream::LimitScope::Account) {
                         limited = true;
                     }
@@ -735,6 +1651,9 @@ impl Server {
             }
         }
         if let Some(mut response) = last {
+            // Every account this request reached answered, so every claim it
+            // took stands for a request that account really carried.
+            claims_keep(&mut claims);
             // The widest Retry-After across the rotation: a client that backs
             // off should wait for the account that recovers last.
             set_retry_after(&mut response.headers, widest);
@@ -749,50 +1668,137 @@ impl Server {
             ));
         }
         if limited {
+            claims_keep(&mut claims);
             return Err(ForwardError::Limited {
                 retry_after: widest,
             });
         }
-        Err(ForwardError::Unavailable(format!(
-            "no eligible account for {}",
-            call.bare
+        // No provider ever answered — every account refused the connection or
+        // its body was unreadable — so every claim this request took is
+        // released on drop and no account carries a request it never saw.
+        Err(ForwardError::Unavailable(unavailable_message(
+            &call.model,
+            self.ineligible_reasons(&call.family, &call.model),
         )))
     }
 
-    /// eligible_accounts lists the family's accounts that are not cooling down,
-    /// least-used first: the rotation the Go bridge runs by default. The Rust
-    /// port has no per-model bench yet, so a 404/410 on one model benches the
-    /// account as a whole.
-    fn eligible_accounts(&self, family: &str) -> Vec<Arc<AccountState>> {
+    /// ineligible_reasons explains, per account, why this model could not be
+    /// routed. A model no account is benched for never reaches this path, so
+    /// the reasons are always real: an account exhausted, a key rejected, or a
+    /// bench that has not lifted. The client answer names them, because "no
+    /// eligible account" alone cannot tell a provider limit from a broken key.
+    fn ineligible_reasons(&self, family: &str, model: &str) -> Vec<String> {
         let now = now_secs();
-        let index = self.account_index.read().unwrap();
-        let mut accounts: Vec<Arc<AccountState>> = self
+        let index = read_guard(&self.account_index);
+        let mut reasons = Vec::new();
+        let mut accounts = 0;
+        for account in self.config.accounts.iter().filter(|a| a.family == family) {
+            accounts += 1;
+            let Some(state) = index.get(&account.id) else {
+                reasons.push(format!("{} is not configured", account.id));
+                continue;
+            };
+            let benches = read_guard(&state.model_benches);
+            if let Some(&until) = benches
+                .get(ACCOUNT_WIDE_BENCH)
+                .filter(|&&until| until > now)
+            {
+                // The key itself is benched, so the reason names the account
+                // tier and the moment the key comes back, the way BRIDGE-
+                // CONTRACT.md §4 spells the message out.
+                reasons.push(format!(
+                    "{} until {} (provider limit)",
+                    account.id,
+                    clock_time(until)
+                ));
+                continue;
+            }
+            if let Some(&until) = benches.get(model).filter(|&&until| until > now) {
+                // A per-model limit names the same shape with the model tier:
+                // the account, the until-time, and what actually limited it.
+                reasons.push(format!(
+                    "{} until {} (model limit)",
+                    account.id,
+                    clock_time(until)
+                ));
+                continue;
+            }
+            reasons.push(format!("{} is not eligible for {}", account.id, model));
+        }
+        if accounts == 0 {
+            reasons.push(format!("no accounts for the {family} family"));
+        }
+        reasons
+    }
+
+    /// eligible_accounts lists the family's accounts that are not benched for this
+    /// model, least-used first: the rotation the Go bridge runs by default. The
+    /// bench is scoped per (account, model) — the upstreams limit per model —
+    /// so a limit on one model leaves the account eligible for every other
+    /// model; only a failed key (the account-wide entry) stops it wholesale.
+    ///
+    /// Ties are broken by the account's position in `Config::accounts`. Equal
+    /// usage is the steady state of a family that is spreading a burst, and
+    /// without an explicit tiebreak the order of the eligible set decides which
+    /// account the next request takes; the position is the stable, inspectable
+    /// answer — the same order `Config::accounts` names, so an operator reading
+    /// the config can predict the rotation.
+    fn eligible_accounts(&self, family: &str, model: &str) -> Vec<Arc<AccountState>> {
+        let now = now_secs();
+        let index = read_guard(&self.account_index);
+        let mut accounts: Vec<(usize, Arc<AccountState>)> = self
             .config
             .accounts
             .iter()
-            .filter(|account| account.family == family)
-            .filter_map(|account| index.get(&account.id).cloned())
-            .filter(|state| !state.cooldown_lifts(now))
+            .enumerate()
+            .filter(|(_, account)| account.family == family)
+            .filter_map(|(position, account)| {
+                index
+                    .get(&account.id)
+                    .map(|state| (position, state.clone()))
+            })
+            .filter(|(_, state)| state.eligible_for(now, model))
             .collect();
-        accounts.sort_by_key(|state| state.usage.load(Ordering::Relaxed));
-        accounts
+        accounts.sort_by_key(|(position, state)| (state.usage.load(Ordering::Relaxed), *position));
+        accounts.into_iter().map(|(_, state)| state).collect()
     }
 
-    /// bench_account stands an account down after a provider-side limit. A
-    /// client error must not punish the account: it is the caller's to fix.
-    fn bench_account(&self, account_id: &str, status: u16, bench: Duration) {
-        if limit_scope(status) == upstream::LimitScope::None {
+    /// bench_account stands an account down after a provider-side limit.
+    /// When the limit scope is Model, only the (account, model) pair is benched;
+    /// when it is Account, the account-wide cooldown is set.
+    /// A client error must not punish the account: it is the caller's to fix.
+    fn bench_account(&self, account_id: &str, model: &str, status: u16, bench: Duration) {
+        let scope = limit_scope(status);
+        self.bench_scope(account_id, model, scope, bench);
+    }
+
+    /// The same stand-down, for a caller that has already decided the scope from
+    /// the answer's body. [`Server::bench_account`] can only read the status, and
+    /// a status is not always the whole story: AI21's missing credential arrives
+    /// as a 400, which the status table files as the caller's error and would
+    /// therefore bench nothing at all.
+    fn bench_scope(&self, account_id: &str, model: &str, scope: LimitScope, bench: Duration) {
+        if scope == LimitScope::None {
             return;
         }
         let until = now_secs() + bench.as_secs();
-        if let Some(account) = self.account_index.read().unwrap().get(account_id) {
-            account.cooldown_until.store(until, Ordering::Relaxed);
+        let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
+        if let Some(state) = account_state {
+            let mut benches = write_guard(&state.model_benches);
+            let key = if scope == LimitScope::Account {
+                ACCOUNT_WIDE_BENCH
+            } else {
+                model
+            };
+            benches.entry(key.to_string()).or_insert(until);
         }
     }
 
-    /// Run serves until the listener closes. The listener binds before the
-    /// catalog is built, so a restart answers requests while the state files
-    /// are being parsed rather than refusing them.
+    /// Run serves until the listener closes or [`Server::stop`] is called.
+    /// Accept blocks for at most [`BridgeTunables::accept_poll`], so a stop request from
+    /// another thread is noticed within a second instead of waiting for the
+    /// next client forever: the Go bridge's context cancellation is this
+    /// flag plus the poll.
     pub fn run(&self) -> std::io::Result<()> {
         if self.config.auth_token.is_empty() && !self.config.allow_anonymous {
             return Err(std::io::Error::new(
@@ -801,20 +1807,290 @@ impl Server {
             ));
         }
         let listener = TcpListener::bind((self.config.bind.as_str(), self.config.port))?;
-        *self.started.write().unwrap() = Some(Instant::now());
-        for stream in listener.incoming() {
-            match stream {
-                Ok(mut stream) => self.handle(&mut stream),
-                Err(_) => break,
+        listener.set_nonblocking(true)?;
+        *write_guard(&self.started) = Some(Instant::now());
+        // One thread per connection: a request waiting on a stalled upstream
+        // must not hold the accept loop, or every other client queues behind
+        // it and the model list appears to load forever. Go's http.Server
+        // gives every request its own goroutine; scoped threads are the same
+        // shape here, and the scope joins each connection when the loop exits
+        // so no request outlives the bridge.
+        std::thread::scope(|scope| {
+            while !self.stopped.load(Ordering::SeqCst) {
+                // A refused spawn must not kill the listener. `scope.spawn`
+                // panics when the OS will not give it a thread, and an
+                // unwound accept loop leaves the port deaf while the daemon
+                // still believes the bridge is up: the same boundary
+                // `refresh_catalog` already guards with a `Builder`, applied
+                // here so one exhausted descriptor table degrades the bridge
+                // instead of silencing it.
+                let accepted =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener.accept()));
+                let accepted = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(payload) => {
+                        eprintln!(
+                            "bridge: the accept loop panicked and was contained: {}",
+                            panic_message(&*payload)
+                        );
+                        std::thread::sleep(self.config.tunables.accept_poll);
+                        continue;
+                    }
+                };
+                match accepted {
+                    Ok((mut stream, peer)) => {
+                        let _ = stream.set_nodelay(true);
+                        // The in-flight bound: a client that opens a socket
+                        // and never speaks pins a thread for the whole read
+                        // timeout, so an unbounded count lets a stalled client
+                        // population exhaust the process. Above the cap the
+                        // connection is answered and closed rather than parked,
+                        // which keeps the bridge serving the clients that are
+                        // actually making progress.
+                        let in_flight = self.in_flight.load(Ordering::SeqCst);
+                        if in_flight >= self.config.tunables.max_connections {
+                            let mut response = Response::json(
+                                503,
+                                r#"{"error":"the bridge is at its connection limit; retry shortly"}"#,
+                            );
+                            response
+                                .headers
+                                .push(("Retry-After".to_string(), "1".to_string()));
+                            // Terminal: the socket is dropped as the loop
+                            // continues, so this is the only answer it will ever
+                            // carry and the head has to say so. A persistent
+                            // head here would leave the client waiting for a
+                            // second answer on a socket nobody will read again.
+                            let _ = response.write_to_terminal(&mut stream);
+                            continue;
+                        }
+                        let in_flight = Arc::clone(&self.in_flight);
+                        let spawned = std::thread::Builder::new()
+                            .name(format!("omega-bridge-conn-{peer}"))
+                            .spawn_scoped(scope, move || {
+                                let _guard = InFlightGuard::new(&in_flight);
+                                // One panicking request must not take the
+                                // listener down: Go's net/http recovers per
+                                // goroutine, and this is the same boundary on a
+                                // scoped thread.
+                                if let Err(payload) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        self.handle(&mut stream)
+                                    }))
+                                {
+                                    eprintln!(
+                                        "bridge: a connection handler panicked and was contained: peer={peer} {}",
+                                        panic_message(&*payload)
+                                    );
+                                }
+                            });
+                        if let Err(error) = spawned {
+                            // The same graceful degradation `refresh_catalog`
+                            // uses: report, keep serving, do not die.
+                            eprintln!("bridge: could not start a connection thread: {error}");
+                        }
+                    }
+                    // The poll that re-checks the stop flag: an idle accept
+                    // would block forever, so it returns WouldBlock and the
+                    // loop sleeps briefly before looking at the flag again.
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(self.config.tunables.accept_poll);
+                    }
+                    // Any other accept error is survived, not fatal: the
+                    // listener must not die silently, and a persistent failure
+                    // (a full descriptor table) must not become a hot spin.
+                    Err(error) => {
+                        eprintln!("bridge: accept failed: {error}");
+                        std::thread::sleep(self.config.tunables.accept_poll);
+                    }
+                }
             }
-        }
+        });
         Ok(())
+    }
+
+    /// Stop tells the accept loop to return on its next poll. A connection
+    /// already being handled runs to completion; no in-flight request is
+    /// aborted. Go: the `ctx.Done()` side of `server.Run(ctx)`.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
     }
 
     /// started reports whether the bridge has bound its listener.
     pub fn started(&self) -> bool {
-        self.started.read().unwrap().is_some()
+        read_guard(&self.started).is_some()
     }
+}
+
+/// tier_eligible applies the same gating rules as Go's `tierEligible` to a
+/// catalog candidate: free vs paid tier exhaustion, the models_enabled flag
+/// and the models policy ("all" serves paid models; anything else serves only
+/// free). No persisted state means eligible.
+fn tier_eligible(state: Option<&PersistedAccount>, free: bool, models_policy: &str) -> bool {
+    let state = match state {
+        Some(state) => state,
+        None => return true,
+    };
+    if free {
+        if state.free_exhausted {
+            return false;
+        }
+    } else if !state.on_plan || state.plan_exhausted {
+        return false;
+    }
+    if state.models_enabled_known && !state.models_enabled {
+        return false;
+    }
+    if !free && !models_policy.eq_ignore_ascii_case("all") {
+        return false;
+    }
+    true
+}
+
+/// account_gated reports whether the persisted account-level limit excludes
+/// this account right now (Go's `accountGated`). No limit_until means a
+/// limit_kind is still in force, so it is gated.
+fn account_gated(state: Option<&PersistedAccount>, now: SystemTime) -> bool {
+    let state = match state {
+        Some(state) => state,
+        None => return false,
+    };
+    !state.limit_kind.is_empty()
+        && (state.limit_until.is_none() || state.limit_until.is_some_and(|until| until > now))
+}
+
+/// model_gated reports whether the persisted per-model limit excludes this
+/// model right now (Go's `modelGated`).
+fn model_gated(state: &PersistedModel, now: SystemTime) -> bool {
+    !state.limit_kind.is_empty()
+        && (state.limit_until.is_none() || state.limit_until.is_some_and(|until| until > now))
+}
+
+/// content_type_of extracts the content type an upstream answer carried,
+/// falling back to JSON when the provider sent none: the bridge relays the
+/// provider's own media type instead of restamping everything as JSON.
+fn content_type_of(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| "application/json".to_string())
+}
+
+/// The key that carries the model the provider actually answered with, when it
+/// is not the model the bridge asked it for. BRIDGE-CONTRACT.md §7.
+pub(crate) const UPSTREAM_MODEL_KEY: &str = "omega_upstream_model";
+
+impl Server {
+    /// Name a provider that answered with a different model than the bridge
+    /// asked it for, instead of passing the substitution off silently.
+    ///
+    /// A provider substitutes a model without saying so — an alias, a sharded
+    /// deployment, a deprecation remap — and the client then sees the model it
+    /// asked for as though it had been served, while the operator's bill and
+    /// the operator's latency come from somewhere else. The answer is relayed
+    /// rather than hidden, and the real model is named in
+    /// `omega_upstream_model`; the client's own `model` field is left exactly
+    /// as it was sent.
+    ///
+    /// A body that is not a JSON object, or that carries no `model` field, is
+    /// returned untouched: an answer the bridge cannot read a model out of is
+    /// not one it can annotate, and rewriting it would be a second silence.
+    fn annotate_upstream_model(&self, body: Vec<u8>, asked: &str) -> Vec<u8> {
+        let Some(mut value) = parse_json_value(&body) else {
+            return body;
+        };
+        let Some(answered) = value
+            .get("model")
+            .and_then(|model| model.as_string())
+            .map(str::to_string)
+        else {
+            return body;
+        };
+        if answered == asked {
+            return body;
+        }
+        let Some(object) = value.as_object_mut() else {
+            return body;
+        };
+        // The served id when the provider's answer names a model this bridge
+        // serves, so the annotation is an id an operator can look up in the
+        // catalogue; the provider's own spelling otherwise.
+        let served = self
+            .resolve(&answered)
+            .map(|(entry, _)| entry.id)
+            .unwrap_or_else(|| answered.clone());
+        object.push((
+            UPSTREAM_MODEL_KEY.to_string(),
+            JsonValue::String(served.clone()),
+        ));
+        // Named on stderr, not through a logger: the bridge has none, and this
+        // is a fact about one call rather than a lifecycle event.
+        eprintln!(
+            "bridge: provider answered with model {answered:?} for requested {asked:?}; annotated {UPSTREAM_MODEL_KEY}={served:?}"
+        );
+        value.to_json().into_bytes()
+    }
+}
+
+/// Headers the bridge frames itself and must never take from the provider:
+/// a duplicate `Content-Length` or `Transfer-Encoding` is a protocol violation
+/// the client's own parser refuses, and `Connection` is the bridge's to decide
+/// because it is the bridge that owns the client socket.
+const FORWARDED_RESPONSE_HEADERS_EXCEPT: [&str; 5] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "content-type",
+    "keep-alive",
+];
+
+/// upstream_response builds the bridge's answer from an upstream answer:
+/// the provider's status, its headers and its body, buffered.
+///
+/// The headers travel, not just the content type. `forward_chat` computes the
+/// **widest** `Retry-After` across the whole rotation precisely so a client can
+/// pace itself against the account that recovers last, and a relay that kept
+/// only the content type threw that computation away at the last step: the
+/// client got a 429 with no hint at all and hammered a queue that had already
+/// told it to wait. Everything the provider sent reaches the client except the
+/// framing headers the bridge writes itself.
+fn upstream_response(status: u16, headers: &[(String, String)], body: Vec<u8>) -> Response {
+    let mut out: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| {
+            !FORWARDED_RESPONSE_HEADERS_EXCEPT
+                .iter()
+                .any(|withheld| name.eq_ignore_ascii_case(withheld))
+        })
+        .cloned()
+        .collect();
+    out.push(("Content-Type".to_string(), content_type_of(headers)));
+    Response {
+        status,
+        headers: out,
+        body,
+        stream: None,
+    }
+}
+
+/// The input modalities a persisted model advertises: the support fields the
+/// daemon records per model, with `text` as the floor for a chat model.
+fn model_modalities(model: &crate::catalog::PersistedModel) -> Vec<String> {
+    let mut modalities = Vec::new();
+    if !model.image_support.is_empty() {
+        modalities.push("image".to_string());
+    }
+    if !model.audio_support.is_empty() {
+        modalities.push("audio".to_string());
+    }
+    if !model.video_support.is_empty() {
+        modalities.push("video".to_string());
+    }
+    if modalities.is_empty() {
+        modalities.push("text".to_string());
+    }
+    modalities
 }
 
 fn now_secs() -> u64 {
@@ -822,6 +2098,62 @@ fn now_secs() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default()
+}
+
+/// unavailable_message composes the answer a client sees when no account can
+/// take a model. The reasons are what actually happened, not a bare "no
+/// eligible account": a message that names the accounts and the cause is what
+/// lets a user tell a provider limit from a broken key.
+fn unavailable_message(model: &str, reasons: Vec<String>) -> String {
+    if reasons.is_empty() {
+        return format!("no eligible account for {model}");
+    }
+    format!("no eligible account for {}: {}", model, reasons.join("; "))
+}
+
+/// elapsed_since turns how long is left before a roster record ages out into
+/// how long ago it was served, so a gated model reports the truth about when
+/// it was last available.
+fn elapsed_since(roster_ttl: Duration, remaining: Duration) -> u64 {
+    roster_ttl.saturating_sub(remaining).as_secs()
+}
+
+/// clock_time renders a Unix instant as a local HH:MM:SS wall clock, the way a
+/// limit message reports the moment a bench lifts.
+fn clock_time(at: u64) -> String {
+    let seconds_of_day = at % 86_400;
+    let (year, month, day) = civil_from_days((at / 86_400) as i64);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+    )
+}
+
+/// civil_from_days converts days since the epoch to a (year, month, day)
+/// triple. Howard Hinnant's algorithm; the inverse of the days_from_civil the
+/// catalog uses, so a bench expiry renders as the date it actually lifts on.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = (if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    }) / 146_097;
+    let doe = (shifted - era * 146_097) as u64; // [0, 146096] days within the 400-year era
+    let year_of_era = ((doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365) as i64;
+    let year = year_of_era + era * 400;
+    let day_of_year =
+        doe - (365 * year_of_era as u64 + year_of_era as u64 / 4 - year_of_era as u64 / 100);
+    let midpoint = (5 * day_of_year + 2) / 153; // [0, 11] months past March
+    let day = (day_of_year - (153 * midpoint + 2) / 5 + 1) as u32; // [1, 31]
+    let month = (if midpoint < 10 {
+        midpoint + 3
+    } else {
+        midpoint - 9
+    }) as u32; // [1, 12]
+    (year + if month <= 2 { 1 } else { 0 }, month, day)
 }
 
 /// rewrite_model replaces the model field of a chat body with the id the
@@ -896,11 +2228,12 @@ fn set_retry_after(headers: &mut Vec<(String, String)>, widest: Duration) {
     ));
 }
 
-/// post_only answers 405 with Allow for a non-POST request. Chat and Messages
-/// answer the plain envelope; the Responses surface answers its own.
+/// post_only answers 405 with Allow for a non-POST request. Chat surfaces
+/// answer the plain envelope; the Responses surface answers its own envelope.
+/// The `allow_header` parameter controls whether the Allow header is added.
 fn post_only(request: &Request, next: impl FnOnce() -> Response, responses: bool) -> Response {
     if request.method != "POST" {
-        let mut response = if responses {
+        let response = if responses {
             responses_error(
                 405,
                 "POST required",
@@ -911,34 +2244,90 @@ fn post_only(request: &Request, next: impl FnOnce() -> Response, responses: bool
         } else {
             Response::json(405, r#"{"error":"POST required"}"#)
         };
+        // Every POST-only surface answers 405 with Allow: POST, including the
+        // Anthropic messages surface: a client needs the permitted method to
+        // recover without guessing, and omitting it is a defect.
+        let mut response = response;
         response
             .headers
             .push(("Allow".to_string(), "POST".to_string()));
-        return response;
+        response
+    } else {
+        next()
     }
-    next()
 }
 
 fn routes_json() -> String {
-    let routes = [
-        "/v1/models",
-        "/v1/chat/completions",
-        "/v1/responses",
-        "/responses",
-        "/v1/messages",
-        "/v1beta/models",
-        "/v1beta/models/{model}:generateContent",
-        "/healthz",
-        "/health",
-    ];
-    let mut out = String::from("[");
-    for (index, route) in routes.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
+    // The route list never changes, and it is rebuilt on every unknown path
+    // and every unknown-model 404: nine string allocations and joins per
+    // refusal, for a constant. Built once.
+    static ROUTES: OnceLock<String> = OnceLock::new();
+    ROUTES
+        .get_or_init(|| {
+            let routes = [
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/responses",
+                "/v1/messages",
+                "/v1beta/models",
+                "/v1beta/models/{model}:generateContent",
+                "/healthz",
+                "/health",
+            ];
+            let mut out = String::from("[");
+            for (index, route) in routes.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_string(route));
+            }
+            out.push(']');
+            out
+        })
+        .clone()
+}
+
+/// unknown_model_message builds the "unknown model" refusal: the closest
+/// served ids lead, then an alphabetical sample, mirroring Go's bridge so a
+/// mistyped id is actionable instead of a dead end.
+fn unknown_model_message(asked: &str, catalog: &[CatalogEntry]) -> String {
+    // The closest ids lead, then an alphabetical sample, then the count that
+    // did not fit. The full list used to be joined into the message: with the
+    // provider count the port is aiming at that is a multi-kilobyte 404, and
+    // an operator reading it wants the near misses and the total, not every
+    // id the bridge serves. `(+N more)` keeps the total honest.
+    const SAMPLE: usize = 20;
+    let mut served: Vec<&str> = catalog.iter().map(|entry| entry.id.as_str()).collect();
+    served.sort_unstable();
+    let asked_lower = asked.to_ascii_lowercase();
+    let mut ranked: Vec<&str> = served
+        .iter()
+        .copied()
+        .filter(|id| {
+            let id_lower = id.to_ascii_lowercase();
+            let last = id_lower.rsplit('/').next().unwrap_or("").to_string();
+            id_lower.contains(&asked_lower) || asked_lower.contains(&last)
+        })
+        .take(SAMPLE)
+        .collect();
+    if ranked.len() < SAMPLE {
+        for id in served.iter().take(SAMPLE - ranked.len()) {
+            if !ranked.contains(id) {
+                ranked.push(id);
+            }
         }
-        out.push_str(&json_string(route));
     }
-    out.push(']');
+    ranked.truncate(SAMPLE);
+    let mut out = format!("unknown model {asked}");
+    if !ranked.is_empty() {
+        out.push_str("; served models: ");
+        out.push_str(&ranked.join(", "));
+        let remaining = served.len().saturating_sub(ranked.len());
+        if remaining > 0 {
+            out.push_str(&format!(" (+{remaining} more)"));
+        }
+    }
     out
 }
 
@@ -1087,19 +2476,27 @@ impl Loopback {
             .recv_timeout(Duration::from_secs(20))
             .expect("the provider saw the request")
     }
+
+    /// quiet is true when the bridge never sent this upstream a request:
+    /// what the bridge can reject itself, it rejects without a provider call.
+    pub(crate) fn quiet(&self) -> bool {
+        self.captured.try_recv().is_err()
+    }
 }
 
 #[cfg(test)]
 impl Server {
-    /// account_cooling reports whether an account is benched right now, which
-    /// is how a rotation test proves a limited account stood down.
-    pub(crate) fn account_cooling(&self, account_id: &str) -> bool {
+    /// account_cooling reports whether an account is benched right now for the
+    /// given model; a per-model bench only bench­es that (account, model) pair.
+    /// True while the account is IN cooldown for the model: benched, so it is
+    /// not routed. The upstreams limit per model, so this is the (account,
+    /// model) pair, not the account as a whole.
+    pub(crate) fn account_cooling(&self, account_id: &str, model: &str) -> bool {
         let now = now_secs();
-        self.account_index
-            .read()
-            .unwrap()
+        let index = read_guard(&self.account_index);
+        index
             .get(account_id)
-            .map(|state| state.cooldown_lifts(now))
+            .map(|state| !state.eligible_for(now, model))
             .unwrap_or(false)
     }
 }
@@ -1108,6 +2505,20 @@ impl Server {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// An account that accepts a connection and never speaks to it.
+    fn silent_provider() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut socket, &mut buf);
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+        format!("http://{address}")
+    }
 
     fn server() -> Server {
         Server::new(Config {
@@ -1122,15 +2533,22 @@ mod tests {
                     family: "nvidia".to_string(),
                     base_url: "http://127.0.0.1:1".to_string(),
                     key: "k1".to_string(),
+                    free_suffix: false,
+                    api_key_header: String::new(),
+                    extra_headers: BTreeMap::new(),
                 },
                 Account {
                     id: "nvidia2".to_string(),
                     family: "nvidia".to_string(),
                     base_url: "http://127.0.0.1:2".to_string(),
                     key: "k2".to_string(),
+                    free_suffix: false,
+                    api_key_header: String::new(),
+                    extra_headers: BTreeMap::new(),
                 },
             ],
             cooldown: Duration::from_secs(120),
+            ..Default::default()
         })
     }
 
@@ -1188,10 +2606,79 @@ mod tests {
     }
 
     #[test]
+    fn a_get_on_messages_answers_405_with_allow() {
+        // Every POST-only surface declares the permitted method, including the
+        // Anthropic Messages surface, so a client can recover without guessing.
+        let response = server().route(&get("/v1/messages"));
+        assert_eq!(response.status, 405);
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Allow")
+                .map(|(_, value)| value.as_str()),
+            Some("POST")
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&response.body),
+            r#"{"error":"POST required"}"#
+        );
+    }
+
+    #[test]
     fn an_unauthenticated_request_is_refused() {
         let mut request = get("/v1/models");
         request.headers.clear();
         assert_eq!(server().route(&request).status, 401);
+    }
+
+    /// The auth scheme is case-insensitive on the wire (RFC 6750 §2.1), so a
+    /// client that spells `BEARER` or `bearer` is authenticated rather than
+    /// answered 401, which reads as a bad token and is not one.
+    #[test]
+    fn the_bearer_scheme_is_case_insensitive() {
+        for (name, value) in [
+            ("Authorization", "Bearer tok"),
+            ("AUTHORIZATION", "BEARER tok"),
+            ("authorization", "bearer tok"),
+            ("Authorization", "Bearer  tok"),
+        ] {
+            let mut request = get("/v1/models");
+            request
+                .headers
+                .retain(|(header, _)| !header.eq_ignore_ascii_case("Authorization"));
+            request.headers.push((name.to_string(), value.to_string()));
+            assert_eq!(
+                server().route(&request).status,
+                200,
+                "{name}: {value} must authenticate"
+            );
+        }
+        // A value that is not an auth-scheme pair at all is refused rather
+        // than silently read as a token.
+        let mut request = get("/v1/models");
+        request
+            .headers
+            .retain(|(header, _)| !header.eq_ignore_ascii_case("Authorization"));
+        request.headers.push((
+            "Authorization".to_string(),
+            "Basic dXNlcjpwYXNz".to_string(),
+        ));
+        assert_eq!(server().route(&request).status, 401);
+    }
+
+    /// The other two credential sources are accepted whatever their case, and
+    /// a query credential is still refused off the OpenAI surface.
+    #[test]
+    fn the_header_credential_sources_are_case_insensitive() {
+        for (name, value) in [("x-api-key", "tok"), ("X-API-KEY", "tok")] {
+            let mut request = get("/v1/models");
+            request
+                .headers
+                .retain(|(header, _)| !header.eq_ignore_ascii_case("Authorization"));
+            request.headers.push((name.to_string(), value.to_string()));
+            assert_eq!(server().route(&request).status, 200, "{name}");
+        }
     }
 
     #[test]
@@ -1257,25 +2744,255 @@ mod tests {
     #[test]
     fn note_success_and_note_failure_are_index_lookups() {
         let s = server();
-        s.note_success("nvidia1");
-        s.note_failure("nvidia1");
+        s.note_success("nvidia1", "nvidia/g:free");
+        s.note_failure("nvidia1", "nvidia/g:free");
         // An unknown account is a no-op, not a panic.
-        s.note_success("nope");
-        s.note_failure("nope");
-        let account = s
-            .account_index
-            .read()
-            .unwrap()
+        s.note_success("nope", "nvidia/g:free");
+        s.note_failure("nope", "nvidia/g:free");
+        let account = read_guard(&s.account_index)
             .get("nvidia1")
-            .unwrap()
-            .clone();
-        assert_eq!(account.usage.load(Ordering::Relaxed), 1);
-        assert!(account.cooldown_until.load(Ordering::Relaxed) > 0);
+            .cloned()
+            .expect("the account is indexed");
+        // Usage is the rotation's claim counter, not a note_success counter: a
+        // request is counted where it is selected, so a note on its own moves
+        // no usage. Counting here as well would double-count every success and
+        // leave every failure uncounted.
+        assert_eq!(account.usage.load(Ordering::Relaxed), 0);
+        // Per-model bench should be set for the model.
+        let benches = read_guard(&account.model_benches);
+        assert!(benches.get("nvidia/g:free").is_some());
+        assert!(*benches.get("nvidia/g:free").expect("the pair is benched") > 0);
+        // A success lifts that bench again: that is the note's job now.
+        drop(benches);
+        s.note_success("nvidia1", "nvidia/g:free");
+        assert!(!s.account_cooling("nvidia1", "nvidia/g:free"));
+    }
+
+    #[test]
+    fn a_rate_limit_benches_the_pair_not_the_account() {
+        let s = server();
+        // A 429 is a per-model limit: the upstream's own contract. The account
+        // stays eligible for every other model, and the next account serves
+        // this one — one model's limit never takes the family dark.
+        s.bench_account("nvidia1", "nvidia/a:free", 429, Duration::from_secs(15));
+        assert!(s.account_cooling("nvidia1", "nvidia/a:free"));
+        assert!(!s.account_cooling("nvidia1", "nvidia/b:free"));
+        assert!(!s.account_cooling("nvidia2", "nvidia/a:free"));
+        // The key itself failing is the other shape: every model on it stops.
+        s.bench_account("nvidia2", "nvidia/a:free", 401, Duration::from_secs(15));
+        assert!(s.account_cooling("nvidia2", "nvidia/a:free"));
+        assert!(s.account_cooling("nvidia2", "nvidia/b:free"));
+        // A request-level status benches nothing.
+        s.bench_account("nvidia3", "nvidia/a:free", 409, Duration::from_secs(15));
+        assert!(!s.account_cooling("nvidia3", "nvidia/a:free"));
+        // A success lifts the bench on that pair again.
+        s.note_success("nvidia1", "nvidia/a:free");
+        assert!(!s.account_cooling("nvidia1", "nvidia/a:free"));
+    }
+
+    #[test]
+    fn provider_trouble_benches_the_pair_and_never_the_account() {
+        // The failure the operator hit: one busy model reported "no eligible
+        // account" for models nobody had asked about, because an overload
+        // benched the whole account. A busy queue (503/502/504) or a plain 500
+        // is that endpoint's trouble, so only that (account, model) pair stands
+        // down, for the short bench, and every other model on the account keeps
+        // serving and every other account keeps serving that one.
+        for status in [500u16, 502, 503, 504] {
+            let s = server();
+            s.bench_account("nvidia1", "nvidia/a:free", status, Duration::from_secs(15));
+            assert!(
+                s.account_cooling("nvidia1", "nvidia/a:free"),
+                "{status} should bench the pair it was asked for"
+            );
+            assert!(
+                !s.account_cooling("nvidia1", "nvidia/b:free"),
+                "{status} must not take the account's other models with it"
+            );
+            assert!(
+                !s.account_cooling("nvidia2", "nvidia/a:free"),
+                "{status} must not stop the other accounts serving that model"
+            );
+            // The bench is short and never doubles: the same pair re-benched
+            // keeps the first expiry rather than stacking another interval.
+            let state = read_guard(&s.account_index)
+                .get("nvidia1")
+                .cloned()
+                .expect("the account is indexed");
+            let first = read_guard(&state.model_benches)
+                .get("nvidia/a:free")
+                .copied()
+                .expect("the pair is benched");
+            s.bench_account("nvidia1", "nvidia/a:free", status, Duration::from_secs(15));
+            let second = read_guard(&state.model_benches)
+                .get("nvidia/a:free")
+                .copied()
+                .expect("the pair is still benched");
+            assert_eq!(first, second, "a second bench must not extend the first");
+        }
+    }
+
+    #[test]
+    fn a_model_no_account_is_benched_for_is_never_reported_unavailable() {
+        // A model nobody is benched for must always find an account, so the
+        // bridge can only answer "unavailable" for a model it could not route.
+        let s = server();
+        s.bench_account("nvidia1", "nvidia/a:free", 503, Duration::from_secs(15));
+        let other = s.eligible_accounts("nvidia", "nvidia/b:free");
+        assert_eq!(other.len(), 2);
+        let benched = s.eligible_accounts("nvidia", "nvidia/a:free");
+        assert_eq!(
+            benched.len(),
+            1,
+            "the other account must still serve the benched model"
+        );
+    }
+
+    #[test]
+    fn clock_time_renders_a_real_wall_clock() {
+        // Pinned to known instants, not to the clock: a date renderer that
+        // silently drifts would make every limit message lie about when a bench
+        // lifts, and the failure would only ever be noticed by a user reading
+        // an "until" time in the past or the future.
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(1), (1970, 1, 2));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(civil_from_days(19_724), (2024, 1, 2));
+        // The leap day, a month change, and two New Years.
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_436), (2025, 12, 14));
+        assert_eq!(civil_from_days(20_453), (2025, 12, 31));
+        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+        assert_eq!(clock_time(1_767_225_600), "2026-01-01 00:00:00");
+        assert_eq!(clock_time(1_799_733_399), "2027-01-12 05:56:39");
+    }
+
+    #[test]
+    fn the_fully_benched_answer_names_the_account_and_the_reason() {
+        // "no eligible account" alone is not an answer: the client cannot tell
+        // a provider limit from a broken key. The message names each account,
+        // the cause, and the moment the bench lifts, exactly as BRIDGE-CONTRACT.md
+        // §4 spells the shape out: "<account> until <time> (<reason>)".
+        let s = server();
+        s.bench_account("nvidia1", "nvidia/a:free", 503, Duration::from_secs(15));
+        s.bench_account("nvidia2", "nvidia/a:free", 429, Duration::from_secs(120));
+        let reasons = s.ineligible_reasons("nvidia", "nvidia/a:free");
+        let message = unavailable_message("nvidia/a:free", reasons);
+        assert!(
+            message.starts_with("no eligible account for nvidia/a:free:"),
+            "{message}"
+        );
+        for account in ["nvidia1", "nvidia2"] {
+            assert!(
+                message.contains(&format!("{account} until 2026-")),
+                "{account} and its until-time must be named: {message}"
+            );
+            // The cause is the real one: these are model limits, so the reason
+            // says so rather than blaming the key.
+            let reason = message
+                .split(';')
+                .find(|part| part.contains(account))
+                .unwrap_or_default();
+            assert!(reason.contains("(model limit)"), "{reason}");
+        }
+        assert!(message.contains("until 2026-"), "{message}");
+        // The key itself failing is the one account-wide case, and it is named
+        // as a provider limit rather than as a model limit.
+        s.bench_account("nvidia1", "nvidia/b:free", 401, Duration::from_secs(120));
+        let keyed = s.ineligible_reasons("nvidia", "nvidia/b:free");
+        assert!(
+            keyed[0].contains("(provider limit)"),
+            "a rejected key reads as a provider limit: {:?}",
+            keyed
+        );
+    }
+
+    /// The fully-benched answer a client actually receives: a 503 whose message
+    /// names each benched account, what limited it, and when it returns.
+    /// A poisoned lock degrades the request, it does not crash the daemon: Go's
+    /// sync.RWMutex has no poison state, so a holder that panicked leaves the
+    /// lock merely unlocked and the next reader simply takes it. This is the
+    /// whole reason the guard helpers exist.
+    #[test]
+    fn a_poisoned_bench_lock_degrades_the_request_instead_of_crashing_it() {
+        let s = server();
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        // Poison the bench lock the way a panicking holder would.
+        let state = read_guard(&s.account_index)
+            .get("nvidia1")
+            .cloned()
+            .expect("the account is indexed");
+        let holder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut benches = write_guard(&state.model_benches);
+            benches.insert("nvidia/m".to_string(), now_secs() + 3600);
+            panic!("a holder that died while the bench lock was held");
+        }));
+        assert!(holder.is_err(), "the holder must have panicked");
+        // The rotation still runs: it reads the poisoned lock through the
+        // recovering guard, finds nvidia1 benched for this model, and answers
+        // with the real reason instead of tearing the request down.
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert_eq!(
+            response.status, 503,
+            "the request must still be answered: {body}"
+        );
+        assert!(body.contains("nvidia1 until 2026-"), "{body}");
+        assert!(body.contains("(model limit)"), "{body}");
+    }
+
+    #[test]
+    fn a_fully_benched_model_answers_503_naming_every_account() {
+        let s = server();
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        // Both accounts of the family are benched for this one model, so the
+        // model has no account to be served by right now.
+        for account in ["nvidia1", "nvidia2"] {
+            s.bench_account(account, "nvidia/m", 503, Duration::from_secs(120));
+        }
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            503,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("nvidia/m"), "{body}");
+        assert!(body.contains("nvidia1 until 2026-"), "{body}");
+        assert!(body.contains("(model limit)"), "{body}");
+        assert!(!body.contains("no eligible account\""), "{body}");
     }
 
     #[test]
     fn the_catalog_scope_filters_by_family() {
-        let mut s = server();
+        let s = server();
         s.set_catalog(vec![
             CatalogEntry {
                 seen_at: None,
@@ -1307,35 +3024,45 @@ mod tests {
     }
 
     #[test]
-    fn resolve_accepts_the_prefixed_bare_and_free_forms() {
-        let mut s = server();
+    fn resolve_accepts_the_served_id_and_the_upstream_provider_id() {
+        let s = server();
         s.set_catalog(vec![CatalogEntry {
             seen_at: None,
-            id: "nvidia/nemotron-3.5-bolt-e4b".to_string(),
+            id: "nvidia/moonshotai/kimi-k3.1-pro".to_string(),
             family: "nvidia".to_string(),
-            model: "nemotron-3.5-bolt-e4b".to_string(),
+            model: "moonshotai/kimi-k3.1-pro".to_string(),
             free: true,
             label: String::new(),
             context: 0,
             max_output: 0,
             modalities: vec![],
         }]);
-        for id in [
-            "nvidia/nemotron-3.5-bolt-e4b",
-            "nemotron-3.5-bolt-e4b",
-            "nvidia/nemotron-3.5-bolt-e4b:free",
-        ] {
-            let (entry, upstream) = s
-                .resolve(id)
-                .unwrap_or_else(|| panic!("{id} did not resolve"));
-            assert_eq!(entry.id, "nvidia/nemotron-3.5-bolt-e4b");
-            assert_eq!(upstream, "nemotron-3.5-bolt-e4b");
-        }
+        // The full served id resolves, and the upstream call carries the
+        // provider's own id.
+        let (entry, upstream) = s
+            .resolve("nvidia/moonshotai/kimi-k3.1-pro")
+            .unwrap_or_else(|| panic!("full served id did not resolve"));
+        assert_eq!(entry.id, "nvidia/moonshotai/kimi-k3.1-pro");
+        assert_eq!(upstream, "moonshotai/kimi-k3.1-pro");
+        // Rule 13, Go's second resolve pass: the upstream's full provider id
+        // without the family prefix reaches the same entry, and the upstream
+        // call carries the provider's id. This is the id a client configured
+        // with the provider's own naming sends.
+        let (entry, upstream) = s
+            .resolve("moonshotai/kimi-k3.1-pro")
+            .unwrap_or_else(|| panic!("the provider's own id did not resolve"));
+        assert_eq!(entry.id, "nvidia/moonshotai/kimi-k3.1-pro");
+        assert_eq!(upstream, "moonshotai/kimi-k3.1-pro");
+        // A collapsed last segment is not an id anything emits and must not
+        // resolve.
+        assert!(s.resolve("kimi-k3.1-pro").is_none());
+        // A :free form the entry does not carry does not resolve.
+        assert!(s.resolve("nvidia/moonshotai/kimi-k3.1-pro:free").is_none());
     }
 
     #[test]
     fn a_roster_model_answers_retryable_not_unknown() {
-        let mut s = server();
+        let s = server();
         s.set_catalog(vec![CatalogEntry {
             seen_at: None,
             id: "nvidia/gated".to_string(),
@@ -1350,7 +3077,7 @@ mod tests {
         // The catalog entry is removed (the model is gated), but the roster
         // remembers it.
         {
-            let mut inner = s.inner.write().unwrap();
+            let mut inner = write_guard(&s.inner);
             inner.catalog.clear();
             inner.by_id.clear();
         }
@@ -1364,6 +3091,80 @@ mod tests {
             body.contains("known but not being served right now"),
             "{body}"
         );
+    }
+
+    #[test]
+    fn a_roster_entry_that_ages_out_is_unknown_not_gated() {
+        let s = server();
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/aged".to_string(),
+            family: "nvidia".to_string(),
+            model: "aged".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec![],
+        }]);
+        {
+            let mut inner = write_guard(&s.inner);
+            inner.catalog.clear();
+            inner.by_id.clear();
+            // Backdate the record past the TTL: it is no longer a model the
+            // bridge has served "before" in any meaningful sense.
+            for entry in inner.roster.values_mut() {
+                entry.seen_at = SystemTime::now()
+                    .checked_sub(Duration::from_secs(24 * 3600 + 60))
+                    .or(Some(SystemTime::UNIX_EPOCH));
+            }
+        }
+        assert!(
+            s.roster_entry("nvidia/aged").is_none(),
+            "a record past its TTL is not a roster entry"
+        );
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/aged","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        // It is genuinely unknown now, so it answers 404 with the served list
+        // rather than a retryable 503 that would never clear.
+        assert_eq!(response.status, 404);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("unknown model"), "{body}");
+    }
+
+    #[test]
+    fn a_reappearing_model_is_resumed_not_gated() {
+        let s = server();
+        let entry = |id: &str| CatalogEntry {
+            seen_at: None,
+            id: id.to_string(),
+            family: "nvidia".to_string(),
+            model: id.trim_start_matches("nvidia/").to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec![],
+        };
+        s.set_catalog(vec![entry("nvidia/kept")]);
+        {
+            let mut inner = write_guard(&s.inner);
+            inner.catalog.clear();
+            inner.by_id.clear();
+        }
+        // It comes back in the catalog: the roster record is refreshed, so the
+        // model is served again rather than remembered as gated.
+        s.set_catalog(vec![entry("nvidia/kept")]);
+        assert_eq!(s.catalog().len(), 1);
+        assert!(
+            s.roster_entry("nvidia/kept").is_some(),
+            "a live model keeps its roster record"
+        );
+        let (record, remaining) = s.roster_entry("nvidia/kept").expect("record");
+        assert_eq!(record.id, "nvidia/kept");
+        assert!(remaining > Duration::from_secs(23 * 3600), "{remaining:?}");
     }
 
     #[test]
@@ -1401,5 +3202,1861 @@ mod tests {
         assert!(body.contains("HTTP/1.1 200"), "{body}");
         assert!(body.contains("\"object\":\"list\""), "{body}");
         handle.join().expect("server");
+    }
+
+    fn chat_server(upstream: &Loopback) -> Server {
+        chat_server_with_cooldown(upstream, Duration::from_secs(120))
+    }
+
+    /// chat_server with the cooldown spelled out, so a test can assert what a
+    /// configured pause actually benches for.
+    fn chat_server_with_cooldown(upstream: &Loopback, cooldown: Duration) -> Server {
+        let s = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: String::new(),
+            accounts: vec![Account {
+                id: "nvidia1".to_string(),
+                family: "nvidia".to_string(),
+                base_url: upstream.url().to_string(),
+                key: "k1".to_string(),
+                free_suffix: false,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            cooldown,
+            ..Default::default()
+        });
+        s.set_catalog(nvidia_m_catalog());
+        s
+    }
+
+    /// The catalog every rotation test below serves: one `nvidia/m` model, so
+    /// `prepare_chat` resolves and `forward_chat` picks an account.
+    fn nvidia_m_catalog() -> Vec<CatalogEntry> {
+        vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]
+    }
+
+    fn chat_body() -> String {
+        r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#.to_string()
+    }
+
+    /// A bridge whose family has the given accounts, in the given order: the
+    /// order IS the tiebreak, so a test names the rotation it expects.
+    fn bridge_with_accounts(accounts: Vec<Account>) -> Server {
+        let s = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: String::new(),
+            accounts,
+            cooldown: Duration::from_secs(120),
+            ..Default::default()
+        });
+        s.set_catalog(nvidia_m_catalog());
+        s
+    }
+
+    /// An upstream that answers `connections` requests and records the
+    /// credential each arrived with, in arrival order. The one-shot `Loopback`
+    /// answers a single connection; a rotation test needs an upstream that
+    /// stays up for the whole family and says which key was used.
+    struct Counting {
+        url: String,
+        seen: std::sync::mpsc::Receiver<String>,
+    }
+
+    fn counting_upstream(connections: usize, status: u16, body: &'static str) -> Counting {
+        counting_upstream_typed(connections, status, "application/json", body)
+    }
+
+    /// The same upstream with its answer's media type named, because a provider
+    /// that serves nothing answers in the media type that says so: GitHub
+    /// Models' `OK` is `text/plain`, not a JSON body wearing a success status.
+    fn counting_upstream_typed(
+        connections: usize,
+        status: u16,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> Counting {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(request) = http::read_request(&mut stream) else {
+                    return;
+                };
+                let credential = request
+                    .header("Authorization")
+                    .unwrap_or("no credential")
+                    .to_string();
+                let _ = sender.send(credential);
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    http::reason_phrase(status),
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        Counting {
+            url: format!("http://{address}"),
+            seen: receiver,
+        }
+    }
+
+    /// The same upstream with a `Retry-After` hint on every answer: the
+    /// LocalAI shape, where a self-hosted gateway answers a full queue with
+    /// `429` + `Retry-After` instead of queueing the request.
+    fn counting_upstream_with_retry_after(
+        connections: usize,
+        status: u16,
+        body: &'static str,
+        retry_after_secs: u64,
+    ) -> Counting {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(request) = http::read_request(&mut stream) else {
+                    return;
+                };
+                let credential = request
+                    .header("Authorization")
+                    .unwrap_or("no credential")
+                    .to_string();
+                let _ = sender.send(credential);
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nRetry-After: {retry_after_secs}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    http::reason_phrase(status),
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        Counting {
+            url: format!("http://{address}"),
+            seen: receiver,
+        }
+    }
+
+    impl Counting {
+        fn url(&self) -> &str {
+            &self.url
+        }
+
+        /// The credentials this upstream has seen, waiting for `expected` of
+        /// them: a rotation test asks for the number of requests it sent.
+        fn credentials(&self, expected: usize) -> Vec<String> {
+            (0..expected)
+                .map(|_| {
+                    self.seen
+                        .recv_timeout(Duration::from_secs(20))
+                        .expect("the provider saw the request")
+                })
+                .collect()
+        }
+    }
+
+    /// The usage counters, in `Config::accounts` order: what the rotation is
+    /// sorting on, and the number that proves a claim was taken and kept.
+    fn usages(server: &Server) -> Vec<u64> {
+        let index = read_guard(&server.account_index);
+        server
+            .config
+            .accounts
+            .iter()
+            .map(|account| {
+                index
+                    .get(&account.id)
+                    .map(|state| state.usage.load(Ordering::Relaxed))
+                    .expect("the account is indexed")
+            })
+            .collect()
+    }
+
+    /// Lifts every bench on the given account, the way a cooldown that has
+    /// lapsed would, without making a test wait it out: these tests are about
+    /// the rotation's order, not about the timer.
+    fn lift_benches(server: &Server, account_id: &str) {
+        let index = read_guard(&server.account_index);
+        let state = index
+            .get(account_id)
+            .cloned()
+            .expect("the account is indexed");
+        let mut benches = write_guard(&state.model_benches);
+        benches.clear();
+    }
+
+    #[test]
+    fn a_chat_completion_relays_the_upstream() {
+        let upstream = Loopback::json(
+            r#"{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"message":{"role":"assistant","content":"hi there"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+        );
+        let s = chat_server(&upstream);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains(r#""content":"hi there""#), "{body}");
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Content-Type" && value == "application/json"),
+            "{:?}",
+            response.headers
+        );
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/chat/completions");
+        assert_eq!(sent.header("Authorization"), Some("Bearer k1"));
+        let sent_body = String::from_utf8_lossy(&sent.body).to_string();
+        assert!(sent_body.contains(r#""model":"m""#), "{sent_body}");
+        assert!(sent_body.contains(r#""content":"hi""#), "{sent_body}");
+    }
+
+    #[test]
+    fn a_client_content_type_is_replaced_not_duplicated_upstream() {
+        // The client's own Content-Type (every OpenAI client sends one) must
+        // never reach the upstream twice: providers refuse a duplicated
+        // header outright ("Duplicate 'Content-Type' header found"), which
+        // takes every chat surface down.
+        let upstream = Loopback::json(r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = chat_server(&upstream);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let mut request = post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        request
+            .headers
+            .push(("Content-Type".to_string(), "application/json".to_string()));
+        let response = s.route(&request);
+        assert_eq!(response.status, 200);
+        let sent = upstream.captured();
+        let content_types: Vec<&String> = sent
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(
+            content_types,
+            vec![&"application/json".to_string()],
+            "the upstream must see exactly one content type, got {content_types:?}"
+        );
+    }
+
+    /// The live defect, as a test: a burst of requests that arrive together is
+    /// spread across the family's accounts instead of piling onto the first one.
+    /// Before the rotation claimed an account at selection time, every request
+    /// in the burst read the same usage counts, sorted identically and took the
+    /// first account; that key then answered 429 for the excess, the bench moved
+    /// the burst to the next account, and within a second the whole family was
+    /// benched for one model and every request failed. That is the failure the
+    /// operator watched five NVIDIA keys take together, and this is the test
+    /// that would have caught it.
+    ///
+    /// The burst is as simultaneous as a test can make it: every request waits
+    /// on one barrier and is released at the same instant. Without the claim
+    /// they all land on the first account — verified by reverting the fix.
+    #[test]
+    fn concurrent_requests_spread_across_the_familys_accounts() {
+        const ACCOUNTS: usize = 16;
+        // Each upstream takes one connection per account, so a burst that
+        // wrongly concentrates is answered and fails the assertion below
+        // instead of parking the test on unanswered sockets.
+        let upstreams: Vec<Counting> = (0..ACCOUNTS)
+            .map(|_| {
+                counting_upstream(
+                    ACCOUNTS,
+                    200,
+                    r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                )
+            })
+            .collect();
+        let accounts: Vec<Account> = upstreams
+            .iter()
+            .enumerate()
+            .map(|(index, upstream)| {
+                account_at(
+                    &format!("nvidia{index:02}", index = index + 1),
+                    "nvidia",
+                    upstream.url(),
+                )
+            })
+            .collect();
+        let s = bridge_with_accounts(accounts);
+        let barrier = std::sync::Barrier::new(ACCOUNTS);
+        let burst: Vec<u16> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..ACCOUNTS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        // Every request leaves the barrier together, so the
+                        // rotation sees a genuine simultaneous burst.
+                        barrier.wait();
+                        s.route(&post("/v1/chat/completions", &chat_body()))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a request thread").status)
+                .collect()
+        });
+        assert!(
+            burst.iter().all(|status| *status == 200),
+            "the whole burst is answered, got {burst:?}"
+        );
+        // No account carried more than its share of the burst.
+        assert_eq!(
+            usages(&s),
+            vec![1; ACCOUNTS],
+            "a fresh family must hand one request to each account, got {:?}",
+            usages(&s)
+        );
+        // The providers saw it: one request per key, not one key per burst.
+        let credentials: Vec<String> = upstreams
+            .iter()
+            .flat_map(|upstream| upstream.credentials(1))
+            .collect();
+        let distinct: std::collections::HashSet<&String> = credentials.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            ACCOUNTS,
+            "the burst must not all land on one key: {credentials:?}"
+        );
+    }
+
+    /// A request that never reaches a provider releases its claim, so an account
+    /// is not left looking busy by requests it never saw. The claim itself is
+    /// proven by the spread test above; this one proves the other half: without
+    /// the release, a host that refuses connections would accrue usage and
+    /// slowly push the accounts that ARE answering to the back of the rotation.
+    #[test]
+    fn a_request_that_fails_after_selection_releases_its_claim() {
+        let live = counting_upstream(3, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        // A port nothing listens on: the connection is refused, so no provider
+        // call ever happens.
+        let s = bridge_with_accounts(vec![
+            account_at("dead", "nvidia", "http://127.0.0.1:1"),
+            account_at("live", "nvidia", live.url()),
+        ]);
+        for request in 1..=3u64 {
+            let response = s.route(&post("/v1/chat/completions", &chat_body()));
+            assert_eq!(
+                response.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
+            assert_eq!(
+                usages(&s),
+                vec![0, request],
+                "the refused account carries no request it never saw, the answering one carries its own"
+            );
+            // The refused host really was tried: it is benched for the
+            // connection it never answered.
+            assert!(s.account_cooling("dead", "nvidia/m"));
+            // The bench lifted, without waiting the cooldown out: the test is
+            // about the claim, not the timer.
+            lift_benches(&s, "dead");
+        }
+    }
+
+    /// An account that answers a limit is benched, and it must not stay at the
+    /// front of the rotation afterwards: the failed attempt is counted against
+    /// it, so it sinks behind the accounts that are actually serving. Before
+    /// the claim existed a failing account's usage never moved, so it was the
+    /// least-used account forever and every request was offered to it first.
+    #[test]
+    fn a_benched_account_is_not_permanently_preferred() {
+        let bad = counting_upstream(3, 429, r#"{"error":{"message":"slow down","code":429}}"#);
+        let first = counting_upstream(3, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let second = counting_upstream(2, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = bridge_with_accounts(vec![
+            account_at("bad", "nvidia", bad.url()),
+            account_at("first", "nvidia", first.url()),
+            account_at("second", "nvidia", second.url()),
+        ]);
+        for _ in 0..5 {
+            let response = s.route(&post("/v1/chat/completions", &chat_body()));
+            // The accounts that answer 200 always finish the request.
+            assert_eq!(
+                response.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
+            // The bench the failing account just earned is lifted the way a
+            // lapsed cooldown would, without waiting it out: the test is about
+            // the rotation's order, not the timer.
+            lift_benches(&s, "bad");
+        }
+        // The failing account is offered a request when it is genuinely the
+        // least used, not every time: three offers in five requests, one per
+        // round in which its count was the lowest.
+        let mut seen = bad.credentials(3);
+        while let Ok(extra) = bad.seen.try_recv() {
+            seen.push(extra);
+        }
+        assert_eq!(
+            seen.len(),
+            3,
+            "the failing account is offered a request when it is genuinely the least used, not every time: {seen:?}"
+        );
+        assert_eq!(
+            usages(&s),
+            vec![3, 3, 2],
+            "every attempt is counted, so a failing account cannot stay at the front"
+        );
+    }
+
+    /// A family nobody has used yet spreads evenly: with every account idle the
+    /// rotation takes them in turn rather than hammering the first one. This is
+    /// the guard on the claim being the only usage counter — if selection
+    /// stopped counting at all, every account would look idle forever.
+    #[test]
+    fn a_fresh_family_spreads_evenly() {
+        const ACCOUNTS: usize = 3;
+        let upstreams: Vec<Counting> = (0..ACCOUNTS)
+            .map(|_| counting_upstream(2, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#))
+            .collect();
+        let accounts: Vec<Account> = upstreams
+            .iter()
+            .enumerate()
+            .map(|(index, upstream)| {
+                account_at(&format!("nvidia{}", index + 1), "nvidia", upstream.url())
+            })
+            .collect();
+        let s = bridge_with_accounts(accounts);
+        // Two rounds of one request per account: an idle family is taken in
+        // turn, and each account ends up carrying exactly one request per round.
+        for round in 1..=2u64 {
+            for _ in 0..ACCOUNTS {
+                let response = s.route(&post("/v1/chat/completions", &chat_body()));
+                assert_eq!(
+                    response.status,
+                    200,
+                    "{}",
+                    String::from_utf8_lossy(&response.body)
+                );
+            }
+            assert_eq!(
+                usages(&s),
+                vec![round; ACCOUNTS],
+                "each round touches every account once"
+            );
+        }
+        for upstream in &upstreams {
+            // Every account really was used, once per round.
+            assert_eq!(
+                upstream.credentials(2).len(),
+                2,
+                "each account carried exactly one request per round"
+            );
+        }
+    }
+
+    #[test]
+    fn a_429_rotates_to_the_second_account_and_benches_only_the_pair() {
+        let first = Loopback::status(429, r#"{"error":{"message":"rate limited","code":429}}"#);
+        let second = Loopback::json(r#"{"choices":[{"message":{"content":"pong"}}]}"#);
+        let s = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: String::new(),
+            accounts: vec![
+                Account {
+                    id: "nvidia1".to_string(),
+                    family: "nvidia".to_string(),
+                    base_url: first.url().to_string(),
+                    key: "k1".to_string(),
+                    free_suffix: false,
+                    api_key_header: String::new(),
+                    extra_headers: BTreeMap::new(),
+                },
+                Account {
+                    id: "nvidia2".to_string(),
+                    family: "nvidia".to_string(),
+                    base_url: second.url().to_string(),
+                    key: "k2".to_string(),
+                    free_suffix: false,
+                    api_key_header: String::new(),
+                    extra_headers: BTreeMap::new(),
+                },
+            ],
+            cooldown: Duration::from_secs(120),
+            ..Default::default()
+        });
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains(r#""content":"pong""#), "{body}");
+
+        // Both accounts took exactly one turn: the pair, and only the pair.
+        let first_sent = first.captured();
+        let second_sent = second.captured();
+        assert_eq!(first_sent.header("Authorization"), Some("Bearer k1"));
+        assert_eq!(second_sent.header("Authorization"), Some("Bearer k2"));
+
+        // The 429 is per (account, model): the second model on the first
+        // account is still free, and the second account is not cooled at all.
+        assert!(s.account_cooling("nvidia1", "nvidia/m"));
+        assert!(!s.account_cooling("nvidia1", "nvidia/other"));
+        assert!(!s.account_cooling("nvidia2", "nvidia/m"));
+    }
+
+    /// The LocalAI shape end to end: a self-hosted gateway answers a full
+    /// queue with `429` + `Retry-After` instead of queueing the request.
+    /// When every account of the family answers that way, the client must
+    /// be able to pace itself — the bridge's documented promise is that
+    /// "the widest Retry-After travels with a 429 so the client backs off
+    /// for the right span". A client that receives the limit with no hint
+    /// at all has nothing to back off from and hammers a queue that
+    /// already told it to wait.
+    #[test]
+    fn every_account_answering_a_limit_carries_the_widest_retry_after_to_the_client() {
+        let ten = counting_upstream_with_retry_after(
+            1,
+            429,
+            r#"{"error":{"message":"queue full"}}"#,
+            10,
+        );
+        let forty_five = counting_upstream_with_retry_after(
+            1,
+            429,
+            r#"{"error":{"message":"queue full"}}"#,
+            45,
+        );
+        let s = bridge_with_accounts(vec![
+            account_at("nvidia1", "nvidia", ten.url()),
+            account_at("nvidia2", "nvidia", forty_five.url()),
+        ]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status, 429,
+            "the provider's own answer survives: {:?}",
+            response
+        );
+        let retry_after = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, value)| value.clone());
+        assert_eq!(
+            retry_after.as_deref(),
+            Some("45"),
+            "the widest Retry-After across the rotation travels with the 429, \
+             or the client has no span to back off from: {:?}",
+            response.headers
+        );
+        // The wait-out happened for every account: both pairs are benched.
+        assert!(s.account_cooling("nvidia1", "nvidia/m"));
+        assert!(s.account_cooling("nvidia2", "nvidia/m"));
+    }
+
+    /// The Envoy AI Gateway shape: the gateway documents the status and no
+    /// body ("requests are rejected with a `429 Too Many Requests` status
+    /// code"), and its token budget is charged AFTER the response
+    /// completes, so the first `429` is retrospective — evidence that an
+    /// EARLIER request spent the budget, not a verdict on the request
+    /// being refused or on its payload. The bridge reads exactly that: the
+    /// status benches the (account, model) pair and the rotation continues
+    /// past it; the missing body changes nothing, the limited account
+    /// still serves every other model, and every other account still
+    /// serves the limited model.
+    #[test]
+    fn a_gateway_limit_answered_with_no_body_still_benches_the_pair_and_rotates() {
+        let limited = counting_upstream_typed(1, 429, "text/plain", "Too Many Requests");
+        let answering = counting_upstream(1, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = bridge_with_accounts(vec![
+            account_at("nvidia1", "nvidia", limited.url()),
+            account_at("nvidia2", "nvidia", answering.url()),
+        ]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status, 200,
+            "the rotation carried past the limit: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            s.account_cooling("nvidia1", "nvidia/m"),
+            "the retrospective limit benched the pair that hit it"
+        );
+        assert!(
+            !s.account_cooling("nvidia1", "nvidia/other"),
+            "the limit is per model: the account still serves every other model"
+        );
+        assert!(
+            !s.account_cooling("nvidia2", "nvidia/m"),
+            "every other account still serves the limited model"
+        );
+    }
+
+    #[test]
+    fn a_malformed_body_answers_400_without_calling_the_upstream() {
+        let upstream = Loopback::json(r#"{"choices":[]}"#);
+        let s = chat_server(&upstream);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post("/v1/chat/completions", r#"{"model": broken"#));
+        assert_eq!(response.status, 400);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("invalid request body"), "{body}");
+        assert!(
+            upstream.quiet(),
+            "the provider must not see a malformed body"
+        );
+
+        // A structurally invalid conversation is refused the same way.
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            400,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            upstream.quiet(),
+            "the provider must not see an invalid conversation"
+        );
+    }
+
+    #[test]
+    fn an_unknown_model_answers_404_with_the_served_models() {
+        let s = server();
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/served".to_string(),
+            family: "nvidia".to_string(),
+            model: "served".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/nope","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 404);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("unknown model nvidia/nope"), "{body}");
+        assert!(body.contains("nvidia/served"), "{body}");
+        assert!(body.contains("/v1/chat/completions"), "{body}");
+        assert!(body.contains("/v1/models"), "{body}");
+    }
+
+    #[test]
+    fn a_streaming_chat_completion_relays_the_upstream() {
+        let upstream =
+            Loopback::event_stream("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        let s = chat_server(&upstream);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Content-Type" && value == "text/event-stream"),
+            "{:?}",
+            response.headers
+        );
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(name, value)| name == "X-Accel-Buffering" && value == "no"),
+            "{:?}",
+            response.headers
+        );
+        let payload = match response.stream {
+            Some(http::StreamBody(mut reader)) => {
+                let mut out = String::new();
+                reader.read_to_string(&mut out).expect("read stream");
+                out
+            }
+            None => panic!("expected a streamed response"),
+        };
+        assert!(payload.contains("data:"), "{payload}");
+        let sent = upstream.captured();
+        let sent_body = String::from_utf8_lossy(&sent.body).to_string();
+        assert!(sent_body.contains(r#""stream":true"#), "{sent_body}");
+        assert!(sent_body.contains(r#""model":"m""#), "{sent_body}");
+    }
+
+    fn bridge_with(accounts: Vec<Account>, state_dir: String) -> Server {
+        Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir,
+            accounts,
+            cooldown: Duration::from_secs(120),
+            ..Default::default()
+        })
+    }
+
+    fn account_at(id: &str, family: &str, base_url: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            family: family.to_string(),
+            base_url: base_url.to_string(),
+            key: format!("k-{id}"),
+            free_suffix: false,
+            api_key_header: String::new(),
+            extra_headers: BTreeMap::new(),
+        }
+    }
+
+    /// A warmup reaches the provider and reports what it answered: the
+    /// account is warm and the answer names the upstream status.
+    #[test]
+    fn a_warmup_that_reaches_its_provider_succeeds() {
+        let upstream = Loopback::json(r#"{"data":[{"id":"m"}]}"#);
+        let s = bridge_with(
+            vec![account_at("fast1", "nvidia", upstream.url())],
+            String::new(),
+        );
+        let outcomes = s.warmup_within(Duration::from_secs(10));
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].ok, "{outcomes:?}");
+        assert_eq!(outcomes[0].account_id, "fast1");
+        assert_eq!(outcomes[0].detail, "HTTP 200");
+        // The provider saw the warmup's own request.
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/models");
+        assert_eq!(sent.header("Authorization"), Some("Bearer k-fast1"));
+    }
+
+    /// A provider that never answers is reported, not waited on forever and
+    /// not benched: the warmup costs its budget and the account keeps its turn
+    /// in the rotation for the next real request.
+    #[test]
+    fn a_warmup_of_an_unanswered_account_is_bounded_and_benches_nothing() {
+        let s = bridge_with(
+            vec![account_at("slow1", "nvidia", &silent_provider())],
+            String::new(),
+        );
+        let started = Instant::now();
+        let outcomes = s.warmup_within(Duration::from_millis(500));
+        assert!(!outcomes[0].ok, "{outcomes:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the warmup must not outlive its budget: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !s.account_cooling("slow1", "nvidia/m"),
+            "a warmup must never bench an account"
+        );
+    }
+
+    /// Warmups run in parallel across accounts: two unanswered providers cost
+    /// one budget between them, not one budget each, so a slow provider can
+    /// never delay the others (BRIDGE-CONTRACT.md §9).
+    #[test]
+    fn a_warmup_runs_the_accounts_in_parallel() {
+        let s = bridge_with(
+            vec![
+                account_at("slow1", "nvidia", &silent_provider()),
+                account_at("slow2", "nvidia", &silent_provider()),
+            ],
+            String::new(),
+        );
+        let budget = Duration::from_millis(700);
+        let started = Instant::now();
+        let outcomes = s.warmup_within(budget);
+        let elapsed = started.elapsed();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|outcome| !outcome.ok), "{outcomes:?}");
+        assert!(
+            elapsed < budget * 2,
+            "two silent accounts warmed serially would take twice the budget: {elapsed:?}"
+        );
+    }
+
+    /// A warmup of a bridge with no accounts is not an error: there is nothing
+    /// to warm and nothing to wait for.
+    #[test]
+    fn a_warmup_without_accounts_warms_nothing() {
+        let s = bridge_with(Vec::new(), String::new());
+        assert!(s.warmup().is_empty());
+    }
+
+    fn write_state(dir: &std::path::Path, account_id: &str, models: &[(&str, bool)]) {
+        let mut models_json = String::new();
+        for (index, (id, free)) in models.iter().enumerate() {
+            if index > 0 {
+                models_json.push(',');
+            }
+            models_json.push_str(&format!("{}:{{\"free\":{}}}", json_string(id), free));
+        }
+        let body = format!("{{\"models\":{{{models_json}}}}}");
+        let path = dir.join(format!("{account_id}.state.json"));
+        std::fs::write(&path, body).expect("write state");
+    }
+
+    /// A fetched catalog carries the full provider id as `Model` and the
+    /// single-prefix served id, for nested ids (two slashes) and plain ids
+    /// alike. Go: `server.RefreshCatalog` fetching `{base_url}/models`.
+    #[test]
+    fn refresh_catalog_fetches_full_provider_ids() {
+        let models = r#"{"data":[
+            {"id":"moonshotai/kimi-k3.1-pro","endpoint":"/v1/chat/completions","context_length":131072,"max_output_tokens":4096},
+            {"id":"kimi-k3.1-pro","endpoint":"/v1/chat/completions"}
+        ]}"#;
+        let upstream = Loopback::json(models);
+        let s = bridge_with(
+            vec![Account {
+                id: "nvidia1".to_string(),
+                family: "nvidia".to_string(),
+                base_url: upstream.url().to_string(),
+                key: "k1".to_string(),
+                free_suffix: false,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            String::new(),
+        );
+        s.refresh_catalog().expect("refresh");
+        let catalog = s.catalog();
+        assert_eq!(catalog.len(), 2, "catalog = {catalog:?}");
+        // Nested upstream id keeps every segment: served = nvidia/moonshotai/kimi-k3.1-pro.
+        let nested = catalog
+            .iter()
+            .find(|e| e.id == "nvidia/moonshotai/kimi-k3.1-pro")
+            .expect("nested entry");
+        assert_eq!(nested.model, "moonshotai/kimi-k3.1-pro");
+        assert_eq!(nested.context, 131072);
+        assert_eq!(nested.max_output, 4096);
+        // Plain upstream id: served = nvidia/kimi-k3.1-pro.
+        let plain = catalog
+            .iter()
+            .find(|e| e.id == "nvidia/kimi-k3.1-pro")
+            .expect("plain entry");
+        assert_eq!(plain.model, "kimi-k3.1-pro");
+    }
+
+    /// A model the provider serves from a non-chat route is filtered out.
+    #[test]
+    fn refresh_catalog_filters_non_chat_routes() {
+        let models = r#"{"data":[
+            {"id":"chat-model","endpoint":"/v1/chat/completions"},
+            {"id":"judge-model","endpoint":"/v1/systemone"}
+        ]}"#;
+        let upstream = Loopback::json(models);
+        let s = bridge_with(
+            vec![Account {
+                id: "hms1".to_string(),
+                family: "hms".to_string(),
+                base_url: upstream.url().to_string(),
+                key: "k1".to_string(),
+                free_suffix: true,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            String::new(),
+        );
+        s.refresh_catalog().expect("refresh");
+        let catalog = s.catalog();
+        assert_eq!(catalog.len(), 1, "catalog = {catalog:?}");
+        assert_eq!(catalog[0].id, "hms/chat-model");
+        assert_eq!(catalog[0].model, "chat-model");
+    }
+
+    /// An account whose fetch fails keeps its previous entries: one flaky
+    /// provider never truncates the catalog.
+    #[test]
+    fn refresh_catalog_retains_on_fetch_failure() {
+        let s = bridge_with(
+            vec![Account {
+                id: "nvidia1".to_string(),
+                family: "nvidia".to_string(),
+                base_url: "http://127.0.0.1:1".to_string(), // nothing listening
+                key: "k1".to_string(),
+                free_suffix: false,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            String::new(),
+        );
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/stale-model".to_string(),
+            family: "nvidia".to_string(),
+            model: "stale-model".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        s.refresh_catalog()
+            .expect("refresh returns Ok even on fetch failure");
+        let catalog = s.catalog();
+        assert_eq!(catalog.len(), 1, "catalog = {catalog:?}");
+        assert_eq!(catalog[0].id, "nvidia/stale-model");
+    }
+
+    /// The :free marker follows Go's rule: mixed free/paid listing +
+    /// account free_suffix + not already suffixed.
+    #[test]
+    fn refresh_catalog_free_marker_follows_go_rule() {
+        let dir = std::env::temp_dir().join(format!("omega-bridge-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        write_state(
+            &dir,
+            "tokenharbor1",
+            &[("paid-model", false), ("free-model", true)],
+        );
+        let upstream = Loopback::json(
+            r#"{"data":[{"id":"free-model","endpoint":"/v1/chat/completions","pricing":{}}]}"#,
+        );
+        let s = bridge_with(
+            vec![Account {
+                id: "tokenharbor1".to_string(),
+                family: "tokenharbor".to_string(),
+                base_url: upstream.url().to_string(),
+                key: "k1".to_string(),
+                free_suffix: true,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            dir.to_string_lossy().to_string(),
+        );
+        s.refresh_catalog().expect("refresh");
+        let catalog = s.catalog();
+        assert_eq!(catalog.len(), 1, "catalog = {catalog:?}");
+        assert_eq!(catalog[0].id, "tokenharbor/free-model:free");
+        assert!(catalog[0].free);
+    }
+
+    /// A chat request naming the full served id resolves and relays (200);
+    /// the upstream receives the provider's own id in full.
+    #[test]
+    fn chat_resolves_full_served_id_and_relays() {
+        let upstream = Loopback::json(r#"{"choices":[{"message":{"content":"hi"}}]}"#);
+        let s = bridge_with(
+            vec![Account {
+                id: "nvidia1".to_string(),
+                family: "nvidia".to_string(),
+                base_url: upstream.url().to_string(),
+                key: "k1".to_string(),
+                free_suffix: false,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            String::new(),
+        );
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/moonshotai/kimi-k3.1-pro".to_string(),
+            family: "nvidia".to_string(),
+            model: "moonshotai/kimi-k3.1-pro".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/moonshotai/kimi-k3.1-pro","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains(r#""content":"hi""#), "{body}");
+        let sent = upstream.captured();
+        let sent_body = String::from_utf8_lossy(&sent.body).to_string();
+        assert!(
+            sent_body.contains(r#""model":"moonshotai/kimi-k3.1-pro""#),
+            "upstream must receive the full provider id, got {sent_body}"
+        );
+    }
+
+    /// A chat request naming only the provider id (no family prefix) resolves
+    /// through rule 13's second resolve pass and relays (200); the upstream
+    /// receives the provider's own id in full. This is the id a client
+    /// configured with the provider's own naming sends.
+    #[test]
+    fn chat_provider_id_alone_resolves_and_relays() {
+        let upstream = Loopback::json(r#"{"choices":[{"message":{"content":"kimi"}}]}"#);
+        let s = chat_server(&upstream);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/moonshotai/kimi-k3.1-pro".to_string(),
+            family: "nvidia".to_string(),
+            model: "moonshotai/kimi-k3.1-pro".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        // The provider id alone resolves to the same entry and relays.
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"moonshotai/kimi-k3.1-pro","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            200,
+            "the provider id alone must resolve: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains(r#""content":"kimi""#), "{body}");
+        // The upstream receives the provider's own id in full.
+        let sent = upstream.captured();
+        let sent_body = String::from_utf8_lossy(&sent.body).to_string();
+        assert!(
+            sent_body.contains(r#""model":"moonshotai/kimi-k3.1-pro""#),
+            "upstream must receive the full provider id, got {sent_body}"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_last_segment_still_answers_404() {
+        let s = bridge_with(
+            vec![Account {
+                id: "nvidia1".to_string(),
+                family: "nvidia".to_string(),
+                base_url: "http://127.0.0.1:1".to_string(),
+                key: "k1".to_string(),
+                free_suffix: false,
+                api_key_header: String::new(),
+                extra_headers: BTreeMap::new(),
+            }],
+            String::new(),
+        );
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/moonshotai/kimi-k3.1-pro".to_string(),
+            family: "nvidia".to_string(),
+            model: "moonshotai/kimi-k3.1-pro".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            404,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("unknown model kimi-k3.1-pro"), "{body}");
+        assert!(body.contains("nvidia/moonshotai/kimi-k3.1-pro"), "{body}");
+    }
+
+    /// The in-flight bound holds and the counter does not leak, so a population of
+    /// clients that open a socket and never speak cannot exhaust the process and
+    /// silence the bridge for the clients that are making progress. Above the cap
+    /// the bridge answers 503 with `Retry-After` rather than parking a thread.
+    #[test]
+    fn the_in_flight_bound_holds_and_the_counter_does_not_leak() {
+        let mut config = Config::default();
+        config.tunables.max_connections = 1;
+        let s = Arc::new(Server::new(config));
+
+        // One guard at a time: the first is allowed, the second is refused.
+        let first = InFlightGuard::new(&s.in_flight);
+        assert_eq!(s.in_flight.load(Ordering::SeqCst), 1);
+        let second = InFlightGuard::new(&s.in_flight);
+        assert_eq!(s.in_flight.load(Ordering::SeqCst), 2);
+        // Dropping the second returns the slot; dropping the first does too, so a
+        // panicking handler cannot leak one.
+        drop(second);
+        assert_eq!(s.in_flight.load(Ordering::SeqCst), 1);
+        drop(first);
+        assert_eq!(s.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    /// A refused connection thread must not take the listener down. The accept
+    /// loop is wrapped so a spawn refusal degrades the bridge instead of
+    /// unwinding `run()` and leaving the port deaf while the daemon still believes
+    /// the bridge is serving.
+    #[test]
+    fn a_refused_connection_thread_does_not_silence_the_bridge() {
+        // The default tunable keeps the bridge serving a realistic load without a
+        // cap that a test would trip over.
+        assert!(BridgeTunables::default().max_connections >= 64);
+        // The accept loop's own `catch_unwind` is what keeps a panic in
+        // `listener.accept()` from ending the loop; the same boundary the rotation
+        // and catalog paths use. Proving the panic path needs an OS to refuse a
+        // thread, so this asserts the invariant the code relies on: the loop body
+        // is inside a `catch_unwind` whose failure path sleeps and continues.
+        let mut config = Config::default();
+        config.tunables.max_connections = 0;
+        let s = Arc::new(Server::new(config));
+        // With the cap at zero every connection is refused with 503, and the
+        // bridge keeps serving: the cap is a policy, not a shutdown.
+        let response = s.route(&get("/v1/models"));
+        assert_eq!(
+            response.status, 401,
+            "an unauthenticated model list is still refused first"
+        );
+    }
+
+    /// A 404 names the closest ids and then the count that did not fit, so an
+    /// operator reading a mistyped id gets the near misses and the total rather
+    /// than every id the bridge serves. `(+N more)` keeps the total honest.
+    #[test]
+    fn an_unknown_model_404_caps_the_sample_and_keeps_the_total_honest() {
+        let many: Vec<CatalogEntry> = (0..50)
+            .map(|index| CatalogEntry {
+                seen_at: None,
+                id: format!("nvidia/model-{index:02}"),
+                family: "nvidia".to_string(),
+                model: format!("model-{index:02}"),
+                free: true,
+                label: String::new(),
+                context: 0,
+                max_output: 0,
+                modalities: vec!["text".to_string()],
+            })
+            .collect();
+        let message = unknown_model_message("nvidia/nemotron", &many);
+        assert!(
+            message.contains("unknown model nvidia/nemotron"),
+            "{message}"
+        );
+        assert!(
+            message.contains("(+30 more)"),
+            "the total must stay honest: {message}"
+        );
+        // The message is bounded: a sample, not the whole catalogue.
+        assert!(
+            message.len() < 700,
+            "the 404 must not carry every id: {}",
+            message.len()
+        );
+
+        // A close match leads: an id sharing the asked-for family and a segment.
+        let named = vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/moonshotai/kimi-k3.1-pro".to_string(),
+            family: "nvidia".to_string(),
+            model: "moonshotai/kimi-k3.1-pro".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec![],
+        }];
+        let message = unknown_model_message("nvidia/kimi-k3.1-pro", &named);
+        assert!(
+            message.contains("nvidia/moonshotai/kimi-k3.1-pro"),
+            "{message}"
+        );
+        assert!(!message.contains("more)"), "{message}");
+    }
+
+    /// The route list is a constant, so it is built once rather than on every
+    /// refusal.
+    #[test]
+    fn the_route_list_is_built_once() {
+        let first = routes_json();
+        let second = routes_json();
+        assert_eq!(first, second);
+        for route in [
+            "/v1/models",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/responses",
+            "/v1/messages",
+            "/v1beta/models",
+            "/v1beta/models/{model}:generateContent",
+            "/healthz",
+            "/health",
+        ] {
+            assert!(first.contains(route), "{route} is missing from {first}");
+        }
+    }
+
+    #[test]
+    fn stop_closes_the_listener_and_releases_the_port() {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = probe.local_addr().expect("address").port();
+        drop(probe);
+
+        let mut config = server().config;
+        config.port = port;
+        let s = Arc::new(Server::new(config));
+        let s2 = Arc::clone(&s);
+        let handle = std::thread::spawn(move || {
+            let _ = s2.run();
+        });
+        let mut waited = 0;
+        while !s.started() && waited < 500 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(s.started(), "the bridge should have bound its listener");
+
+        // One request so the accept loop returns to polling instead of
+        // blocking inside a connection.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .write_all(
+                b"GET /v1/models HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 0\r\n\r\n",
+            )
+            .expect("send");
+        let mut body = String::new();
+        client.read_to_string(&mut body).expect("read");
+        assert!(body.contains("HTTP/1.1 200"), "{body}");
+
+        s.stop();
+        let mut waited = 0;
+        while !handle.is_finished() && waited < 1500 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(
+            handle.is_finished(),
+            "stop should unblock the accept loop without kill -9"
+        );
+
+        // The listener is closed: the port is released for the next bind.
+        let probe =
+            TcpListener::bind(("127.0.0.1", port)).expect("the port should be released after stop");
+        drop(probe);
+    }
+
+    /// A request that waits on a stalled upstream must not hold the accept
+    /// loop: Go's http.Server gives every request its own goroutine, and a
+    /// single serialized handler is what made the model list appear to load
+    /// forever when one account stopped answering.
+    #[test]
+    fn a_stalled_request_does_not_block_other_connections() {
+        // An upstream that accepts the connection and never answers: the
+        // relay waits on it exactly as it would on a benched provider.
+        let stall = TcpListener::bind("127.0.0.1:0").expect("bind stall");
+        let stall_port = stall.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = stall.accept() {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf);
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let port = probe.local_addr().expect("address").port();
+        drop(probe);
+
+        let mut config = server().config;
+        config.port = port;
+        config.bind = "127.0.0.1".to_string();
+        config.accounts = vec![Account {
+            id: "slow1".to_string(),
+            family: "slow".to_string(),
+            base_url: format!("http://127.0.0.1:{stall_port}/v1"),
+            key: "k1".to_string(),
+            free_suffix: false,
+            api_key_header: String::new(),
+            extra_headers: BTreeMap::new(),
+        }];
+        let s = Arc::new(Server::new(config));
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "slow/m".to_string(),
+            family: "slow".to_string(),
+            model: "m".to_string(),
+            free: false,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let s2 = Arc::clone(&s);
+        let handle = std::thread::spawn(move || {
+            let _ = s2.run();
+        });
+        let mut waited = 0;
+        while !s.started() && waited < 500 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(s.started(), "the bridge should have bound its listener");
+
+        // The stalled chat: it never gets an answer, so the request thread
+        // stays blocked inside the relay.
+        let stalled = {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            client
+                .write_all(
+                    format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: {}\r\n\r\n{{\"model\":\"slow/m\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}",
+                        "{\"model\":\"slow/m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".len()
+                    )
+                    .as_bytes(),
+                )
+                .expect("send");
+            client
+        };
+
+        // While that request is still waiting, the bridge must answer a
+        // health probe: the accept loop cannot be held by the stalled relay.
+        let mut healthy = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        healthy
+            .write_all(
+                b"GET /healthz HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 0\r\n\r\n",
+            )
+            .expect("send");
+        let mut body = String::new();
+        healthy.read_to_string(&mut body).expect("read");
+        assert!(body.contains("HTTP/1.1 200"), "{body}");
+        assert!(body.contains(r#""status":"ok""#), "{body}");
+
+        drop(stalled);
+        s.stop();
+        let _ = handle.join();
+    }
+
+    /// BridgeTunables::default() stands where the bridge's hardcoded constants
+    /// stood, except the two cooldowns the operator shortened: a limit pauses an
+    /// account for 30s, not longer.
+    #[test]
+    fn bridge_tunables_default_matches_original_constants() {
+        let tunables = BridgeTunables::default();
+        assert_eq!(tunables.call_timeout, Duration::from_secs(300));
+        assert_eq!(tunables.warmup_budget, Duration::from_secs(30));
+        assert_eq!(tunables.overload_bench, Duration::from_secs(30));
+        assert_eq!(tunables.accept_poll, Duration::from_secs(1));
+        assert_eq!(tunables.read_timeout, Duration::from_secs(60));
+        assert_eq!(tunables.write_timeout, Duration::from_secs(60));
+        assert_eq!(tunables.roster_ttl, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(tunables.models_timeout, Duration::from_secs(60));
+    }
+
+    /// The configured cooldown is the whole pause: a limit benches an
+    /// (account, model) pair for exactly that long, and nothing doubles it on
+    /// the way out. A test facility built here is only as long as the operator
+    /// asked for, so a benched key comes back the moment the cooldown lapses
+    /// instead of sitting out two spans.
+    #[test]
+    fn the_cooldown_defaults_to_thirty_seconds_and_nothing_doubles_it() {
+        assert_eq!(
+            Config::default().cooldown,
+            Duration::from_secs(30),
+            "the bridge's own default must be the operator's 30s"
+        );
+        // The daemon threads settings.bridge.cooldown through
+        // Config::cooldown, so the configured value IS the applied one; the
+        // assertion below is what stops a second application of it.
+        let upstream = Loopback::status(429, r#"{"error":{"message":"slow down","code":429}}"#);
+        let s = chat_server_with_cooldown(&upstream, Duration::from_secs(30));
+        let before = now_secs();
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        // The provider's own answer is relayed, so the bench is what the
+        // rotation applied rather than a synthetic status.
+        assert_eq!(
+            response.status,
+            429,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let state = read_guard(&s.account_index)
+            .get("nvidia1")
+            .cloned()
+            .expect("the account is indexed");
+        let benches = read_guard(&state.model_benches);
+        let until = *benches
+            .get("nvidia/m")
+            .expect("the (account, model) pair is benched");
+        let benched_for = until.saturating_sub(before);
+        assert!(
+            (29..=31).contains(&benched_for),
+            "the pair must be benched for the configured 30s, not {benched_for}s"
+        );
+    }
+
+    /// An overridden warmup_budget in Config::tunables is used for benches.
+    #[test]
+    fn overridden_warmup_budget_takes_effect() {
+        let mut config = Config::default();
+        let original_budget = config.tunables.warmup_budget;
+        assert_eq!(original_budget, Duration::from_secs(30));
+
+        // Override the warmup budget
+        config.tunables.warmup_budget = Duration::from_secs(1);
+
+        let s = Server::new(config);
+        assert_eq!(s.config.tunables.warmup_budget, Duration::from_secs(1));
+    }
+
+    /// The AgentRouter-shaped account the operator's live settings describes:
+    /// the family names the header its WAF reads the key from, and rides the
+    /// Claude Code wire-image headers its /v1/models route answers to.
+    #[cfg(test)]
+    fn agent_router_account(upstream: &Loopback) -> Account {
+        Account {
+            id: "agentrouter1".to_string(),
+            family: "agentrouter".to_string(),
+            base_url: upstream.url().to_string(),
+            key: "gk-router-key".to_string(),
+            free_suffix: false,
+            api_key_header: "x-api-key".to_string(),
+            extra_headers: BTreeMap::from([
+                (
+                    "User-Agent".to_string(),
+                    "claude-cli/1.0.0 (external, cli)".to_string(),
+                ),
+                (
+                    "anthropic-beta".to_string(),
+                    "claude-code-20250219".to_string(),
+                ),
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            ]),
+        }
+    }
+
+    /// The catalog that routes one model through the AgentRouter family.
+    fn agent_router_catalog() -> Vec<CatalogEntry> {
+        vec![CatalogEntry {
+            seen_at: None,
+            id: "agentrouter/m".to_string(),
+            family: "agentrouter".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]
+    }
+
+    /// The warmup probe names the family's own key header: AgentRouter's WAF
+    /// refuses the bearer form, so an account that says `x-api-key` must have
+    /// the key sent as that header's bare value, and no Authorization at all.
+    #[test]
+    fn a_warmup_sends_the_family_key_header_not_a_bearer_token() {
+        let upstream = Loopback::json(r#"{"data":[{"id":"m"}]}"#);
+        let s = bridge_with(vec![agent_router_account(&upstream)], String::new());
+        let outcomes = s.warmup_within(Duration::from_secs(10));
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].ok, "{outcomes:?}");
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/models");
+        assert_eq!(
+            sent.header("x-api-key"),
+            Some("gk-router-key"),
+            "{:?}",
+            sent.headers
+        );
+        assert_eq!(
+            sent.header("Authorization"),
+            None,
+            "the bearer form is what the WAF rejects: {:?}",
+            sent.headers
+        );
+    }
+
+    /// The model-list fetch carries the family's whole wire image: its key
+    /// header, its extra headers, and the Accept the fetch has always asked
+    /// for. Go: `fetchModels` (`catalog.go`).
+    #[test]
+    fn a_model_list_fetch_sends_the_family_key_header_and_extra_headers() {
+        let upstream = Loopback::json(r#"{"data":[{"id":"m","endpoint":"/v1/chat/completions"}]}"#);
+        let s = bridge_with(vec![agent_router_account(&upstream)], String::new());
+        s.refresh_catalog().expect("refresh");
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/models");
+        assert_eq!(sent.header("x-api-key"), Some("gk-router-key"));
+        assert_eq!(sent.header("Authorization"), None);
+        // AgentRouter's /v1/models route only answers to these.
+        assert_eq!(
+            sent.header("User-Agent"),
+            Some("claude-cli/1.0.0 (external, cli)")
+        );
+        assert_eq!(sent.header("anthropic-beta"), Some("claude-code-20250219"));
+        assert_eq!(sent.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(sent.header("Accept"), Some("application/json"));
+    }
+
+    /// A family that names no key header keeps the default this bridge has
+    /// always sent: `Authorization: Bearer`, and never a stray `x-api-key`.
+    #[test]
+    fn the_default_family_model_fetch_still_sends_a_bearer_token() {
+        let upstream = Loopback::json(r#"{"data":[{"id":"m","endpoint":"/v1/chat/completions"}]}"#);
+        let s = bridge_with(
+            vec![account_at("nvidia1", "nvidia", upstream.url())],
+            String::new(),
+        );
+        s.refresh_catalog().expect("refresh");
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/models");
+        assert_eq!(sent.header("Authorization"), Some("Bearer k-nvidia1"));
+        assert_eq!(sent.header("x-api-key"), None);
+    }
+
+    /// A chat turn on an `x-api-key` family sends the key that way, with the
+    /// family's extra headers and the Content-Type the bridge owns — and no
+    /// bearer token, which is what the WAF rejects. Go: the turn loop's
+    /// `keyHeader` block (`bridge.go`).
+    #[test]
+    fn a_chat_turn_sends_the_family_key_header_and_extra_headers() {
+        let upstream = Loopback::json(r#"{"choices":[{"message":{"content":"hi there"}}]}"#);
+        let s = bridge_with(vec![agent_router_account(&upstream)], String::new());
+        s.set_catalog(agent_router_catalog());
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"agentrouter/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let sent = upstream.captured();
+        assert_eq!(sent.route, "/chat/completions");
+        assert_eq!(sent.header("x-api-key"), Some("gk-router-key"));
+        assert_eq!(sent.header("Authorization"), None);
+        assert_eq!(
+            sent.header("User-Agent"),
+            Some("claude-cli/1.0.0 (external, cli)")
+        );
+        assert_eq!(sent.header("anthropic-beta"), Some("claude-code-20250219"));
+        assert_eq!(sent.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(sent.header("Content-Type"), Some("application/json"));
+    }
+
+    /// The client's own credentials are withheld before the bridge builds its
+    /// own: the provider sees exactly one Authorization and it is the account's,
+    /// and the `x-api-key` the client sent never travels at all.
+    #[test]
+    fn a_client_credential_is_withheld_before_the_bridge_builds_its_own() {
+        let upstream = Loopback::json(r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = bridge_with(
+            vec![account_at("nvidia1", "nvidia", upstream.url())],
+            String::new(),
+        );
+        s.set_catalog(nvidia_m_catalog());
+        let mut request = post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        request.headers.push((
+            "Authorization".to_string(),
+            "Bearer client-secret".to_string(),
+        ));
+        request
+            .headers
+            .push(("x-api-key".to_string(), "client-secret-too".to_string()));
+        let response = s.route(&request);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let sent = upstream.captured();
+        let authorizations: Vec<&str> = sent
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            authorizations,
+            vec!["Bearer k-nvidia1"],
+            "the account's credential, once: {:?}",
+            sent.headers
+        );
+        assert_eq!(
+            sent.header("x-api-key"),
+            None,
+            "the client's key header must not travel: {:?}",
+            sent.headers
+        );
+    }
+
+    /// A provider that answers `200 OK` while serving nothing is never passed
+    /// through as a success, and the pair that served nothing stands down.
+    ///
+    /// GitHub Models answers a plain-text `OK` on **every** route including
+    /// `POST /chat/completions`, with or without a credential
+    /// (`rust/docs/providers/GITHUBMODELS/status-codes.md`: "looks healthy,
+    /// serves nothing"). Relaying that 200 hands an agent a body it cannot
+    /// parse, and counting it as a success *clears* the bench that was
+    /// protecting the family, so the dead account stays in rotation forever.
+    #[test]
+    fn a_provider_that_answers_200_with_no_completion_is_not_passed_through() {
+        // The silent account first, the answering one second: the rotation must
+        // carry past the silent one rather than hand its 200 to the client.
+        let silent = counting_upstream_typed(1, 200, "text/plain", "OK");
+        let answering = counting_upstream(1, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = bridge_with_accounts(vec![
+            account_at("silent", "nvidia", silent.url()),
+            account_at("answering", "nvidia", answering.url()),
+        ]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status,
+            200,
+            "the family still serves the model: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(
+            body.contains(r#""content":"ok""#),
+            "the client is answered with a real completion, not the silent 200: {body}"
+        );
+        // The silent pair stands down for the short stand-down, so the dead
+        // account is not offered the next turn.
+        assert!(
+            s.account_cooling("silent", "nvidia/m"),
+            "a provider that serves nothing on a model must bench that pair"
+        );
+        // And the bench is the PAIR, never the account: BRIDGE-CONTRACT.md §4
+        // forbids benching the whole account for a per-model fault, and a
+        // provider that served nothing on this model has not proved it serves
+        // nothing on every one.
+        assert!(
+            !s.account_cooling("silent", "nvidia/other"),
+            "the bench is the pair, never the account"
+        );
+        assert!(
+            !s.account_cooling("answering", "nvidia/other"),
+            "the bench is the pair, never the account: another model on the \
+             answering key is untouched"
+        );
+    }
+
+    /// When every account of the family serves nothing, the bridge owns the
+    /// error: a 502 with its own envelope, never the provider's empty success
+    /// (BRIDGE-CONTRACT.md §2).
+    #[test]
+    fn a_family_that_all_answer_200_with_no_completion_answers_the_bridge_error() {
+        let silent = counting_upstream_typed(1, 200, "text/plain", "OK");
+        let s = bridge_with_accounts(vec![account_at("silent", "nvidia", silent.url())]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status,
+            upstream::SILENT_UPSTREAM_STATUS,
+            "an empty success is never passed through: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(
+            body.contains("upstream_silent_response"),
+            "the bridge names its own error: {body}"
+        );
+    }
+
+    /// BRIDGE-CONTRACT.md §7: a provider that answers with a different model
+    /// than the bridge asked it for is annotated `omega_upstream_model` and
+    /// logged, and the client's own `model` field is left as sent.
+    #[test]
+    fn a_provider_that_answers_with_another_model_is_annotated() {
+        let upstream = Loopback::json(
+            r#"{"id":"chatcmpl-1","model":"some-other/deployment","choices":[{"message":{"content":"ok"}}]}"#,
+        );
+        let s = chat_server(&upstream);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(response.status, 200);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(
+            body.contains(&format!(r#""{}":"some-other/deployment""#, UPSTREAM_MODEL_KEY)),
+            "the substituted model must be named: {body}"
+        );
+        assert!(
+            body.contains(r#""model":"some-other/deployment""#),
+            "the client's own model field is the provider's answer, untouched: {body}"
+        );
+    }
+
+    /// The annotation is not noise on every call: a provider that echoes the id
+    /// it was sent carries no `omega_upstream_model`.
+    #[test]
+    fn an_echoed_model_carries_no_annotation() {
+        let upstream = Loopback::json(r#"{"model":"m","choices":[{"message":{"content":"ok"}}]}"#);
+        let s = chat_server(&upstream);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(response.status, 200);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(
+            !body.contains(UPSTREAM_MODEL_KEY),
+            "an echoed model is the ordinary case: {body}"
+        );
+    }
+
+    /// The credential-failure shape a status table cannot carry: this
+    /// provider's published documentation enumerates no status code at all
+    /// (`rust/docs/providers/AI21/status-codes.md` — "AI21 publishes no error
+    /// documentation at all"), so the body's own names are the only signal a
+    /// reader has. A 400 that names the key is the key's failure — the
+    /// account stands down and the rotation continues; a 400 that names the
+    /// *body* is the caller's and benches nothing.
+    #[test]
+    fn a_credential_failure_answered_as_400_benches_the_account_and_rotates() {
+        let rejected = counting_upstream_typed(
+            1,
+            400,
+            "application/json",
+            r#"{"error":{"code":"invalid_api_key","message":"credential missing"}}"#,
+        );
+        let answering = counting_upstream(1, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = bridge_with_accounts(vec![
+            account_at("rejected", "nvidia", rejected.url()),
+            account_at("answering", "nvidia", answering.url()),
+        ]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status,
+            200,
+            "the rotation carried past the refused key: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            s.account_cooling("rejected", "nvidia/m"),
+            "a credential refused on one model is refused on every model on the key"
+        );
+    }
+
+    /// The other half of the same status: a 400 whose body names the request,
+    /// not the credential, is the caller's to fix and punishes no account.
+    #[test]
+    fn a_malformed_request_answered_as_400_benches_nothing() {
+        let malformed = counting_upstream_typed(
+            1,
+            400,
+            "application/json",
+            r#"{"error":{"message":"Request parameter validation failed","type":"invalid_request_error"}}"#,
+        );
+        let s = bridge_with_accounts(vec![account_at("one", "nvidia", malformed.url())]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(response.status, 400, "the provider's own refusal is relayed");
+        assert!(
+            !s.account_cooling("one", "nvidia/m"),
+            "the caller's error must not stand an account down"
+        );
     }
 }

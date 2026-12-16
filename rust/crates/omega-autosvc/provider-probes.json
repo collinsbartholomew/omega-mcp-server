@@ -1,0 +1,19 @@
+{
+  "families": [
+    {
+      "family": "githubmodels",
+      "liveness_is_health_answer": true,
+      "note": "retired 2026-07-30 (playground, catalog, inference API and BYOK all gone): the 200 is a plain-text OK health answer on every route including POST /chat/completions, with or without a credential, so it is not evidence the account serves models (rust/docs/providers/GITHUBMODELS/status-codes.md)"
+    },
+    {
+      "family": "hyperbolic",
+      "liveness_is_health_answer": true,
+      "note": "inference endpoint decommissioned: every inference request answers 404 code 40401 while GET / answers 200, so a host-liveness 200 is not evidence the account serves models (rust/docs/providers/HYPERBOLIC/status-codes.md)"
+    },
+    {
+      "family": "qianfan",
+      "rate_limit_before_auth": true,
+      "note": "GET /models answers 429 before auth, so a discovery probe that expects 401 first reads a rate limit and must not conclude the key is bad (rust/docs/providers/QIANFAN/status-codes.md)"
+    }
+  ]
+}

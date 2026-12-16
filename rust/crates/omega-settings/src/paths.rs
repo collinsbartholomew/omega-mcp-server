@@ -292,6 +292,69 @@ pub fn settings_path(lookup: &dyn Fn(&str) -> String) -> String {
 mod tests {
     use super::*;
 
+    /// The base selector has TWO inputs, in order: HOME is resolved first, then
+    /// XDG_CONFIG_HOME overrides the base it produced. A cold start that sets only
+    /// HOME silently keeps the operator's live XDG base — which is how three
+    /// verification cycles were lost reasoning that HOME was ignored.
+    ///
+    /// The precedence is Go's (internal/settings/settings.go:615) and the
+    /// installer depends on it: the systemd unit writes
+    /// Environment=XDG_CONFIG_HOME=<home>/.config so a bare environment still
+    /// finds the config.
+    #[test]
+    fn xdg_config_home_overrides_the_home_base() {
+        // Every arm yields an owned String, so the closures coerce straight to
+        // the &dyn Fn(&str) -> String that settings_path takes.
+        let with_xdg = |key: &str| -> String {
+            match key {
+                "HOME" => "/tmp/fakehome".to_string(),
+                "XDG_CONFIG_HOME" => "/home/omega/.config".to_string(),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(
+            settings_path(&with_xdg),
+            "/home/omega/.config/omega/settings.json"
+        );
+
+        // HOME alone: its own base is used, so an isolated run works once the
+        // XDG bases are unset too.
+        let home_only = |key: &str| -> String {
+            match key {
+                "HOME" => "/tmp/fakehome".to_string(),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(
+            settings_path(&home_only),
+            "/tmp/fakehome/.config/omega/settings.json"
+        );
+
+        // No HOME at all: the passwd fallback decides, and XDG still wins.
+        let no_home = |key: &str| -> String {
+            match key {
+                "XDG_CONFIG_HOME" => "/home/omega/.config".to_string(),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(
+            settings_path(&no_home),
+            "/home/omega/.config/omega/settings.json"
+        );
+
+        // The override still wins over both, which is what an operator's
+        // explicit OMEGA_SETTINGS_FILE means.
+        let with_override = |key: &str| -> String {
+            match key {
+                "OMEGA_SETTINGS_FILE" => "/tmp/explicit/settings.json".to_string(),
+                "XDG_CONFIG_HOME" => "/home/omega/.config".to_string(),
+                "HOME" => "/tmp/fakehome".to_string(),
+                _ => String::new(),
+            }
+        };
+        assert_eq!(settings_path(&with_override), "/tmp/explicit/settings.json");
+    }
+
     #[test]
     fn joins_like_filepath() {
         assert_eq!(

@@ -34,7 +34,10 @@ impl Manager {
     }
 
     fn ready(&self) -> Result<(), StoreError> {
-        let guard = self.store.lock().unwrap();
+        let guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.is_none() {
             return Err(StoreError::new(
                 "continuity manager has no database configured",
@@ -51,7 +54,10 @@ impl Manager {
     /// ```
     pub fn get_character_reference(&self, character_id: &str) -> Result<CharacterRef, StoreError> {
         self.ready()?;
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store = guard.as_mut().expect("ready checked the store");
         store
             .character(character_id)?
@@ -66,7 +72,10 @@ impl Manager {
     /// ```
     pub fn create_character_reference(&self, reference: &CharacterRef) -> Result<(), StoreError> {
         self.ready()?;
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .as_mut()
             .expect("ready checked the store")
@@ -80,7 +89,10 @@ impl Manager {
     /// ```
     pub fn lock_character(&self, character_id: &str) -> Result<(), StoreError> {
         self.ready()?;
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store = guard.as_mut().expect("ready checked the store");
         let mut reference = store.character(character_id)?.ok_or_else(|| {
             StoreError::new(format!("character reference {character_id} not found"))
@@ -98,7 +110,10 @@ impl Manager {
         next_shot_id: &str,
     ) -> Result<ContinuityCheckResult, StoreError> {
         self.ready()?;
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store = guard.as_mut().expect("ready checked the store");
         let mut result = ContinuityCheckResult {
             shot_id: shot_id.to_string(),
@@ -165,7 +180,10 @@ impl Manager {
     /// ```
     pub fn get_scene_spec(&self, shot_id: &str) -> Result<SceneSpec, StoreError> {
         self.ready()?;
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let store = guard.as_mut().expect("ready checked the store");
         store.scene(shot_id)?.ok_or_else(|| {
             StoreError::new(format!("scene specification for shot {shot_id} not found"))
@@ -180,7 +198,10 @@ impl Manager {
     /// ```
     pub fn create_scene_spec(&self, spec: &SceneSpec) -> Result<(), StoreError> {
         self.ready()?;
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .as_mut()
             .expect("ready checked the store")
@@ -307,5 +328,36 @@ mod tests {
         let result = m.check_continuity("absent", "absent").expect("check");
         assert!(!result.consistent);
         assert_eq!(result.issues.len(), 2);
+    }
+
+    /// Go: `TestContinuityCheckResult` in `internal/continuity/manager_test.go`
+    /// — the check result carries the shot identity and the consistency bit.
+    #[test]
+    fn a_continuity_check_result_carries_the_check_identity() {
+        let result = ContinuityCheckResult {
+            shot_id: "SHOT-01".to_string(),
+            next_shot_id: "SHOT-02".to_string(),
+            consistent: true,
+            issues: Vec::new(),
+        };
+        assert_eq!(result.shot_id, "SHOT-01");
+        assert!(result.consistent);
+    }
+
+    /// Go: `TestSceneSpec` in `internal/continuity/manager_test.go` — the
+    /// scene specification carries the shot identity and its end state.
+    #[test]
+    fn a_scene_spec_carries_its_fields() {
+        let spec = SceneSpec {
+            id: "spec_01".to_string(),
+            shot_id: "SHOT-01".to_string(),
+            start_state: "boy standing".to_string(),
+            end_state: "boy running".to_string(),
+            camera_position: "wide shot".to_string(),
+            motion: "pan right".to_string(),
+            continuity_req: "match lighting".to_string(),
+        };
+        assert_eq!(spec.shot_id, "SHOT-01");
+        assert_eq!(spec.end_state, "boy running");
     }
 }

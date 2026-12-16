@@ -10,6 +10,9 @@ license.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+# The adapter's transport: the same ureq the bridge, feed and updater speak to
+# providers with, so one TLS and pooling stack covers every outbound call.
+ureq = { workspace = true }
 omega-providers-adapters = { path = "../omega-providers-adapters" }
 
 [lib]

@@ -248,14 +248,14 @@ impl WatcherLogger for RecordingLogger {
     fn info(&self, record: LogRecord<'_>) {
         self.lines
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(format!("{} {}", record.0, render(record.1)));
     }
 
     fn warn(&self, record: LogRecord<'_>) {
         self.lines
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(format!("{} {}", record.0, render(record.1)));
     }
 }
@@ -399,6 +399,66 @@ mod tests {
         assert_eq!(got, Duration(7 * 60 * 1_000_000_000));
         stop.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_does_not_reload_its_own_first_read() {
+        let dir = temp_dir();
+        let home = dir.join("home");
+        fs::create_dir_all(&home).expect("create home");
+        let path = dir.join("settings.json");
+        fs::write(&path, br#"{"autoservices":{"interval":"5m"}}"#).expect("write seed");
+        let (sender, receiver) = mpsc::channel::<Duration>();
+        let stop = watcher_spawn(
+            &dir,
+            &path,
+            &home,
+            Box::new(move |settings: Settings| {
+                let _ = sender.send(settings.auto_services.interval);
+            }),
+        );
+        // The watcher seeds its state from the file immediately; that first
+        // read must not be reported as a change. Two full intervals pass.
+        thread::sleep(StdDuration::from_millis(150));
+        assert!(
+            receiver
+                .recv_timeout(StdDuration::from_millis(100))
+                .is_err(),
+            "the initial read must not trigger on_change"
+        );
+        // A real edit still gets through.
+        fs::write(&path, br#"{"autoservices":{"interval":"7m"}}"#).expect("write edit");
+        let got = receiver
+            .recv_timeout(StdDuration::from_secs(2))
+            .expect("watcher did not report the change");
+        assert_eq!(got, Duration(7 * 60 * 1_000_000_000));
+        stop.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn watcher_spawn(
+        _dir: &std::path::Path,
+        path: &std::path::Path,
+        home: &std::path::Path,
+        on_change: Box<dyn FnMut(Settings) + Send + 'static>,
+    ) -> StopHandle {
+        let home_text = home.to_str().expect("utf8 home").to_string();
+        let lookup = move |key: &str| {
+            if key == "HOME" {
+                home_text.clone()
+            } else {
+                String::new()
+            }
+        };
+        let watcher = Arc::new(Watcher::new(
+            path.to_str().expect("utf8 path"),
+            StdDuration::from_millis(50),
+            Box::new(lookup),
+            Arc::new(DiscardLogger),
+        ));
+        let stop = watcher.spawn(on_change);
+        thread::sleep(StdDuration::from_millis(60)); // seed the state
+        stop
     }
 
     #[test]

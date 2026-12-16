@@ -76,9 +76,9 @@ pub mod watch;
 
 pub use crate::defaults::{default_settings, defaults, defaults_for};
 pub use crate::duration::{Duration, Size};
-pub use crate::load::{load, normalize, save, write_defaults};
+pub use crate::load::{ensure_bridge_token, load, normalize, save, write_defaults};
 pub use crate::overlay::{read_overlay, write_overlay};
 pub use crate::paths::settings_path;
 pub use crate::redact::REDACTED_VALUE;
-pub use crate::settings::Settings;
+pub use crate::settings::{FREE_MARKER_DEFAULT, Settings};
 pub use crate::watch::{DiscardLogger, Watcher, WatcherLogger};

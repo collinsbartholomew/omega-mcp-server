@@ -11,4 +11,19 @@ name = "worker"
 path = "src/main.rs"
 
 [dependencies]
+# Configuration: the same settings path the api and media-mcp binaries load,
+# rather than the demo's hardcoded values.
+omega-config = { path = "../omega-config" }
+# The orchestrator, the worker pool and the processor registry the daemon's
+# generation jobs run through.
 omega-jobs = { path = "../omega-jobs" }
+# The model catalogue: a JSON document, the spelling the port reads model
+# data in (the Go catalogue is `configs/models.yaml`).
+serde_json = { workspace = true }
+# The provider transport: the same synchronous, rustls-backed client the
+# bridge relays through, so the workspace does not grow a second HTTP stack.
+ureq = { workspace = true }
+
+[dev-dependencies]
+# Temp dirs for the catalogues the tests write.
+tempfile = { workspace = true }

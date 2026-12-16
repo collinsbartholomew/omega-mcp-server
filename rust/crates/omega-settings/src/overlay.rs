@@ -135,6 +135,20 @@ fn restore_family_identity(settings: &mut Settings, incoming: &[Family]) {
         if merged.wire_api.is_empty() {
             merged.wire_api = anchor.wire_api.clone();
         }
+        if merged.free_marker.is_empty() {
+            merged.free_marker = anchor.free_marker.clone();
+        }
+        // An empty key header means the default `Authorization: Bearer`, so
+        // an overlay row that leaves it out must not wipe the family's own
+        // header name: the anchor supplies it, and the headers map anchors
+        // the same way (an absent map means "the family's own", never
+        // "no headers at all").
+        if merged.api_key_header.is_empty() {
+            merged.api_key_header = anchor.api_key_header.clone();
+        }
+        if merged.extra_headers.is_empty() {
+            merged.extra_headers = anchor.extra_headers.clone();
+        }
         if !merged.free_only {
             merged.free_only = anchor.free_only;
         }
@@ -232,6 +246,117 @@ mod tests {
         assert_eq!(family.wire_api, "responses");
         assert_eq!(family.default_max_tokens, 128000);
         assert_eq!(family.tier_url, "https://tokenharbor.ai/api/cli/free-tier");
+    }
+
+    /// The marker merges like every other family field: an overlay row that
+    /// names one takes that value, and a row that leaves it out keeps the
+    /// value the base settings carry (NVIDIA's "" above all).
+    #[test]
+    fn merge_overlay_merges_the_free_marker() {
+        let base = defaults_for("/home/test", &|_: &str| String::new());
+        let nvidia = |settings: &Settings| {
+            settings
+                .providers
+                .families
+                .iter()
+                .find(|family| family.prefix == "NVIDIA")
+                .expect("nvidia family")
+                .free_marker
+                .clone()
+        };
+
+        // An explicit value wins.
+        let merged = base
+            .merge_overlay(&json_doc(
+                r#"{"providers":{"families":[{"prefix":"NVIDIA","free_marker":"-free"}]}}"#,
+            ))
+            .expect("merge");
+        assert_eq!(nvidia(&merged), "-free");
+
+        // A row that leaves the marker out keeps the base value.
+        let merged = base
+            .merge_overlay(&json_doc(
+                r#"{"providers":{"families":[{"prefix":"NVIDIA","enabled":true}]}}"#,
+            ))
+            .expect("merge");
+        assert_eq!(nvidia(&merged), "");
+
+        // The default family's marker survives a merge that does not
+        // mention it at all.
+        let merged = base
+            .merge_overlay(&json_doc(r#"{"logging":{"level":"debug"}}"#))
+            .expect("merge");
+        assert_eq!(
+            merged
+                .providers
+                .families
+                .iter()
+                .find(|family| family.prefix == "TOKENHARBOR")
+                .expect("tokenharbor family")
+                .free_marker,
+            ":free"
+        );
+    }
+
+    /// The key header and the extra headers merge like every other family
+    /// field: an overlay row that leaves them out keeps the base family's
+    /// auth shape, and a row that names its own wins over the anchor's.
+    #[test]
+    fn merge_overlay_merges_the_key_header_and_extra_headers() {
+        let mut base = defaults_for("/home/test", &|_: &str| String::new());
+        let anchor = base
+            .providers
+            .families
+            .iter_mut()
+            .find(|family| family.prefix == "NVIDIA")
+            .expect("nvidia family");
+        anchor.api_key_header = "x-api-key".to_string();
+        anchor.extra_headers.insert(
+            "User-Agent".to_string(),
+            "claude-cli/2.1.258 (external, sdk-cli)".to_string(),
+        );
+
+        let nvidia = |settings: &Settings| {
+            settings
+                .providers
+                .families
+                .iter()
+                .find(|family| family.prefix == "NVIDIA")
+                .expect("nvidia family")
+                .clone()
+        };
+
+        // An explicit value wins over the anchor's.
+        let merged = base
+            .merge_overlay(&json_doc(
+                r#"{"providers":{"families":[{"prefix":"NVIDIA","api_key_header":"x-goog-api-key"}]}}"#,
+            ))
+            .expect("merge");
+        let family = nvidia(&merged);
+        assert_eq!(family.api_key_header, "x-goog-api-key");
+        assert_eq!(family.extra_headers.len(), 1);
+
+        // A row that leaves both out keeps the anchor's: an empty key header
+        // means the default, so the family must not lose its own header.
+        let merged = base
+            .merge_overlay(&json_doc(
+                r#"{"providers":{"families":[{"prefix":"NVIDIA","enabled":true}]}}"#,
+            ))
+            .expect("merge");
+        let family = nvidia(&merged);
+        assert_eq!(family.api_key_header, "x-api-key");
+        assert_eq!(
+            family.extra_headers["User-Agent"],
+            "claude-cli/2.1.258 (external, sdk-cli)"
+        );
+
+        // A merge that does not mention the family at all keeps it whole.
+        let merged = base
+            .merge_overlay(&json_doc(r#"{"logging":{"level":"debug"}}"#))
+            .expect("merge");
+        let family = nvidia(&merged);
+        assert_eq!(family.api_key_header, "x-api-key");
+        assert_eq!(family.extra_headers.len(), 1);
     }
 
     #[test]

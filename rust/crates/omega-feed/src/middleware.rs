@@ -89,7 +89,10 @@ impl RateLimiter {
             let client = client_ip(request);
 
             let allowed = {
-                let mut clients = limiter.clients.lock().unwrap();
+                let mut clients = limiter
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if clients.len() >= MAX_CLIENTS && !clients.contains_key(&client) {
                     // The map is capped: shedding load beats growing forever.
                     None
@@ -131,7 +134,10 @@ impl RateLimiter {
     /// Drops the buckets that have not been used for a while.
     pub fn cleanup(&self) {
         let now = Instant::now();
-        let mut clients = self.clients.lock().unwrap();
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clients.retain(|_, bucket| !bucket.is_stale(now));
     }
 }

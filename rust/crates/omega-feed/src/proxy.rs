@@ -209,14 +209,18 @@ impl ReverseProxy {
 
     /// The key an agent was given, if it still has one.
     fn agent_key(&self, agent_id: &str) -> Option<String> {
-        self.agent_keys.lock().unwrap().get(agent_id).cloned()
+        self.agent_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(agent_id)
+            .cloned()
     }
 
     /// Pins a key to an agent.
     fn set_agent_key(&self, agent_id: &str, key_id: &str) {
         self.agent_keys
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(agent_id.to_string(), key_id.to_string());
     }
 
@@ -232,14 +236,21 @@ impl ReverseProxy {
 
     /// Drops an agent's pinned key and its pool assignments.
     pub fn release_agent(&self, agent_id: &str) {
-        self.agent_keys.lock().unwrap().remove(agent_id);
+        self.agent_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(agent_id);
         self.key_pool.release_key_from_agent(agent_id);
         eprintln!("agent released: agent={}", agent_id);
     }
 
     /// What the proxy's stats endpoint reports.
     pub fn get_stats(&self) -> ProxyStats {
-        let agent_count = self.agent_keys.lock().unwrap().len();
+        let agent_count = self
+            .agent_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         ProxyStats {
             healthy_keys: self.key_pool.get_healthy_count(),
             total_keys: self.key_pool.get_total_count(),

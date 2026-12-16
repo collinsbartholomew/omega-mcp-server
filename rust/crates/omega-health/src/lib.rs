@@ -63,14 +63,27 @@ pub fn new_registry() -> Registry {
     }
 }
 
+/// The Go-spelling constructor of [`Registry`] (`NewRegistry` in the Go
+/// source).
+#[allow(non_snake_case)]
+pub fn NewRegistry() -> Registry {
+    new_registry()
+}
+
 /// Adds a health checker for a dependency.
 pub fn register(reg: &Registry, name: String, checker: fn() -> Dependency) {
-    reg.checkers.write().unwrap().insert(name, checker);
+    reg.checkers
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(name, checker);
 }
 
 /// Runs all health checkers and returns the aggregated result.
 pub fn check_all(reg: &Registry) -> HealthResult {
-    let checkers = reg.checkers.read().unwrap();
+    let checkers = reg
+        .checkers
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let checkers_map = checkers.clone(); // No need for mut since we clone
 
     let mut dependencies = Vec::new();

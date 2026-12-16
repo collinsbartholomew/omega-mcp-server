@@ -112,12 +112,13 @@ fn run(dir: &str, version: &str, notes: &str) -> Result<String, String> {
         artifact_base: String::new(),
         version: version.to_string(),
         published_at: Some(now_rfc3339()),
-        notes: if notes.is_empty() {
-            None
-        } else {
-            Some(notes.to_string())
-        },
-        built_by: Some(version.to_string()),
+        // Go tags the field `json:"notes,omitempty"`, so a release built
+        // without -notes carries no notes key at all; built_by is
+        // version.String() ("<version> (<commit>, <rfc3339>)"), never the raw
+        // -version flag. The omitempty rule is applied by the renderer below,
+        // where Go's json tag applies it.
+        notes: Some(notes.to_string()),
+        built_by: Some(omega_version::string()),
         platforms: platforms.into_iter().collect(),
     };
     let out = manifest_to_pretty(&manifest);
@@ -184,7 +185,10 @@ fn manifest_to_pretty(manifest: &Manifest) -> String {
             json_string(published_at)
         ));
     }
-    if let Some(notes) = &manifest.notes {
+    // Go tags notes `json:"notes,omitempty"`, so a release that had no notes
+    // omits the key entirely: never an empty string, which an updater would
+    // then show as a blank release-notes block.
+    if let Some(notes) = manifest.notes.as_deref().filter(|notes| !notes.is_empty()) {
         out.push_str(&format!("  \"notes\": {},\n", json_string(notes)));
     }
     if let Some(built_by) = &manifest.built_by {
@@ -283,26 +287,294 @@ mod tests {
                 signature_url: None,
             },
         );
+        let built_by = "1.4.0 (abc1234, 2026-12-07T12:00:00Z)".to_string();
         let manifest = Manifest {
             artifact_base: String::new(),
             version: "1.4.0".to_string(),
             published_at: Some("2026-12-10T00:00:00Z".to_string()),
+            // Go tags notes omitempty, so None means no key at all.
             notes: None,
-            built_by: Some("1.4.0".to_string()),
+            built_by: Some(built_by.clone()),
             platforms,
         };
         let rendered = manifest_to_pretty(&manifest);
         assert!(rendered.starts_with("{\n  \"version\": \"1.4.0\","));
+        assert!(
+            rendered.contains("\"published_at\": \"2026-12-10T00:00:00Z\","),
+            "published_at shape: {rendered}"
+        );
+        // The release had no notes, so the key is absent, not empty.
+        assert!(
+            field(&rendered, "notes").is_none(),
+            "notes must be omitted when the release had none: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("\"built_by\": {},\n", json_string(&built_by))),
+            "built_by must be version.String(), not the raw flag: {rendered}"
+        );
         assert!(
             rendered.contains("\"linux-amd64\": {\n"),
             "platform entry shape: {rendered}"
         );
         assert!(rendered.contains("\"sha256\": \"ab\","));
         assert!(rendered.contains("\"size\": 12\n"));
-        assert!(
-            !rendered.contains("\"notes\""),
-            "an absent notes must not render"
+    }
+
+    // ---- reading the emitted document -------------------------------------
+    //
+    // The manifest is assembled by hand, so a test has to read it the way a
+    // consumer does: parse the outer object and ask it for a field. Matching a
+    // substring would pass on a `notes`-shaped string inside a platform entry,
+    // and would never notice a field that is missing altogether.
+
+    /// The top-level fields of an emitted manifest, in order. A string value
+    /// arrives decoded (without its quotes); anything else keeps its raw JSON
+    /// text, which is enough to tell a field that is present from a field the
+    /// document does not have.
+    fn top_level_fields(emitted: &str) -> Vec<(String, String)> {
+        let mut fields: Vec<(String, String)> = Vec::new();
+        let mut index = 0usize;
+        skip_space(emitted, &mut index);
+        if !emitted[index..].starts_with('{') {
+            return fields;
+        }
+        index += 1;
+        loop {
+            skip_space(emitted, &mut index);
+            match emitted[index..].chars().next() {
+                None | Some('}') => return fields,
+                Some(',') => index += 1,
+                Some('"') => {
+                    let Some(key) = read_string(emitted, &mut index) else {
+                        return fields;
+                    };
+                    skip_space(emitted, &mut index);
+                    if !emitted[index..].starts_with(':') {
+                        return fields;
+                    }
+                    index += 1;
+                    let start = index;
+                    if skip_value(emitted, &mut index).is_none() {
+                        return fields;
+                    }
+                    fields.push((key, read_value(&emitted[start..index])));
+                }
+                Some(_) => return fields,
+            }
+        }
+    }
+
+    /// One field of an emitted manifest, or None when the document has no such
+    /// key.
+    fn field(emitted: &str, key: &str) -> Option<String> {
+        top_level_fields(emitted)
+            .into_iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn next_char(text: &str, index: &mut usize) -> Option<char> {
+        let ch = text[*index..].chars().next()?;
+        *index += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_space(text: &str, index: &mut usize) {
+        while let Some(ch) = text[*index..].chars().next() {
+            if !ch.is_whitespace() {
+                return;
+            }
+            *index += ch.len_utf8();
+        }
+    }
+
+    /// Reads a JSON string starting at `index`, which must sit on the opening
+    /// quote, and leaves `index` just past the closing one.
+    fn read_string(text: &str, index: &mut usize) -> Option<String> {
+        if !text[*index..].starts_with('"') {
+            return None;
+        }
+        *index += 1;
+        let mut out = String::new();
+        loop {
+            let ch = next_char(text, index)?;
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let escaped = next_char(text, index)?;
+                    match escaped {
+                        '"' | '\\' | '/' => out.push(escaped),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'u' => {
+                            let code = text.get(*index..*index + 4)?;
+                            *index += 4;
+                            out.push(char::from_u32(u32::from_str_radix(code, 16).ok()?)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                ch => out.push(ch),
+            }
+        }
+    }
+
+    /// Steps over one JSON value, leaving `index` just past it.
+    fn skip_value(text: &str, index: &mut usize) -> Option<()> {
+        skip_space(text, index);
+        match text[*index..].chars().next()? {
+            '"' => {
+                read_string(text, index)?;
+            }
+            '{' | '[' => {
+                *index += 1;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match text[*index..].chars().next()? {
+                        // A brace or bracket inside a string is text, not
+                        // structure, so the string is read whole.
+                        '"' => {
+                            read_string(text, index)?;
+                        }
+                        '{' | '[' => {
+                            *index += 1;
+                            depth += 1;
+                        }
+                        '}' | ']' => {
+                            *index += 1;
+                            depth -= 1;
+                        }
+                        ch => *index += ch.len_utf8(),
+                    }
+                }
+            }
+            't' | 'f' | 'n' => {
+                while let Some(ch) = text[*index..].chars().next() {
+                    if !ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                    *index += 1;
+                }
+            }
+            ch if ch.is_ascii_digit() || ch == '-' => {
+                while let Some(ch) = text[*index..].chars().next() {
+                    if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E') {
+                        *index += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn read_value(raw: &str) -> String {
+        let mut index = 0usize;
+        skip_space(raw, &mut index);
+        match read_string(raw, &mut index) {
+            Some(text) if index == raw.len() => text,
+            _ => raw.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_manifest_with_notes_renders_them() {
+        let manifest = Manifest {
+            artifact_base: String::new(),
+            version: "1.4.0".to_string(),
+            published_at: None,
+            notes: Some("- hardened the updater".to_string()),
+            built_by: None,
+            platforms: std::collections::HashMap::new(),
+        };
+        let rendered = manifest_to_pretty(&manifest);
+        assert_eq!(
+            field(&rendered, "notes").as_deref(),
+            Some("- hardened the updater"),
+            "the notes the release carried must render: {rendered}"
         );
+    }
+
+    #[test]
+    fn an_empty_notes_string_is_omitted_like_an_absent_one() {
+        // Go's omitempty treats "" and a missing value alike, so `-notes ""`
+        // is a release without notes.
+        let manifest = Manifest {
+            artifact_base: String::new(),
+            version: "1.4.0".to_string(),
+            published_at: None,
+            notes: Some(String::new()),
+            built_by: None,
+            platforms: std::collections::HashMap::new(),
+        };
+        let rendered = manifest_to_pretty(&manifest);
+        assert!(
+            field(&rendered, "notes").is_none(),
+            "an empty notes must not render as an empty string: {rendered}"
+        );
+    }
+
+    // ---- the release end to end -------------------------------------------
+    //
+    // The flag decides what the document carries, so the flag is exercised
+    // through `run`: a release directory with one archive in it, then the
+    // latest.json it wrote, read back the way a consumer reads it.
+
+    /// A release directory holding one archive, so `run` has something to
+    /// checksum; the caller removes it when it is done.
+    fn release_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("omega-manifest-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("release dir");
+        fs::write(
+            dir.join("omega_v1.4.0_linux_amd64.tar.gz"),
+            b"archive bytes",
+        )
+        .expect("the archive");
+        dir
+    }
+
+    #[test]
+    fn a_release_without_notes_carries_no_notes_key() {
+        // The flag absent, and the flag given an empty value, read the same to
+        // the manifest: Go's omitempty drops both.
+        for (tag, notes) in [("absent", ""), ("empty", "")] {
+            let dir = release_dir(tag);
+            let path = run(dir.to_str().expect("release dir"), "1.4.0", notes).expect("manifest");
+            let emitted = fs::read_to_string(&path).expect("the emitted manifest");
+            assert!(
+                field(&emitted, "notes").is_none(),
+                "-notes {tag} must leave the key out: {emitted}"
+            );
+            assert_eq!(field(&emitted, "version").as_deref(), Some("1.4.0"));
+            assert!(
+                field(&emitted, "platforms").is_some(),
+                "the platform entries must still render: {emitted}"
+            );
+            fs::remove_dir_all(&dir).expect("release dir removed");
+        }
+    }
+
+    #[test]
+    fn a_release_with_notes_carries_them() {
+        let dir = release_dir("with-notes");
+        let path = run(
+            dir.to_str().expect("release dir"),
+            "1.4.0",
+            "- fixed a crash",
+        )
+        .expect("manifest");
+        let emitted = fs::read_to_string(&path).expect("the emitted manifest");
+        assert_eq!(
+            field(&emitted, "notes").as_deref(),
+            Some("- fixed a crash"),
+            "the notes the release carried must be written: {emitted}"
+        );
+        fs::remove_dir_all(&dir).expect("release dir removed");
     }
 
     #[test]

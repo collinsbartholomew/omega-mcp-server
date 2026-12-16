@@ -11,5 +11,15 @@ name = "omega_providers_registry"
 path = "src/lib.rs"
 
 [dependencies]
-# The provider family table is a settings entry (M2 port of
-# omega/internal/settings), so this crate reads it from omega-settings as data.
+# The model data file is parsed with serde_json rather than serde_yaml because
+# this host's offline crate index carries no serde_yaml archive; the document
+# shape the loader accepts is a subset JSON expresses exactly, so an operator
+# reading the file sees no difference.
+#
+# NOTE: when the family prefixes become settings data (rule 8 of AGENTS.md, so
+# a new provider family is a settings entry rather than a branch), the
+# `omega-settings` path dependency returns here. It is not declared until
+# something imports it, because a manifest that names an unused dependency is
+# a lie the next reader trusts.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

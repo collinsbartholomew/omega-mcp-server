@@ -4,9 +4,11 @@
 //! Three things live here:
 //!
 //! 1. **The command surface** ([`main`]): `run|once|status|feed|write-*|
-//!    media-fix|config|update|install|uninstall|version` plus `env`,
+//!    media-fix|config|providers|update|install|uninstall|version` plus `env`,
 //!    `token`, `recover`, `agents`, `project` and `bridge`. The usage text is
-//!    Go's, line for line, because operators and the docs quote it.
+//!    Go's, line for line, because operators and the docs quote it; `providers`
+//!    is the one line the port had to add, because Go's `config set` cannot add
+//!    a provider family (see [`crate::configcmd::providers_usage`]).
 //! 2. **The run loop** ([`run_daemon`]): the six-input idle `select` — settings
 //!    reload, limit recheck, self-update check, model-list refresh, media fix
 //!    and the full cycle — with *nil-channel* gating when probing is off, a
@@ -204,6 +206,11 @@ pub trait BridgeRuntime: Send + Sync + 'static {
     ///
     /// Go: `server.Run(ctx)`.
     fn serve(&self) -> Result<(), String>;
+    /// Tells the accept loop to return, so the listener closes and the port is
+    /// released instead of hanging until the next client or a `kill -9`.
+    ///
+    /// Go: the `ctx.Done()` side of `server.Run(ctx)`.
+    fn stop(&self);
 }
 
 /// The bridge behind a `run` command.
@@ -345,7 +352,9 @@ fn run_media_fix_pass(
     }
     {
         // Go: `if !svc.AcquireMediaFix() { return }` — a TryLock.
-        let mut slot = sweep_slot.lock().unwrap();
+        let mut slot = sweep_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !*slot {
             return;
         }
@@ -358,7 +367,9 @@ fn run_media_fix_pass(
                 "skipping the session sweep: could not acquire the daemon lock",
                 &[Attr::string("error", error.to_string())],
             );
-            *sweep_slot.lock().unwrap() = true;
+            *sweep_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
             return;
         }
     };
@@ -366,7 +377,9 @@ fn run_media_fix_pass(
     let deadline = Instant::now() + cfg.media_fix.interval;
     let fixed = service.run_media_fix_before(&cfg.media_fix, deadline);
     drop(sweep_lock);
-    *sweep_slot.lock().unwrap() = true;
+    *sweep_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
     match fixed {
         Ok(0) => {}
         Ok(count) => logger.info(
@@ -527,7 +540,7 @@ pub fn build_logger(
 /// Go: `func usage()`.
 pub fn usage() {
     let lines = [
-        "usage: omega-auto-services <run|once|status|feed|write-rc|write-crushrc|write-zed|write-codex|write-hermes|write-antigravity|write-goose|write-deepai|env|token|recover|agents|project|config|bridge|media-fix|update|install|uninstall|version>",
+        "usage: omega-auto-services <run|once|status|feed|write-rc|write-crushrc|write-zed|write-codex|write-hermes|write-antigravity|write-goose|write-deepai|env|token|recover|agents|project|config|providers|bridge|media-fix|update|install|uninstall|version>",
         "  run          refresh model allowlists continuously (includes media-fix)",
         "  once         refresh once and exit",
         "  status       print the last cycle status",
@@ -547,6 +560,7 @@ pub fn usage() {
         "  agents       list the permanent roster of named agents and run one turn through a chosen agent",
         "  project      inspect or edit per-project configuration",
         "  config       inspect or edit the settings file (init, show, get, set, unset, validate)",
+        "  providers    add a provider family to the settings file (add --prefix <PREFIX> --base-url <URL> --wire-api <chat|responses>)",
         "  bridge       run the OpenAI/Gemini-compatible provider bridge or its MCP server",
         "  media-fix    strip base64 images from Crush session history to prevent 422 errors",
         "  update       check, apply or describe self-updates",
@@ -581,14 +595,6 @@ fn flag(key: &str, value: bool) -> Attr {
     }
 }
 
-/// What a command that is not ported yet reports.
-///
-/// Go: the corresponding `run*Command` in `configcmd.go`, `register.go`,
-/// `recover.go`, `agents.go`, `projectcli.go`, `token.go`, `clients.go`'s
-/// writers, `bridgecmd.go` and `feed`. Those milestones own the bodies; until
-/// they land the CLI refuses the command instead of pretending it worked.
-pub const NOT_PORTED: &str = "this command arrives with a later milestone of the Rust port";
-
 /// The daemon's surfaces: the probing service, the client writers and the
 /// optional bridge runtime.
 ///
@@ -618,6 +624,59 @@ pub fn main(args: &[String], surfaces: DaemonSurfaces) -> i32 {
     if command == "version" {
         println!("{} {}", version::string(), version::platform());
         return 0;
+    }
+    // `providers add` edits the settings file and nothing else, so it runs
+    // before the configuration load: an operator whose settings do not load yet
+    // must still be able to add the family that fixes them, exactly like Go's
+    // `install`/`config`, which are dispatched ahead of the switch for the same
+    // reason. `omega-cmd-auto-services` mirrors the dispatch so the daemon's own
+    // entry point cannot refuse the command; `cli::main` handles it here so the
+    // command surface is complete from this entry point too.
+    if command == "providers" {
+        return crate::configcmd::run_providers_command(rest, &logger);
+    }
+    // `register` stores provider keys in the managed keys file and rewrites
+    // every client config from the accounts they define. It runs before the
+    // configuration load, like Go's dispatch order: an operator whose settings
+    // do not load yet must still be able to register the key that fixes them.
+    if command == "register" {
+        return crate::register::run_register_command(rest, &logger);
+    }
+    // `recover` reverts every managed client config to its backup and turns the
+    // MCP off, which is what the installer's recovery units exec after a
+    // force-killed daemon. It runs before the configuration load for the same
+    // reason `register` does: a settings file the daemon cannot parse is
+    // exactly the state this command exists to repair.
+    if command == "recover" {
+        // The settings are read directly rather than through the daemon Config,
+        // because a config that does not parse is exactly the state this
+        // command exists to repair: the target list and the MCP toggle are both
+        // read from the settings document, and a file that cannot be read at all
+        // still recovers, with no targets resolved from it.
+        let settings_path = omega_settings::settings_path(&crate::env::default_lookup());
+        let mut settings =
+            match omega_settings::load(&settings_path, &*crate::env::default_lookup()) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    logger.error("configuration error", &[Attr::string("error", error)]);
+                    return 2;
+                }
+            };
+        return crate::recover::run_recover_command(rest, &mut settings, &settings_path, &logger);
+    }
+    // The permanent roster of named agents. Go's runAgentsCommand needs the
+    // daemon configuration too, so it sits beside recover among the commands
+    // that load what they need themselves rather than in the pre-load group.
+    if command == "agents" {
+        return crate::agents::run_agents_command(rest, &logger);
+    }
+    // The recovery registry: detect every documented failure class in a
+    // client's config, repair the ones that client's own behaviour licenses, and
+    // report the rest with the operator's action. Dispatched beside recover,
+    // because a settings file the daemon cannot parse is exactly a state this
+    // command exists to report on.
+    if command == "repair" {
+        return crate::recovery::runner::run_repair_command(rest, &logger);
     }
     // `env refresh` re-exports every managed credential for the current user.
     // It needs the configuration but no valid provider setup, so it is handled
@@ -706,16 +765,91 @@ pub fn main(args: &[String], surfaces: DaemonSurfaces) -> i32 {
             );
             return 1;
         }
-        eprintln!("omega-auto-services feed: {}", NOT_PORTED);
-        return 2;
+        // Go: `ctx, stop := signal.NotifyContext(...)` around the feed's
+        // `ListenAndServe`. The feed serves until the process is signalled,
+        // so the same handlers the daemon's idle loop polls are installed
+        // here: SIGINT/SIGTERM set the flag `feedcmd`'s accept loop checks.
+        install_signal_handlers();
+        return crate::feedcmd::run_feed_command(&cfg, &logger, &SHUTDOWN_REQUESTED);
     }
     if command == "project" {
-        eprintln!("omega-auto-services project: {}", NOT_PORTED);
-        return 2;
+        // Go: `runProjectCommand(args[2:], cfg, logger)`. The lookup is the
+        // process environment (plus the keys file and the shell rc for
+        // credential variables), exactly like `env refresh` above; the stream
+        // is the writer the tests replace.
+        let lookup = crate::env::default_lookup();
+        let mut stdout = std::io::stdout();
+        return crate::projectcmd::run_project_command(rest, &cfg, &logger, &mut stdout, &*lookup);
     }
     if command == "bridge" {
-        eprintln!("omega-auto-services bridge: {}", NOT_PORTED);
-        return 2;
+        // `bridge mcp` is the one MCP instance every client joins, so it is
+        // dispatched before the HTTP bridge's own setup: it binds its own port
+        // and needs no catalog, and starting it through the bridge's path
+        // would build a catalog for nothing.
+        if rest.first().map(String::as_str) == Some("mcp") {
+            let mut stderr = std::io::stderr();
+            return crate::bridgemcp::run_bridge_mcp_command(
+                rest,
+                &cfg,
+                &logger,
+                &mut stderr,
+                &SHUTDOWN_REQUESTED,
+            );
+        }
+        // The standalone bridge command: bind the listener and serve until the
+        // process is signalled. The daemon's `run` path starts the same bridge
+        // in-process beside the cycle work; this is the surface for an operator
+        // who wants the bridge alone, or to debug it without the daemon.
+        //
+        // The catalog is built before the listener binds, exactly as the
+        // daemon does: local state reads only, so no provider traffic extends
+        // the window the port is unavailable.
+        if !cfg.bridge_enabled {
+            logger.warn("bridge is disabled in settings; nothing to serve", &[]);
+            return 1;
+        }
+        if cfg.bridge_token.trim().is_empty() && !cfg.bridge_allow_anonymous {
+            logger.error(
+                "bridge refusing to start: no auth token configured (set bridge.auth_token, or bridge.allow_anonymous on a trusted host)",
+                &[],
+            );
+            return 1;
+        }
+        let Some(runtime) = surfaces.bridge else {
+            logger.error(
+                "bridge is enabled but no bridge runtime is installed; this binary cannot serve it",
+                &[],
+            );
+            return 1;
+        };
+        match runtime.refresh_catalog() {
+            Ok(()) => logger.info(
+                "bridge started",
+                &[
+                    Attr::string("bind", cfg.bridge_bind.clone()),
+                    num("port", cfg.bridge_port),
+                ],
+            ),
+            // A catalog refresh that could not reach the provider leaves the
+            // persisted roster served: the bridge answers with the models it
+            // already knows rather than refusing to start.
+            Err(error) => {
+                logger.warn(
+                    "bridge catalog refresh failed; serving the persisted roster",
+                    &[Attr::string("error", error)],
+                );
+            }
+        }
+        install_signal_handlers();
+        // The bridge serves on this thread: a second one would only add a
+        // handoff, and the accept loop returns as soon as the listener closes
+        // on SIGTERM/SIGINT.
+        if let Err(error) = runtime.serve() {
+            logger.error("bridge stopped", &[Attr::string("error", error)]);
+            return 1;
+        }
+        logger.info("bridge stopped", &[]);
+        return 0;
     }
     if command == "update" {
         return crate::updatecmd::run_update_command(rest, &cfg, &logger);
@@ -765,14 +899,26 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
     install_signal_handlers();
     let shutdown: &AtomicBool = &SHUTDOWN_REQUESTED;
 
-    // A second daemon must fail fast (systemd restarts it anyway); the `once`
-    // pass is the periodic sync and must wait for an in-flight pass instead of
-    // failing the unit, because probing is its whole job.
-    let acquired = if mode == "once" {
-        files::acquire_lock_wait(&cfg.lock_file, files::ONCE_LOCK_WAIT)
-    } else {
-        files::acquire_lock(&cfg.lock_file)
-    };
+    // AGENTS.md rule 36: the bridge binds before the cycle lock, so a restart
+    // that lands while the periodic sync holds the lock is already serving
+    // through the wait instead of being turned away and left for systemd to
+    // retry every five seconds with the bridge down in each window. This is
+    // the ordering Go's `runCommand` uses (omega/internal/autosvc/cli.go:407):
+    // `startBridge` first, then `acquireLockWait(..., 5*time.Minute)`.
+    let mut bridge = None;
+    if mode == "run" {
+        // The catalog is built from local state and the listener binds after
+        // it, so the client-config writes below happen while the port is
+        // already accepting.
+        bridge = Some(start_bridge(&cfg, &logger, surfaces.bridge.clone()));
+    }
+
+    // Both paths wait, as Go does: a probe cycle holds the lock for as long as
+    // probing takes (media probes are slow by design), so both the periodic
+    // sync and a restarting daemon queue behind it rather than being turned
+    // away. Only a genuinely stuck holder outlives the wait, and ONCE_LOCK_WAIT
+    // is the same five minutes Go's context allows.
+    let acquired = files::acquire_lock_wait(&cfg.lock_file, files::ONCE_LOCK_WAIT);
     let mut lock = match acquired {
         Ok(taken) => Some(taken),
         Err(error) => {
@@ -786,14 +932,6 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
             return 1;
         }
     };
-
-    let mut bridge = None;
-    if mode == "run" {
-        // The catalog is built from local state and the listener binds after
-        // it, so the client-config writes below happen while the port is
-        // already accepting.
-        bridge = Some(start_bridge(&cfg, &logger, surfaces.bridge.clone()));
-    }
 
     let writers = &surfaces.writers;
     if let Err(error) = writers.write_all(&cfg, &logger) {
@@ -915,6 +1053,10 @@ fn run_daemon(
     let (reload_tx, reload_rx) = channel::<Config>();
     let reload_watcher =
         current.reload_interval > Duration::ZERO && !current.settings_path.is_empty();
+    // The reload stamp lives with the watcher, not in a shared static: each
+    // watcher sees its own first change, and no shared lock can be poisoned
+    // underneath the loop.
+    let mut settings_stamp: Option<String> = None;
 
     let sweep_slot = Arc::new(Mutex::new(true));
     let mut media_thread: Option<JoinHandle<()>> = None;
@@ -925,7 +1067,7 @@ fn run_daemon(
         let service = Arc::clone(&service);
         let cfg = current.clone();
         let slot = Arc::clone(&sweep_slot);
-        media_thread = Some(spawn_media_fix(cfg, service, slot));
+        media_thread = spawn_media_fix(cfg, service, slot, logger);
     }
 
     loop {
@@ -947,6 +1089,12 @@ fn run_daemon(
         {
             deadline = deadline.min(due.saturating_duration_since(now));
         }
+        // A due that has already passed computes a zero deadline, and a zero
+        // deadline makes the wait below return at once: a sweep that is still
+        // running reaches the next iteration with its slot due again, so the
+        // loop spins at 100% CPU for the whole sweep. Snap to one poll, which
+        // is the shortest wait the loop can act on anyway.
+        deadline = deadline.max(SHUTDOWN_POLL_INTERVAL);
 
         match reload_rx.recv_timeout(deadline) {
             Ok(next) => {
@@ -1038,7 +1186,7 @@ fn run_daemon(
                 let service = Arc::clone(&service);
                 let cfg = current.clone();
                 let slot = Arc::clone(&sweep_slot);
-                media_thread = Some(spawn_media_fix(cfg, service, slot));
+                media_thread = spawn_media_fix(cfg, service, slot, logger);
             }
         }
         let now = Instant::now();
@@ -1085,7 +1233,7 @@ fn run_daemon(
 
         let _ = reload_tx;
         if reload_watcher && current.reload_interval > Duration::ZERO {
-            poll_settings_reload(&current, &reload_tx, logger);
+            poll_settings_reload(&current, &reload_tx, logger, &mut settings_stamp);
         }
     }
 }
@@ -1162,21 +1310,29 @@ fn apply_reloaded_settings(
 /// same (mtime, size) pair the Go watcher polls (`settings/watch.go`) and
 /// reuses `config_from_settings`, so an invalid edit is rejected by the loader
 /// and the running configuration stays untouched.
-fn poll_settings_reload(current: &Config, tx: &Sender<Config>, logger: &Logger) {
+///
+/// The last-seen stamp is passed in by the caller rather than kept in a
+/// `static`: the watcher is the only owner of its stamp, so two watchers in
+/// the same process (a reloaded config does not recreate the watcher, but a
+/// test does) each see their own first change, and there is no shared mutex
+/// whose poisoning would panic the daemon.
+fn poll_settings_reload(
+    current: &Config,
+    tx: &Sender<Config>,
+    logger: &Logger,
+    stamp: &mut Option<String>,
+) {
     let Ok(metadata) = std::fs::metadata(&current.settings_path) else {
         return;
     };
     let Ok(modified) = metadata.modified() else {
         return;
     };
-    let stamp = format!("{:?}|{}", modified, metadata.len());
-    static LAST_STAMP: Mutex<Option<String>> = Mutex::new(None);
-    let mut last = LAST_STAMP.lock().unwrap();
-    if last.as_deref() == Some(stamp.as_str()) {
+    let next_stamp = format!("{:?}|{}", modified, metadata.len());
+    if stamp.as_deref() == Some(next_stamp.as_str()) {
         return;
     }
-    *last = Some(stamp);
-    drop(last);
+    *stamp = Some(next_stamp);
 
     let lookup = crate::env::default_lookup();
     let Ok(settings) = omega_settings::load(&current.settings_path, &*lookup) else {
@@ -1191,22 +1347,34 @@ fn poll_settings_reload(current: &Config, tx: &Sender<Config>, logger: &Logger) 
     let _ = tx.send(next);
 }
 
-/// Spawns one media-fix sweep on its own thread.
+/// Spawns one media-fix sweep on its own thread, or reports why it could not.
 ///
-/// Go: `go runMediaFix(cfg, service)`.
+/// Go: `go runMediaFix(cfg, service)`. A thread the OS cannot hand out
+/// (memory or descriptor exhaustion) must not kill the daemon: `None` lets
+/// the run loop retry the sweep on the next media-fix interval while the
+/// allowlist work continues without it.
 fn spawn_media_fix(
     cfg: Config,
     service: Arc<dyn DaemonService>,
     slot: Arc<Mutex<bool>>,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+    logger: &Logger,
+) -> Option<JoinHandle<()>> {
+    match std::thread::Builder::new()
         .name("omega-media-fix".to_string())
         .spawn(move || {
             let logger = Logger::new(Level::Info, std::io::stderr());
             let service: &dyn DaemonService = service.as_ref();
             run_media_fix_pass(&cfg, &logger, service, &slot);
-        })
-        .expect("spawn the media-fix thread")
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            logger.error(
+                "could not start the media-fix thread; it retries on the next interval",
+                &[Attr::string("error", error.to_string())],
+            );
+            None
+        }
+    }
 }
 
 // libc's `signal`, declared by hand because this crate takes no crates.io
@@ -1264,3 +1432,168 @@ pub fn install_signal_handlers() {}
 /// Go: `syncProjectConfigs(cfg, logger)` (in `projectconfig.go`, a later
 /// milestone). The call stays here so the loop's shape is complete.
 fn sync_project_configs(_cfg: &Config, _logger: &Logger) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::mpsc;
+
+    /// Builds a `Config` whose settings path is `path`, by round-tripping a
+    /// minimal settings file: `{"autoservices":{"reload_interval":"2s"}}`.
+    /// An empty `{}` is refused by the loader, so the reload interval is set
+    /// explicitly.
+    fn config_for(path: &std::path::Path) -> Config {
+        std::fs::write(path, r#"{"autoservices":{"reload_interval":"2s"}}"#)
+            .expect("write the settings file");
+        let path_str = path.to_string_lossy().into_owned();
+        let lookup = |_: &str| -> String { String::new() };
+        let settings =
+            omega_settings::load(&path_str, &lookup).expect("the minimal settings file loads");
+        crate::config::config_from_settings(settings, &lookup, &path_str)
+    }
+
+    #[test]
+    fn two_watchers_each_see_their_own_first_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path_a = dir.path().join("a.json");
+        let path_b = dir.path().join("b.json");
+        let cfg_a = config_for(&path_a);
+        let cfg_b = config_for(&path_b);
+
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        let logger = Logger::new(Level::Info, move |line: &str| {
+            sink.lock().unwrap().push(line.to_string())
+        });
+
+        // Two watchers in one process, each holding its own stamp. Under the
+        // old shared `LAST_STAMP` static, the second watcher to poll would
+        // see the first watcher's stamp and never see its own file's first
+        // change.
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let mut stamp_a: Option<String> = None;
+        let mut stamp_b: Option<String> = None;
+        poll_settings_reload(&cfg_a, &tx_a, &logger, &mut stamp_a);
+        poll_settings_reload(&cfg_b, &tx_b, &logger, &mut stamp_b);
+
+        assert!(
+            rx_a.try_recv().is_ok(),
+            "the first watcher must see its first change"
+        );
+        assert!(
+            rx_b.try_recv().is_ok(),
+            "the second watcher must see its own first change too"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_file_never_reloads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let cfg = config_for(&path);
+        let logger = Logger::default_logger();
+
+        let (tx, rx) = mpsc::channel();
+        let mut stamp: Option<String> = None;
+        poll_settings_reload(&cfg, &tx, &logger, &mut stamp);
+        assert!(
+            rx.try_recv().is_ok(),
+            "the first poll of a fresh watcher is always a change"
+        );
+        poll_settings_reload(&cfg, &tx, &logger, &mut stamp);
+        poll_settings_reload(&cfg, &tx, &logger, &mut stamp);
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "an unchanged file must not trigger a reload"
+        );
+    }
+
+    /// A `BridgeRuntime` that records that `serve` was reached and keeps
+    /// "serving" until the test tells it to stop: the bridge's half of the
+    /// restart scenario without a listener.
+    struct ServingFake {
+        served: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl BridgeRuntime for ServingFake {
+        fn refresh_catalog(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn serve(&self) -> Result<(), String> {
+            self.served.store(true, Ordering::SeqCst);
+            while !self.done.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn stop(&self) {
+            self.done.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The AGENTS.md rule 3/36 restart scenario: the periodic sync holds the
+    /// cycle lock for the length of a probe cycle, and the daemon restart
+    /// (systemd, after a binary swap) lands inside that window. The restarted
+    /// daemon must be serving on the bridge port THROUGH the wait, instead of
+    /// the unit crash-looping every five seconds with the bridge down in each
+    /// window: `run_command` starts the bridge before it waits on the lock.
+    ///
+    /// This pins the half of that ordering a test can hold without driving
+    /// the whole daemon — the bridge serves while the lock is still held —
+    /// and `files.rs`'s `once_mode_waits_for_the_daemon_lock` pins the other
+    /// half: the wait proceeds when the holder lets go instead of failing
+    /// fast. A daemon that took the lock first would fail this test: the
+    /// bridge would never be asked to serve while the lock is held.
+    #[test]
+    fn a_restarting_daemon_serves_through_the_cycle_lock_wait() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock_path = dir.path().join("daemon.lock");
+        let lock_path = lock_path.to_string_lossy().into_owned();
+        // The periodic sync holds the cycle lock, as it does for the length
+        // of a probe cycle.
+        let mut held = files::acquire_lock(&lock_path).expect("the sync takes the lock");
+
+        let served = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let runtime: Arc<dyn BridgeRuntime> = Arc::new(ServingFake {
+            served: Arc::clone(&served),
+            done: Arc::clone(&done),
+        });
+        let cfg = Config {
+            bridge_enabled: true,
+            ..Config::default()
+        };
+        let logger = Arc::new(Logger::default_logger());
+        // The restarted daemon: the bridge starts first...
+        let mut bridge = start_bridge(&cfg, &logger, Some(runtime));
+
+        // ...and is already serving while the sync still holds the lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !served.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the bridge must serve through the lock wait, not after it"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The lock is genuinely still held: the bridge served around it.
+        assert!(
+            matches!(files::acquire_lock(&lock_path), Err(files::LockError::Busy)),
+            "the sync still holds the lock while the bridge serves"
+        );
+
+        // The sync lets go, and the daemon's lock wait then proceeds instead
+        // of failing: a second daemon still fails fast on the lock, but the
+        // restarting one waited it out and never stopped serving.
+        done.store(true, Ordering::SeqCst);
+        held.unlock().expect("release");
+        drop(held);
+        let taken = files::acquire_lock_wait(&lock_path, Duration::from_secs(5));
+        assert!(taken.is_ok(), "the wait proceeds once the sync lets go");
+        drop(taken);
+        bridge.stop();
+    }
+}

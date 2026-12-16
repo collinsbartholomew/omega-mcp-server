@@ -374,13 +374,23 @@ mod tests {
             ),
         ]));
         let (providers, warnings) = discover_providers(&lookup, &families_for_test(), 99, "");
+        // The exported accounts are clean: every warning is the standing
+        // notice a family the research proves cannot serve ships with
+        // (`live: false`), never a verdict on an account the operator
+        // exported.
         for warning in &warnings {
             assert!(
-                warning.contains("Coarena"),
-                "unexpected warnings: {:?}",
-                warnings
+                warning.contains("accounts skipped: the family is disabled"),
+                "an exported account must not warn: {warning}"
             );
         }
+        // The deferred Coarena family is among the standing notices: the
+        // operator said "don't integrate yet", so its whole family is
+        // skipped as a family, not probed account by account.
+        assert!(
+            warnings.iter().any(|w| w.contains("Coarena")),
+            "the deferred family ships a standing notice: {warnings:?}"
+        );
         let ids: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
         assert_eq!(
             ids,
@@ -415,18 +425,31 @@ mod tests {
         assert!(joined.contains("duplicates"));
     }
 
+    /// The scenario an operator hits when a stale shell export outlives the
+    /// family it belonged to: account numbers outside the bound, a
+    /// non-numbered spelling, and a key whose family prefix the inventory
+    /// does not carry at all. None of them may produce a provider, and the
+    /// only warnings are the standing disabled-family notices — an unknown
+    /// family is not scanned, so its key is neither probed nor condemned.
     #[test]
     fn discover_providers_bounds_and_unknown_families() {
         let lookup = lookup_from(HashMap::from([
             ("NVIDIA_AGENT_0".to_string(), "nvapi-zero".to_string()),
             ("NVIDIA_AGENT_100".to_string(), "nvapi-hundred".to_string()),
             ("NVIDIA_AGENT_X".to_string(), "nvapi-x".to_string()),
-            ("COARENA_AGENT_1".to_string(), "coa-one".to_string()),
+            // A family the inventory does not carry. (Coarena is NOT the
+            // unknown family: it ships as a complete entry with
+            // `live: false`, so its accounts are skipped as a family and
+            // noticed as one — the standing-notice case asserted above.)
+            ("NOTAFAMILY_AGENT_1".to_string(), "coa-one".to_string()),
         ]));
         let (providers, warnings) = discover_providers(&lookup, &families_for_test(), 99, "");
         assert!(providers.is_empty(), "providers = {:?}", providers);
         for warning in &warnings {
-            assert!(warning.contains("Coarena"), "unexpected warning: {warning}");
+            assert!(
+                warning.contains("accounts skipped: the family is disabled"),
+                "only the standing disabled-family notices are allowed: {warning}"
+            );
         }
     }
 

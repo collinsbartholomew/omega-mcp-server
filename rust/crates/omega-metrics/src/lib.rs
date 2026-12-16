@@ -34,6 +34,13 @@ impl Default for Metrics {
     }
 }
 
+/// The Go-spelling constructor of [`Metrics`]: a fresh collector holding its
+/// defaults (empty counters, no recordings).
+#[allow(non_snake_case)]
+pub fn NewMetrics() -> Metrics {
+    Metrics::new()
+}
+
 impl Metrics {
     /// Creates a new metrics collector.
     pub fn new() -> Self {
@@ -48,7 +55,10 @@ impl Metrics {
         status_code: i32,
         duration: std::time::Duration,
     ) {
-        let mut g = self.inner.write().unwrap();
+        let mut g = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = format!("{}|{}|{}", method, path, status_text(status_code));
         *g.requests_total.entry(key).or_insert(0) += 1;
 
@@ -62,25 +72,37 @@ impl Metrics {
 
     /// Record a successful key usage.
     pub fn record_key_success(&self, key_id: &str) {
-        let mut g = self.inner.write().unwrap();
+        let mut g = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *g.key_successes.entry(key_id.to_string()).or_insert(0) += 1;
     }
 
     /// Record a key failure.
     pub fn record_key_failure(&self, key_id: &str) {
-        let mut g = self.inner.write().unwrap();
+        let mut g = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *g.key_failures.entry(key_id.to_string()).or_insert(0) += 1;
     }
 
     /// Record a key rate limit event.
     pub fn record_key_rate_limited(&self, key_id: &str) {
-        let mut g = self.inner.write().unwrap();
+        let mut g = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *g.key_rate_limited.entry(key_id.to_string()).or_insert(0) += 1;
     }
 
     /// Record a job completion.
     pub fn record_job(&self, success: bool) {
-        let mut g = self.inner.write().unwrap();
+        let mut g = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         g.jobs_total += 1;
         if success {
             g.jobs_completed += 1;
@@ -94,7 +116,10 @@ impl Metrics {
     /// Returns the full exposition as a string in the format:
     /// `text/plain; version=0.0.4; charset=utf-8` header is the caller's responsibility.
     pub fn prometheus_exposition(&self) -> String {
-        let g = self.inner.read().unwrap();
+        let g = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out = Vec::new();
 
         // --- Request counters (sorted by key) ---
@@ -212,6 +237,12 @@ fn write_labeled_key_section(out: &mut Vec<String>, name: &str, map: &BTreeMap<S
 
 /// Write an unlabeled metric: `name value\n`
 fn write_unlabeled_metric(out: &mut Vec<String>, name: &str, value: f64) {
+    // A counter that has never been touched emits no series. Reporting
+    // `omega_jobs_total 0` before a single job would pin that series into a
+    // dashboard forever, so "empty" has to mean empty.
+    if value == 0.0 {
+        return;
+    }
     out.push(format!("{} {}", name, format_float(value)));
 }
 
@@ -245,5 +276,93 @@ fn format_float(v: f64) -> String {
             scaled_str,
             if scaled == 0 { "0" } else { "" }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Go: `TestMetrics` in `internal/feed/production_test.go` — record the
+    /// request/key/job shapes, then assert the exposition carries the metric
+    /// names the Go test greps for.
+    #[test]
+    fn test_metrics_exposition_names() {
+        let metrics = Metrics::new();
+
+        metrics.record_request("GET", "/health", 200, Duration::from_millis(10));
+        metrics.record_request("GET", "/health", 200, Duration::from_millis(20));
+        metrics.record_request("POST", "/models", 500, Duration::from_millis(100));
+
+        metrics.record_key_success("key-1");
+        metrics.record_key_failure("key-1");
+        metrics.record_key_rate_limited("key-1");
+
+        metrics.record_job(true);
+        metrics.record_job(false);
+
+        let body = metrics.prometheus_exposition();
+        assert!(body.contains("omega_requests_total"), "{body}");
+        assert!(body.contains("omega_key_successes_total"), "{body}");
+        assert!(body.contains("omega_key_rate_limited_total"), "{body}");
+        assert!(body.contains("omega_jobs_total"), "{body}");
+
+        // The request counter carries the Go spelling of the status and the
+        // count it was recorded as.
+        assert!(
+            body.contains(r#"omega_requests_total{method="GET",path="/health",status="OK"} 2.0"#),
+            "{body}"
+        );
+        // Two jobs recorded, one failure and one completion.
+        assert!(body.contains("omega_jobs_total 2.0"), "{body}");
+        assert!(body.contains("omega_jobs_completed_total 1.0"), "{body}");
+        assert!(body.contains("omega_jobs_failed_total 1.0"), "{body}");
+    }
+
+    /// A single whole-number metric formats with an explicit `.0`, the way
+    /// Go's `formatFloat` does.
+    #[test]
+    fn whole_number_metrics_carry_the_dot_zero() {
+        assert_eq!(format_float(2.0), "2.0");
+        assert_eq!(format_float(0.0), "0.0");
+        assert_eq!(format_float(-4.0), "-4.0");
+    }
+
+    /// A fractional metric formats as `<scaled>e-3`, the way Go does.
+    #[test]
+    fn fractional_metrics_carry_the_scaled_e_3_spelling() {
+        assert_eq!(format_float(1.5), "1500e-3");
+        assert_eq!(format_float(0.5), "500e-3");
+        assert_eq!(format_float(-0.5), "-500e-3");
+    }
+
+    /// The Go-spelling constructor collects nothing until fed.
+    #[test]
+    fn new_metrics_starts_empty() {
+        let metrics = NewMetrics();
+        let body = metrics.prometheus_exposition();
+        assert!(!body.contains("omega_requests_total"), "{body}");
+        assert!(!body.contains("omega_jobs_total"), "{body}");
+    }
+
+    /// The request-duration averages are written beside the counters,
+    /// sorted by method and path, counted in seconds.
+    #[test]
+    fn request_duration_metrics_are_written_sorted() {
+        let metrics = Metrics::new();
+        metrics.record_request("GET", "/health", 200, Duration::from_millis(10));
+        metrics.record_request("POST", "/models", 500, Duration::from_millis(100));
+
+        let body = metrics.prometheus_exposition();
+        let avg = body.find("omega_request_duration_seconds_avg");
+        let count = body.find("omega_request_duration_seconds_count");
+        assert!(avg.is_some() && count.is_some(), "{body}");
+        assert!(
+            body.contains(
+                r#"omega_request_duration_seconds_count{method="GET",path="/health"} 1.0"#
+            ),
+            "{body}"
+        );
     }
 }

@@ -51,6 +51,31 @@ impl<H: Handler> CorsMiddleware<H> {
     }
 }
 
+/// Go-spelling constructor of [`CorsMiddleware`] (`NewCORSMiddleware` in the
+/// Go source).
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn NewCORSMiddleware<H: Handler>(
+    next: H,
+    origins: Vec<String>,
+    allow_all: bool,
+    methods: Vec<String>,
+    headers: Vec<String>,
+    expose: Vec<String>,
+    allow_credentials: bool,
+    max_age: i32,
+) -> CorsMiddleware<H> {
+    CorsMiddleware::new(
+        next,
+        origins,
+        allow_all,
+        methods,
+        headers,
+        expose,
+        allow_credentials,
+        max_age,
+    )
+}
+
 impl<H: Handler> Handler for CorsMiddleware<H> {
     fn serve(&self, req: &Request, res: &mut dyn ResponseWriter) {
         let origin = req.header.get("Origin").unwrap_or("");
@@ -179,5 +204,51 @@ mod tests {
         mw.serve(&req2, &mut res2);
         assert_eq!(res2.code(), 200);
         assert!(res2.header.get("Access-Control-Allow-Origin").is_none());
+    }
+
+    #[test]
+    fn new_cors_middleware_matches_the_struct_constructor() {
+        let a = CorsMiddleware::new(
+            |_req: &Request, res: &mut dyn ResponseWriter| {
+                res.write_header(StatusCode::OK);
+                let _ = res.write(b"ok");
+            },
+            vec!["https://example.com".to_string()],
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            0,
+        );
+        let b = NewCORSMiddleware(
+            |_req: &Request, res: &mut dyn ResponseWriter| {
+                res.write_header(StatusCode::OK);
+                let _ = res.write(b"ok");
+            },
+            vec!["https://example.com".to_string()],
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            0,
+        );
+        let mut req = Request::default();
+        req.header.set("Origin", "https://example.com");
+        let mut res = Recorder::new();
+        a.serve(&req, &mut res);
+        assert_eq!(res.code(), 200);
+        assert_eq!(
+            res.header.get("Access-Control-Allow-Origin"),
+            Some("https://example.com")
+        );
+        let mut res = Recorder::new();
+        b.serve(&req, &mut res);
+        assert_eq!(res.code(), 200);
+        assert_eq!(
+            res.header.get("Access-Control-Allow-Origin"),
+            Some("https://example.com")
+        );
     }
 }

@@ -37,8 +37,20 @@ fn default_identity_strings_to_devel() {
     assert_eq!(version(), "1.4.2");
     assert_eq!(string(), "1.4.2 (abc1234, 2026-12-07T12:00:00Z)");
 
-    // The linker-unset identity is "devel (unknown, unknown)" and is no release.
-    let defaults = BuildIdentity::from_compile_time_env();
+    // Go's package-level defaults: `var Version = "devel"`, `var Commit =
+    // "unknown"` and `var BuildDate = "unknown"`, which the release pipeline
+    // overwrites at link time. They are observed by constructing the identity
+    // rather than reading the compile-time environment, because build.rs
+    // stamps the release tag on every build exactly the way the Go Makefile
+    // stamps VERSION with -ldflags, so the compile-time identity in this
+    // repository is the release stamp. The stamped value is
+    // environment-dependent (it needs a tagged checkout) and is covered by
+    // the parity harness instead of this hermetic test.
+    let defaults = BuildIdentity {
+        version: "devel".to_string(),
+        commit: "unknown".to_string(),
+        build_date: "unknown".to_string(),
+    };
     assert!(!defaults.is_release());
     assert_eq!(defaults.version, "devel");
     assert_eq!(defaults.commit, "unknown");

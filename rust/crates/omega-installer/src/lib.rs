@@ -53,6 +53,71 @@ pub struct Plan {
     pub needs_root: bool,
 }
 
+/// Renders a file mode the way Go's `os.FileMode.String()` does.
+///
+/// The dry-run plan prints `write <path> (<mode>)` for every file step and the
+/// Go installer prints the symbolic form (`-rw-r--r--`), never the octal one,
+/// so the parity harness compares against Go's ten characters: the type bit,
+/// then `rwxrwxrwx` masked by the nine permission bits, with the setuid,
+/// setgid and sticky bits overwriting the matching execute position. The type
+/// bits are Go's `os` constants (`ModeDir` is 1<<31 and its neighbours sit
+/// just below it), which is what keeps a mode the Go installer stamps on the
+/// same characters Go would print.
+fn go_file_mode_string(mode: u32) -> String {
+    const MODE_DIR: u32 = 1 << 31;
+    const MODE_SYMLINK: u32 = 1 << 27;
+    const MODE_DEVICE: u32 = 1 << 26;
+    const MODE_NAMED_PIPE: u32 = 1 << 25;
+    const MODE_SOCKET: u32 = 1 << 24;
+    const MODE_SETUID: u32 = 1 << 23;
+    const MODE_SETGID: u32 = 1 << 22;
+    const MODE_CHAR_DEVICE: u32 = 1 << 21;
+    const MODE_STICKY: u32 = 1 << 20;
+    const MODE_IRREGULAR: u32 = 1 << 19;
+
+    let mut characters: Vec<u8> = Vec::with_capacity(10);
+    characters.push(b'-');
+    if mode & MODE_DIR != 0 {
+        characters[0] = b'd';
+    }
+    if mode & MODE_SYMLINK != 0 {
+        characters[0] = b'L';
+    }
+    if mode & MODE_NAMED_PIPE != 0 {
+        characters[0] = b'p';
+    }
+    if mode & MODE_SOCKET != 0 {
+        characters[0] = b'S';
+    }
+    if mode & MODE_DEVICE != 0 {
+        characters[0] = if mode & MODE_CHAR_DEVICE != 0 {
+            b'c'
+        } else {
+            b'D'
+        };
+    }
+    if mode & MODE_IRREGULAR != 0 {
+        characters[0] = b'?';
+    }
+    for (index, bit) in "rwxrwxrwx".bytes().enumerate() {
+        characters.push(if mode & (1 << (8 - index)) != 0 {
+            bit
+        } else {
+            b'-'
+        });
+    }
+    if mode & MODE_SETUID != 0 {
+        characters[3] = if characters[3] == b'x' { b's' } else { b'S' };
+    }
+    if mode & MODE_SETGID != 0 {
+        characters[6] = if characters[6] == b'x' { b's' } else { b'S' };
+    }
+    if mode & MODE_STICKY != 0 {
+        characters[9] = if characters[9] == b'x' { b't' } else { b'T' };
+    }
+    String::from_utf8(characters).expect("the mode characters are ascii")
+}
+
 impl Plan {
     /// Apply executes (or, in dry-run mode, prints) a plan. A nil logger is
     /// replaced by the default rather than panicking: cmd/setup calls Apply
@@ -63,7 +128,11 @@ impl Plan {
             if dry_run {
                 println!("[dry-run] {}", step.description);
                 if !step.write_file.is_empty() {
-                    println!("          write {} ({:o})", step.write_file, step.mode);
+                    println!(
+                        "          write {} ({})",
+                        step.write_file,
+                        go_file_mode_string(step.mode)
+                    );
                 }
                 if !step.command.is_empty() {
                     println!("          run {}", step.command.join(" "));
@@ -76,18 +145,64 @@ impl Plan {
                     std::fs::create_dir_all(dir)
                         .map_err(|e| format!("{}: {}", step.description, e))?;
                 }
-                std::fs::write(path, &step.content)
-                    .map_err(|e| format!("{}: {}", step.description, e))?;
+                // The binary lands on disk before anything stops: write a
+                // `.omega-<name>.new` sibling and rename it over the target so
+                // a reader never sees a half-written file and a crash leaves
+                // the previous binary intact. The sibling is on the same
+                // filesystem, so the rename is atomic on Unix; on Windows the
+                // rename falls back to remove+rename, which is the best the
+                // std API offers there.
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| format!("{}: write path has no file name", step.description))?;
+                let tmp_path = path.with_file_name(format!(".omega-{file_name}.new"));
+                let write_result = (|| -> Result<(), String> {
+                    std::fs::write(&tmp_path, &step.content)
+                        .map_err(|e| format!("{}: {}", step.description, e))?;
+                    #[cfg(unix)]
+                    {
+                        let mut permissions = std::fs::metadata(&tmp_path)
+                            .map_err(|e| format!("{}: {}", step.description, e))?
+                            .permissions();
+                        permissions.set_mode(step.mode);
+                        std::fs::set_permissions(&tmp_path, permissions)
+                            .map_err(|e| format!("{}: {}", step.description, e))?;
+                    }
+                    if let Err(rename_error) = std::fs::rename(&tmp_path, path) {
+                        // Windows cannot rename over an existing file; drop the
+                        // old binary and retry the rename.
+                        #[cfg(windows)]
+                        {
+                            std::fs::remove_file(path)
+                                .map_err(|e| format!("{}: {}", step.description, e))?;
+                            return std::fs::rename(&tmp_path, path).map_err(|e| {
+                                format!("{}: {} (after {})", step.description, e, rename_error)
+                            });
+                        }
+                        #[cfg(not(windows))]
+                        return Err(format!("{}: {}", step.description, rename_error));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = write_result {
+                    // A failed install must not leave the sibling behind.
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(error);
+                }
                 #[cfg(unix)]
                 {
-                    let mut permissions = std::fs::metadata(path)
-                        .map_err(|e| format!("{}: {}", step.description, e))?
-                        .permissions();
-                    permissions.set_mode(step.mode);
-                    std::fs::set_permissions(path, permissions)
+                    let directory = std::fs::File::open(path.parent().unwrap_or(Path::new(".")))
+                        .map_err(|e| format!("{}: {}", step.description, e))?;
+                    directory
+                        .sync_all()
                         .map_err(|e| format!("{}: {}", step.description, e))?;
                 }
-                eprintln!("installed file: {} ({:o})", step.write_file, step.mode);
+                eprintln!(
+                    "installed file: {} ({})",
+                    step.write_file,
+                    go_file_mode_string(step.mode)
+                );
             }
             if !step.command.is_empty() {
                 let output = Command::new(&step.command[0])
@@ -215,23 +330,69 @@ pub fn unit_identity(
 /// that is SUDO_USER, otherwise the current user. A system install manages
 /// that user's home (settings, client configs, session databases), so pointing
 /// the unit at root's home would leave it configuring the wrong machine.
-pub fn invoking_operator() -> (String, String) {
+pub fn invoking_operator() -> (String, String, String) {
     if let Ok(sudo_user) = env::var("SUDO_USER") {
         let sudo_user = sudo_user.trim().to_string();
         let sudo_home = home_by_name(&sudo_user);
         if !sudo_user.is_empty()
             && let Some(home) = sudo_home
         {
-            return (sudo_user, home);
+            let group = group_by_name(&sudo_user);
+            return (sudo_user, home, group);
         }
     }
     if let Ok(current) = current_user()
         && !current.home.is_empty()
     {
-        return (current.name, current.home);
+        return (
+            current.name.clone(),
+            current.home.clone(),
+            group_by_name(&current.name),
+        );
     }
     let home = env::var("HOME").unwrap_or_default();
-    (String::new(), home.trim().to_string())
+    (
+        "omega".to_string(),
+        home.trim().to_string(),
+        group_by_name(""),
+    )
+}
+
+/// group_by_name resolves a user's primary group name: the gid from the
+/// passwd entry, then the group entry for that gid. Mirrors Go's
+/// userGroupByName (plan_linux.go:208-219). Falls back to the user name, or
+/// "omega" when the name itself is empty, when either file is missing or the
+/// entry cannot be found.
+fn group_by_name(name: &str) -> String {
+    let effective = if name.is_empty() { "omega" } else { name };
+    let gid = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|body| {
+            body.lines().find_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() >= 4 && fields[0] == effective {
+                    Some(fields[3].to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    let Some(gid) = gid else {
+        return effective.to_string();
+    };
+    std::fs::read_to_string("/etc/group")
+        .ok()
+        .and_then(|body| {
+            body.lines().find_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() >= 4 && fields[2] == gid {
+                    Some(fields[0].to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| effective.to_string())
 }
 
 /// A passwd entry, the part of it the identity needs.
@@ -333,23 +494,20 @@ fn c_str_to_string(ptr: *const std::os::raw::c_char) -> String {
     }
 }
 
-// The unit templates, byte-for-byte the Go ones so the parity harness can diff
-// the generated files.
+// The Linux units, byte-for-byte the bodies in INSTALLER-CONTRACT.md section 6.
+// The identity block is the one variable part: it is present in system scope
+// and empty in --user scope, where systemd rejects User=/Group=.
 const SERVICE_UNIT: &str = "[Unit]
 Description=Omega auto-services (%s)
 After=network-online.target
+OnFailure=omega-auto-services-config-recovery.service
 
 [Service]
 Type=simple
 ExecStart=%s run
 Restart=always
 RestartSec=5
-# A system-tied service still belongs to the operator who installed it: the
-# home, the configs and the client files it manages are that user's, so the
-# daemon runs as them and never as root.
-%s
-# KillSignal/reload keep systemd from treating a normal exit as stopped
-WatchdogSec=0
+%sWatchdogSec=0
 UMask=0077
 Environment=OMEGA_PROBING_ENABLED=%s
 SyslogIdentifier=%s
@@ -357,10 +515,8 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 MemoryMax=512M
 MemoryHigh=256M
 TasksMax=64
-# Sandboxing: the daemon only writes its own state and the client configs it
-# manages, so everything else stays read-only and it gains no capabilities.
 NoNewPrivileges=true
-ProtectSystem=strict
+ProtectSystem=full
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
@@ -373,14 +529,47 @@ LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
-ReadWritePaths=%s/.local/state/omega-auto-services %s/.config/omega %s/.config/crush
+ReadWritePaths=%s/.local/state/omega-auto-services %s/.config/omega
 
 [Install]
 WantedBy=%s
 ";
 
+// CONFIG_RECOVERY_UNIT reverts the user's managed configs to their backups
+// when the daemon dies mid-write. The daemon service names it in OnFailure=,
+// so a force-killed daemon gets its configs rolled back instead of leaving
+// the operator with torn files. It is never enabled on its own; systemd
+// activates it only through the OnFailure= trigger, which is why it carries
+// no [Install] section. It runs `recover`, the same subcommand an operator
+// runs by hand.
+const CONFIG_RECOVERY_UNIT: &str = "[Unit]
+Description=Omega auto-services config recovery (%s)
+
+[Service]
+Type=oneshot
+ExecStart=%s recover
+%sUMask=0077
+Environment=OMEGA_PROBING_ENABLED=false
+SyslogIdentifier=%s-config-recovery
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadWritePaths=%s/.local/state/omega-auto-services %s/.config/omega
+";
+
 const SYNC_UNIT: &str = "[Unit]
-Description=Omega model sync (Crush/pi/Zed allowlists)
+Description=Omega model sync
 
 [Service]
 Type=oneshot
@@ -416,11 +605,14 @@ fn linux_install_plan(o: Options) -> Result<Plan, String> {
         .join(format!("{}.service", o.unit_name))
         .to_string_lossy()
         .to_string();
-    let (user_name, user_home) = invoking_operator();
-    let user_group = user_name.clone();
+    let (user_name, user_home, user_group) = invoking_operator();
     if user_home.is_empty() {
         return Err("resolve the installing user's home directory".to_string());
     }
+    let recovery_path = Path::new(&dir)
+        .join(format!("{}-config-recovery.service", o.unit_name))
+        .to_string_lossy()
+        .to_string();
     let plan = Plan {
         needs_root: !o.user,
         steps: Vec::new(),
@@ -435,6 +627,19 @@ fn linux_install_plan(o: Options) -> Result<Plan, String> {
             &unit_identity(o.user, &user_name, &user_group, &user_home),
             probing,
             target,
+            &user_home,
+        ),
+        command: Vec::new(),
+    });
+    // The recovery unit goes in before the daemon-reload so OnFailure=
+    // always resolves against a file that exists on disk.
+    steps.push(Step {
+        description: "config-recovery unit definition".to_string(),
+        write_file: recovery_path,
+        mode: 0o644,
+        content: config_recovery_unit_content(
+            &o,
+            &unit_identity(o.user, &user_name, &user_group, &user_home),
             &user_home,
         ),
         command: Vec::new(),
@@ -543,6 +748,10 @@ fn linux_uninstall_plan(o: Options) -> Result<Plan, String> {
             "rm".to_string(),
             "-f".to_string(),
             Path::new(&dir)
+                .join(format!("{}-config-recovery.service", o.unit_name))
+                .to_string_lossy()
+                .to_string(),
+            Path::new(&dir)
                 .join(format!("{}-sync.timer", o.unit_name))
                 .to_string_lossy()
                 .to_string(),
@@ -591,7 +800,6 @@ fn service_unit_content(
         .replacen("%s", &o.unit_name, 1)
         .replacen("%s", home, 1)
         .replacen("%s", home, 1)
-        .replacen("%s", home, 1)
         .replacen("%s", target, 1)
 }
 
@@ -604,6 +812,16 @@ fn sync_unit_content(o: &Options, identity: &str) -> String {
 
 fn sync_timer_content() -> String {
     SYNC_TIMER.replacen("%s", "30min", 1)
+}
+
+fn config_recovery_unit_content(o: &Options, identity: &str, home: &str) -> String {
+    CONFIG_RECOVERY_UNIT
+        .replacen("%s", &o.unit_name, 1)
+        .replacen("%s", &o.binary_path, 1)
+        .replacen("%s", identity, 1)
+        .replacen("%s", &o.unit_name, 1)
+        .replacen("%s", home, 1)
+        .replacen("%s", home, 1)
 }
 
 // ---- macOS (launchd) -------------------------------------------------------
@@ -619,6 +837,31 @@ const LAUNCHD_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
   <key>KeepAlive</key><true/>
 %s  <key>StandardOutPath</key><string>%s/%s.log</string>
   <key>StandardErrorPath</key><string>%s/%s.err</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>%s</string>
+    <key>XDG_CONFIG_HOME</key><string>%s/.config</string>
+    <key>OMEGA_PROBING_ENABLED</key><string>false</string>
+  </dict>
+</dict>
+</plist>
+";
+
+// launchd has no OnFailure= equivalent, so the recovery job cannot be wired
+// to fire on the daemon's failure the way systemd does it. It is installed
+// with RunAtLoad=false and loaded into the same domain, ready for an
+// operator (or a future failure hook) to `launchctl kickstart <domain>/<label>`;
+// it never runs on its own, so a healthy install never reverts configs.
+const RECOVERY_PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key>
+  <array><string>%s</string><string>recover</string></array>
+  <key>RunAtLoad</key><false/>
+%s  <key>StandardOutPath</key><string>%s/%s-config-recovery.log</string>
+  <key>StandardErrorPath</key><string>%s/%s-config-recovery.err</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key><string>%s</string>
@@ -770,8 +1013,34 @@ fn sync_plist_content(
     format_percents(SYNC_PLIST, &args)
 }
 
+fn recovery_plist_content(
+    recovery_label: &str,
+    binary: &str,
+    user_name_line: &str,
+    logs: &str,
+    unit_name: &str,
+    home: &str,
+) -> String {
+    let config = Path::new(home)
+        .join(".config")
+        .to_string_lossy()
+        .into_owned();
+    let args = [
+        recovery_label,
+        &xml_escape(binary),
+        user_name_line,
+        logs,
+        unit_name,
+        logs,
+        unit_name,
+        &xml_escape(home),
+        &xml_escape(&config),
+    ];
+    format_percents(RECOVERY_PLIST, &args)
+}
+
 fn darwin_install_plan(o: Options) -> Result<Plan, String> {
-    let (user_name, user_home) = invoking_operator();
+    let (user_name, user_home, _) = invoking_operator();
     darwin_install_plan_with(o, &user_name, &user_home)
 }
 
@@ -850,18 +1119,51 @@ fn darwin_install_plan_with(o: Options, user_name: &str, user_home: &str) -> Res
             command: vec![
                 "launchctl".to_string(),
                 "bootstrap".to_string(),
-                domain,
+                domain.clone(),
                 sync_path,
             ],
             ..Default::default()
         });
     }
+    // Recovery job: launchd cannot fire a second job when the daemon dies,
+    // so this job is loaded but inert (RunAtLoad=false) until an operator
+    // or a future failure hook kickstarts it.
+    let recovery_label = format!("{label}-config-recovery");
+    let recovery_path = Path::new(&dir)
+        .join(format!("{recovery_label}.plist"))
+        .to_string_lossy()
+        .to_string();
+    plan.steps.push(Step {
+        description: "config-recovery launchd definition".to_string(),
+        write_file: recovery_path.clone(),
+        mode: 0o644,
+        content: recovery_plist_content(
+            &recovery_label,
+            &o.binary_path,
+            &user_name_line,
+            &logs,
+            &o.unit_name,
+            user_home,
+        ),
+        command: Vec::new(),
+    });
+    plan.steps.push(Step {
+        description: "load the config-recovery job".to_string(),
+        command: vec![
+            "launchctl".to_string(),
+            "bootstrap".to_string(),
+            domain,
+            recovery_path,
+        ],
+        ..Default::default()
+    });
     Ok(plan)
 }
 
 fn darwin_uninstall_plan(o: Options) -> Result<Plan, String> {
     let dir = plist_dir(o.user);
     let label = format!("dev.omega.{}", o.unit_name);
+    let recovery_label = format!("{label}-config-recovery");
     let domain = darwin_domain(o.user);
     let steps = vec![
         Step {
@@ -870,6 +1172,15 @@ fn darwin_uninstall_plan(o: Options) -> Result<Plan, String> {
                 "launchctl".to_string(),
                 "bootout".to_string(),
                 format!("{domain}/{label}"),
+            ],
+            ..Default::default()
+        },
+        Step {
+            description: "unload the config-recovery job".to_string(),
+            command: vec![
+                "launchctl".to_string(),
+                "bootout".to_string(),
+                format!("{domain}/{recovery_label}"),
             ],
             ..Default::default()
         },
@@ -884,6 +1195,10 @@ fn darwin_uninstall_plan(o: Options) -> Result<Plan, String> {
                     .to_string(),
                 Path::new(&dir)
                     .join(format!("{label}-sync.plist"))
+                    .to_string_lossy()
+                    .to_string(),
+                Path::new(&dir)
+                    .join(format!("{recovery_label}.plist"))
                     .to_string_lossy()
                     .to_string(),
             ],
@@ -945,8 +1260,58 @@ fn sync_wrapper(home: &str) -> String {
     )
 }
 
+// recovery_task_xml builds the Task Scheduler document for the config-recovery
+// job. Windows has no service-failure hook that runs a command without also
+// taking over the restart actions (which INSTALLER-CONTRACT fixes as
+// restart/5000/restart/10000/restart/30000), so recovery is wired to the
+// Service Control Manager's 7036 event: "the <name> service entered the
+// stopped state". The event's EventData carries param1 (service name) and
+// param2 (new state); the XPath filter keeps the task silent for every
+// other service and for start events.
+fn recovery_task_xml(unit_name: &str, exe: &str) -> String {
+    let query = format!(
+        "<QueryList><Query Id=\"0\" Path=\"System\"><Select Path=\"System\">*[System[Provider[@Name='Service Control Manager'] and (EventID=7036)]] and *[EventData[Data[@Name='param1']='{unit}' and Data[@Name='param2']='stopped']]</Select></Query></QueryList>",
+        unit = xml_escape(unit_name),
+    );
+    let query = xml_escape(&query);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+         \x20 <RegistrationInfo>\n\
+         \x20   <Description>Revert managed client configs when the Omega auto-services service stops.</Description>\n\
+         \x20 </RegistrationInfo>\n\
+         \x20 <Triggers>\n\
+         \x20   <EventTrigger>\n\
+         \x20     <Subscription>{query}</Subscription>\n\
+         \x20   </EventTrigger>\n\
+         \x20 </Triggers>\n\
+         \x20 <Principals>\n\
+         \x20   <Principal id=\"Author\">\n\
+         \x20     <UserId>SYSTEM</UserId>\n\
+         \x20     <LogonType>ServiceAccount</LogonType>\n\
+         \x20     <RunLevel>HighestAvailable</RunLevel>\n\
+         \x20   </Principal>\n\
+         \x20 </Principals>\n\
+         \x20 <Settings>\n\
+         \x20   <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+         \x20   <StartWhenAvailable>true</StartWhenAvailable>\n\
+         \x20   <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+         \x20   <Enabled>true</Enabled>\n\
+         \x20 </Settings>\n\
+         \x20 <Actions Context=\"Author\">\n\
+         \x20   <Exec>\n\
+         \x20     <Command>{exe}</Command>\n\
+         \x20     <Arguments>recover</Arguments>\n\
+         \x20   </Exec>\n\
+         \x20 </Actions>\n\
+         </Task>\n",
+        query = query,
+        exe = xml_escape(exe),
+    )
+}
+
 fn windows_install_plan(o: Options) -> Result<Plan, String> {
-    let (_, user_home) = invoking_operator();
+    let (_, user_home, _) = invoking_operator();
     if user_home.trim().is_empty() {
         return Err("resolve the installing user's home directory".to_string());
     }
@@ -1052,6 +1417,32 @@ fn windows_install_plan(o: Options) -> Result<Plan, String> {
             ..Default::default()
         });
     }
+    // Config recovery: schtasks has no "run on service stop" trigger, so the
+    // task subscribes to the SCM's 7036 event (the <unit> service entered the
+    // stopped state) and runs `omega-auto-services recover` as SYSTEM. The
+    // file-based task definition is required for event triggers.
+    let recovery_task = format!("{}-config-recovery", o.unit_name);
+    let recovery_xml_path = format!("{dir}\\{recovery_task}.xml");
+    plan.steps.push(Step {
+        description: "config-recovery task definition".to_string(),
+        write_file: recovery_xml_path.clone(),
+        mode: 0o644,
+        content: recovery_task_xml(&o.unit_name, &exe),
+        command: Vec::new(),
+    });
+    plan.steps.push(Step {
+        description: "register the config-recovery task".to_string(),
+        command: vec![
+            "schtasks.exe".to_string(),
+            "/create".to_string(),
+            "/tn".to_string(),
+            recovery_task,
+            "/xml".to_string(),
+            recovery_xml_path,
+            "/f".to_string(),
+        ],
+        ..Default::default()
+    });
     // An installed application appears in Add/Remove Programs, with a working
     // uninstall entry; without it the only way back is a command line.
     plan.steps.push(Step {
@@ -1147,6 +1538,17 @@ fn windows_uninstall_plan(o: Options) -> Result<Plan, String> {
             ..Default::default()
         },
         Step {
+            description: "remove the config-recovery task".to_string(),
+            command: vec![
+                "schtasks.exe".to_string(),
+                "/delete".to_string(),
+                "/tn".to_string(),
+                format!("{}-config-recovery", o.unit_name),
+                "/f".to_string(),
+            ],
+            ..Default::default()
+        },
+        Step {
             description: "remove the Add/Remove Programs entry".to_string(),
             command: vec![
                 "reg.exe".to_string(),
@@ -1175,22 +1577,278 @@ fn windows_uninstall_plan(o: Options) -> Result<Plan, String> {
     })
 }
 
-// Platform-specific elevation functions
+// ---------------------------------------------------------------------------
+// Windows elevation
+//
+// The Windows install is the one path that cannot be reached without raising
+// the process: a double-clicked setup runs as the invoking operator, while the
+// install itself writes into Program Files and registers a service, which needs
+// Administrator (AGENTS.md rule 4: the tool lives system-wide). The seam is the
+// shape every other platform in this crate uses - a Windows body and a
+// non-Windows no-op - so the cross-compiled targets keep compiling and the
+// Linux suite keeps passing unchanged.
+//
+// The shell and token entry points come from windows-sys, whose import
+// libraries are the OS's own; no C is compiled and no build script is needed.
+// ERROR_CANCELLED is spelled out as a constant below instead of imported so
+// the refusal mapping stays a pure function the Linux suite can exercise.
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HINSTANCE};
+#[cfg(windows)]
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+#[cfg(windows)]
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+/// ShellExecuteW reports failure by returning a small integer rather than a
+/// negative one, so a result above this bound is an instance handle and a
+/// result at or below it is an error code.
+const SHELL_EXECUTE_SUCCEEDED_ABOVE: isize = 32;
+
+/// ERROR_CANCELLED, the value the shell leaves in GetLastError when the
+/// operator dismisses the elevation prompt. It means "declined", which is an
+/// ordinary refusal, not a defect worth a stack trace.
+const CANCELLED_BY_OPERATOR: u32 = 1223;
+
+/// is_elevated reports whether this process holds a full (elevated)
+/// Administrator token.
+///
+/// The token is the only question the UAC prompt turns on: a filtered token
+/// reports false even when its user is a member of Administrators, so reading
+/// group membership instead of `TokenIsElevation` would answer the wrong
+/// question and launch a second copy of the installer for nothing.
+///
+/// Off Windows there is no elevation token to read and nothing in this crate
+/// asks the question, so the no-op answers false. The Unix form of the same
+/// question - "may I write /usr/local/bin?" - is an euid question and is
+/// answered by the caller (`omega_autosvc::installcmd::is_privileged`), not
+/// here.
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    // SAFETY: every call below is handed either a handle this function owns or
+    // a pointer into its own frame, each one is checked before the value it
+    // wrote is read, and the token handle is closed on every path, so nothing
+    // outlives the call and no failure is ignored.
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        // TOKEN_ELEVATION is a single word of plain data, so zeroing it is a
+        // valid starting value and the read either fills it or fails cleanly.
+        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut returned: u32 = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        read != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+/// is_elevated is the no-op off Windows; see the Windows body for why.
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// elevation_refusal names why the shell would not re-execute this process, or
+/// returns None when it accepted the request.
+///
+/// It is kept free of the call itself so the mapping - including the cancelled
+/// prompt, which must read as a refusal rather than a crash - is testable on a
+/// host with no desktop and no UAC dialog.
+// Kept on the Linux build for the tests: only the Windows body calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn elevation_refusal(instance: isize, last_error: u32) -> Option<String> {
+    if instance > SHELL_EXECUTE_SUCCEEDED_ABOVE {
+        return None;
+    }
+    if last_error == CANCELLED_BY_OPERATOR {
+        return Some(
+            "the administrator prompt was dismissed, so the install did not run".to_string(),
+        );
+    }
+    Some(format!(
+        "the shell refused the administrator request (shell error {instance}, system error {last_error})"
+    ))
+}
+
+/// elevated_probe asks Windows to re-execute this process elevated, so the
+/// operator sees the UAC prompt a normal application setup shows and the
+/// elevated copy - not this one - carries out the privileged steps.
+///
+/// NOT TESTABLE HERE, and why: this host is Linux, so there is no shell to
+/// raise, no UAC dialog to accept or dismiss, and no Administrator token to
+/// hold or lack; the call either launches a real elevated process or fails for
+/// reasons that have nothing to do with the code. Everything the function
+/// depends on that *can* be decided without Windows is decided outside it - the
+/// quoting (`quote_arguments`) and the refusal mapping (`elevation_refusal`)
+/// are pure and are tested below.
+///
+/// The arguments are quoted per the Windows command-line convention rather than
+/// joined with a space, which is what the Go installer does and which splits
+/// any path containing one: `ShellExecuteW` hands the receiving process a
+/// single command line, so the quoting has to survive the round trip.
+#[cfg(windows)]
+pub fn elevated_probe(args: &[String]) -> Result<(), String> {
+    let executable =
+        env::current_exe().map_err(|e| format!("could not locate the running executable: {e}"))?;
+    let file = wide_from_os(executable.as_os_str());
+    let parameters = quote_arguments(args);
+    let verb = wide("runas");
+    // SAFETY: the three buffers above outlive the call and the shell copies
+    // what it needs from them; the zero window handle and the null working
+    // directory tell the shell to use the ones this process already has.
+    let instance: HINSTANCE = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    };
+    // SAFETY: reading the thread's last error has no preconditions.
+    let last_error = unsafe { GetLastError() };
+    match elevation_refusal(instance, last_error) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// elevated_probe is the no-op off Windows: nothing needs asking for.
+#[cfg(not(windows))]
+pub fn elevated_probe(_args: &[String]) -> Result<(), String> {
+    Ok(())
+}
+
+/// wide renders a string as the NUL-terminated UTF-16 the shell takes.
+#[cfg(windows)]
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// wide_from_os renders a path as NUL-terminated UTF-16, which is exact for
+/// Windows paths: the OS hands them to the process as UTF-16 already, so this
+/// is the one place a lossy conversion would corrupt the executable name.
+#[cfg(windows)]
+fn wide_from_os(value: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// quote_argument quotes one argument for the command line the elevated
+/// process parses back, following the rules `CommandLineToArgvW` applies: an
+/// argument holding whitespace or a double quote is wrapped in quotes, every
+/// double quote inside it is escaped with a backslash, and every backslash that
+/// runs into that escaped quote - or into the closing quote - is doubled so the
+/// parser reads it back as one backslash.
+///
+/// An empty argument is quoted too, so the re-exec receives an empty parameter
+/// rather than dropping the argument out of the vector entirely.
+fn quote_argument(argument: &str) -> String {
+    if argument.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quotes = argument.chars().any(|c| c.is_whitespace() || c == '"');
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    if needs_quotes {
+        quoted.push('"');
+    }
+    let mut pending_backslashes = 0usize;
+    for character in argument.chars() {
+        match character {
+            '"' => {
+                // 2n backslashes before the escaped quote: the parser splits the
+                // pairs and is left with one literal backslash each.
+                quoted.extend(std::iter::repeat_n('\\', pending_backslashes * 2));
+                quoted.push_str("\\\"");
+                pending_backslashes = 0;
+            }
+            '\\' => pending_backslashes += 1,
+            _ => {
+                quoted.extend(std::iter::repeat_n('\\', pending_backslashes));
+                pending_backslashes = 0;
+                quoted.push(character);
+            }
+        }
+    }
+    if needs_quotes {
+        // The closing quote is a quote too, so the run of backslashes ends
+        // where this one does and has to be doubled against it.
+        quoted.extend(std::iter::repeat_n('\\', pending_backslashes * 2));
+        quoted.push('"');
+    } else {
+        // Unquoted, the backslashes meet no quote and stay literal.
+        quoted.extend(std::iter::repeat_n('\\', pending_backslashes));
+    }
+    quoted
+}
+
+/// quote_arguments renders the argument vector as the NUL-terminated UTF-16
+/// command line `ShellExecuteW` passes to the re-executed process: one quoted
+/// argument per input, separated by a single space.
+///
+/// The quoting is the deliberate correction of the Go installer's
+/// `strings.Join(args, " ")`, which hands the elevated copy a line no argument
+/// containing a space survives.
+pub fn quote_arguments(args: &[String]) -> Vec<u16> {
+    let mut command_line = String::new();
+    for (index, argument) in args.iter().enumerate() {
+        if index > 0 {
+            command_line.push(' ');
+        }
+        command_line.push_str(&quote_argument(argument));
+    }
+    command_line
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
 
 /// ensure_elevated makes the Windows install behave like a normal application
 /// setup: a double-clicked installer runs as the invoking user, and the service
 /// registration needs Administrator, so the process re-executes itself with the
 /// "runas" verb and Windows shows its UAC prompt.
 ///
+/// The verdict is `Ok((true, None))` when an elevated copy has been launched and
+/// the caller should stop: that copy carries out the plan and this process
+/// returns to the operator, which is what Go's `WaitForElevated` - an empty
+/// function - amounts to as well. `ShellExecuteW` hands back no process handle,
+/// so there is no pid to wait on and the caller's exit is the wait.
+///
+/// `Err` is a refusal the caller logs, never a panic: Windows sets
+/// ERROR_CANCELLED when the prompt is dismissed.
+///
+/// NOT TESTABLE HERE: raising a real UAC prompt needs a Windows desktop, an
+/// interactive operator and an Administrator token. The crate's part of that
+/// path - the quoting and the refusal mapping - is tested below; the shell call
+/// itself is not, on this host or on any CI runner without a desktop.
+///
 /// On Unix, this is a no-op: the privilege model there is sudo-style, not UAC.
 #[cfg(windows)]
-pub fn ensure_elevated(_args: &[String]) -> Result<(bool, Option<u32>), String> {
-    // On Windows: check if already elevated, if not, spawn elevated child
-    // and return (true, Some(parent_pid)) so parent can wait
-    // TODO: Implement using Windows API ShellExecute with "runas" verb
-    // For now, just return not elevated (no, wait for parent)
-    let _ = _args;
-    Ok((false, None))
+pub fn ensure_elevated(args: &[String]) -> Result<(bool, Option<u32>), String> {
+    // Already elevated: the plan runs in this process, and prompting again
+    // would be a second copy of the installer for nothing.
+    if is_elevated() {
+        return Ok((false, None));
+    }
+    match elevated_probe(args) {
+        Ok(()) => Ok((true, None)),
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// ensure_elevated is a no-op off Windows
@@ -1277,11 +1935,31 @@ mod tests {
             "Environment=HOME=/home/omega",
             "Environment=OMEGA_PROBING_ENABLED=false",
             "MemoryMax=512M",
-            "ReadWritePaths=/home/omega/.local/state/omega-auto-services /home/omega/.config/omega /home/omega/.config/crush",
+            "ReadWritePaths=/home/omega/.local/state/omega-auto-services /home/omega/.config/omega",
+            "OnFailure=omega-auto-services-config-recovery.service",
             "WantedBy=multi-user.target",
         ] {
             assert!(content.contains(want), "unit is missing {want}:\n{content}");
         }
+        let unit_section = content.split("[Service]").next().unwrap_or_default();
+        assert!(
+            unit_section.contains("OnFailure=omega-auto-services-config-recovery.service"),
+            "OnFailure= belongs in [Unit]; systemd ignores it in [Service]:\n{content}"
+        );
+        // A client's config directory is that software's config directory,
+        // never an installation requirement: the sandbox whitelists only the
+        // tool's own state and config, and ProtectSystem=full keeps the
+        // system directories protected while leaving the operator's home
+        // writable for the client writers on every host.
+        assert!(
+            content.contains("ProtectSystem=full"),
+            "the daemon sandbox must be ProtectSystem=full so the client writers \
+             work on hosts whose home shares the root subvolume:\n{content}"
+        );
+        assert!(
+            !content.contains(".config/crush"),
+            "a client config directory must never be part of the installation:\n{content}"
+        );
         assert!(
             !content.contains("%s"),
             "an unreplaced placeholder remains:\n{content}"
@@ -1347,5 +2025,394 @@ mod tests {
         );
         assert!(service.content.contains("User="));
         assert!(service.content.contains("Environment=HOME="));
+    }
+
+    // ---- the darwin and windows plans -------------------------------------
+    //
+    // Both builders are pure string assembly and compile on every target, the
+    // way the dispatch comment on install_plan says, so their invariants are
+    // decided here on one machine: no launchd, no Service Control Manager, no
+    // plist on disk, no elevation prompt. The plan is read back the way an
+    // operator reads a --dry-run print.
+
+    #[test]
+    fn the_darwin_plan_carries_the_environment_and_the_right_logs() {
+        // System scope: the daemon logs to /var/log and runs as the installing
+        // operator, never as root.
+        let system = darwin_install_plan_with(
+            Options {
+                user: false,
+                ..options()
+            },
+            "omega",
+            "/home/omega",
+        )
+        .expect("the system plan");
+        assert!(
+            system.needs_root,
+            "a system daemon writes /Library/LaunchDaemons"
+        );
+        let daemon = system
+            .steps
+            .iter()
+            .find(|step| step.description == "launchd daemon definition")
+            .expect("the daemon step");
+        for want in [
+            "<key>EnvironmentVariables</key>",
+            "<key>HOME</key><string>/home/omega</string>",
+            "<key>OMEGA_PROBING_ENABLED</key><string>false</string>",
+            // A system daemon starts with an almost empty environment, so the
+            // operator's identity rides in the plist.
+            "<key>UserName</key><string>omega</string>",
+            "/var/log/omega-auto-services.log",
+        ] {
+            assert!(
+                daemon.content.contains(want),
+                "the plist is missing {want}:\n{}",
+                daemon.content
+            );
+        }
+        assert!(
+            daemon
+                .write_file
+                .ends_with("/Library/LaunchDaemons/dev.omega.omega-auto-services.plist"),
+            "the system plist does not live in /Library/LaunchDaemons: {}",
+            daemon.write_file
+        );
+
+        // User scope: the agent runs as the operator already, so no UserName,
+        // and it logs to the operator's own Library/Logs because a LaunchAgent
+        // cannot write /var/log.
+        let agent = darwin_install_plan_with(
+            Options {
+                user: true,
+                ..options()
+            },
+            "omega",
+            "/home/omega",
+        )
+        .expect("the user plan");
+        assert!(!agent.needs_root, "a LaunchAgent needs no root");
+        let agent_daemon = agent
+            .steps
+            .iter()
+            .find(|step| step.description == "launchd daemon definition")
+            .expect("the daemon step");
+        assert!(
+            agent_daemon
+                .content
+                .contains("<key>EnvironmentVariables</key>"),
+            "the agent plist must carry the environment:\n{}",
+            agent_daemon.content
+        );
+        assert!(
+            agent_daemon
+                .content
+                .contains("/home/omega/Library/Logs/omega-auto-services.log"),
+            "the agent must log to the operator's Library/Logs:\n{}",
+            agent_daemon.content
+        );
+        for unwanted in ["/var/log", "UserName"] {
+            assert!(
+                !agent_daemon.content.contains(unwanted),
+                "the agent plist must not carry {unwanted}:\n{}",
+                agent_daemon.content
+            );
+        }
+    }
+
+    #[test]
+    fn the_windows_plan_registers_the_service_its_environment_and_the_sync_wrapper() {
+        let plan = windows_install_plan(options()).expect("the windows plan");
+        assert!(
+            plan.needs_root,
+            "a service install writes privileged locations"
+        );
+
+        // sc.exe creates the service, arms the restart-on-failure recovery and
+        // starts it; without all three the daemon is installed but inert.
+        for verb in ["create", "failure", "start"] {
+            assert!(
+                plan.steps.iter().any(|step| {
+                    step.command.first().map(String::as_str) == Some("sc.exe")
+                        && step.command.get(1).map(String::as_str) == Some(verb)
+                }),
+                "sc.exe is never invoked with {verb}: {:#?}",
+                plan.steps
+                    .iter()
+                    .map(|step| step.command.join(" "))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let create = plan
+            .steps
+            .iter()
+            .find(|step| {
+                step.command.first().map(String::as_str) == Some("sc.exe")
+                    && step.command.get(1).map(String::as_str) == Some("create")
+            })
+            .expect("the service registration");
+        for want in ["omega-auto-services", "binPath=", "start=", "auto"] {
+            assert!(
+                create.command.iter().any(|arg| arg == want),
+                "the registration is missing {want}: {:?}",
+                create.command
+            );
+        }
+
+        // A Windows service starts with an almost empty environment, so the
+        // operator's rides in the registry.
+        let environment = plan
+            .steps
+            .iter()
+            .find(|step| step.description == "give the service the operator's environment")
+            .expect("the environment step");
+        for want in ["Environment", "REG_MULTI_SZ"] {
+            assert!(
+                environment.command.iter().any(|arg| arg == want),
+                "the registry step is missing {want}: {:?}",
+                environment.command
+            );
+        }
+        let entries = environment
+            .command
+            .iter()
+            .find(|arg| arg.starts_with("HOME="))
+            .expect("the environment value");
+        for want in [
+            "HOME=",
+            "USERPROFILE=",
+            "XDG_CONFIG_HOME=",
+            "OMEGA_PROBING_ENABLED=0",
+        ] {
+            assert!(
+                entries.contains(want),
+                "the environment is missing {want}: {entries}"
+            );
+        }
+
+        // schtasks cannot set a task's environment, so the model-sync schedule
+        // runs a wrapper that sets the same variables and then probes.
+        let wrapper = plan
+            .steps
+            .iter()
+            .find(|step| step.write_file.ends_with("omega-sync.cmd"))
+            .expect("the model-sync wrapper");
+        for want in [
+            "set HOME=",
+            "set OMEGA_PROBING_ENABLED=1",
+            "omega-auto-services.exe\" once",
+        ] {
+            assert!(
+                wrapper.content.contains(want),
+                "the wrapper is missing {want}:\n{}",
+                wrapper.content
+            );
+        }
+        let schedule = plan
+            .steps
+            .iter()
+            .find(|step| step.description == "register the model-sync scheduled task")
+            .expect("the schedule step");
+        assert!(
+            schedule
+                .command
+                .contains(&format!("\"{}\"", wrapper.write_file)),
+            "the schedule must run the wrapper: {:?}",
+            schedule.command
+        );
+    }
+
+    // ---- Windows elevation -------------------------------------------------
+    //
+    // The elevation path itself needs a desktop and a UAC prompt, so it cannot
+    // be exercised here (see the note on elevated_probe). What is decidable
+    // without Windows is decided here: whether the re-executed process receives
+    // the arguments it was given, how a refusal reads, and what the no-op every
+    // non-Windows target compiles to.
+
+    /// The command line `quote_arguments` builds, as Rust owns it.
+    fn command_line_of(args: &[&str]) -> String {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let line = quote_arguments(&owned);
+        String::from_utf16(&line[..line.len() - 1]).expect("the quoted line is utf-16")
+    }
+
+    /// The parse half of the Windows command-line convention, the rules
+    /// `CommandLineToArgvW` applies. Written from the documented rules rather
+    /// than from the quoting above, so one bug cannot hide on both sides.
+    fn parse_command_line(line: &[u16]) -> Vec<String> {
+        let text = String::from_utf16(&line[..line.len() - 1]).expect("the quoted line is utf-16");
+        let mut arguments: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut started = false;
+        let mut backslashes = 0usize;
+        for character in text.chars() {
+            match character {
+                '\\' => backslashes += 1,
+                '"' => {
+                    // 2n backslashes leave n literal ones; an odd remainder
+                    // escapes the quote itself instead of opening or closing.
+                    current.extend(std::iter::repeat_n('\\', backslashes / 2));
+                    if backslashes % 2 == 1 {
+                        current.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                    backslashes = 0;
+                    started = true;
+                }
+                ' ' | '\t' if !in_quotes => {
+                    // A backslash run that meets a delimiter rather than a
+                    // quote stays literal, exactly as it was written.
+                    current.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                    if started {
+                        arguments.push(std::mem::take(&mut current));
+                    }
+                    started = false;
+                }
+                _ => {
+                    current.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                    current.push(character);
+                    started = true;
+                }
+            }
+        }
+        current.extend(std::iter::repeat_n('\\', backslashes));
+        if started {
+            arguments.push(current);
+        }
+        arguments
+    }
+
+    /// The round trip the elevated copy performs: quote, then parse back.
+    fn round_trip(args: &[&str]) -> Vec<String> {
+        let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        parse_command_line(&quote_arguments(&owned))
+    }
+
+    #[test]
+    fn quoting_one_argument_leaves_it_bare() {
+        assert_eq!(command_line_of(&["--dry-run"]), "--dry-run");
+        assert!(
+            !command_line_of(&["--dry-run"]).contains('"'),
+            "an argument that needs no quoting must not be quoted"
+        );
+    }
+
+    #[test]
+    fn quoting_a_pair_separates_the_two_arguments() {
+        // The install directory is the case that matters: one argument, and
+        // the Go installer's space join split it in two.
+        assert_eq!(
+            command_line_of(&["uninstall", "C:\\Program Files\\Omega"]),
+            "uninstall \"C:\\Program Files\\Omega\""
+        );
+        assert_eq!(
+            round_trip(&["uninstall", "C:\\Program Files\\Omega"]),
+            vec!["uninstall", "C:\\Program Files\\Omega"]
+        );
+    }
+
+    #[test]
+    fn a_double_quote_inside_an_argument_survives() {
+        assert_eq!(command_line_of(&["a\"b"]), "\"a\\\"b\"");
+        assert_eq!(round_trip(&["a\"b"]), vec!["a\"b"]);
+    }
+
+    #[test]
+    fn an_empty_argument_survives() {
+        assert_eq!(command_line_of(&[""]), "\"\"");
+        assert_eq!(round_trip(&[""]), vec![""]);
+    }
+
+    #[test]
+    fn backslashes_around_a_closing_quote_stay_backslashes() {
+        assert_eq!(
+            round_trip(&["C:\\Program Files\\"]),
+            vec!["C:\\Program Files\\"]
+        );
+        assert_eq!(round_trip(&["a\\"]), vec!["a\\"]);
+        assert_eq!(round_trip(&["a\\\\", "b\"c"]), vec!["a\\\\", "b\"c"]);
+    }
+
+    #[test]
+    fn the_command_line_is_nul_terminated() {
+        let line = quote_arguments(&["a".to_string(), "b".to_string()]);
+        assert_eq!(line.last(), Some(&0), "the shell needs a terminator");
+        assert_eq!(line.len() - 1, "a b".encode_utf16().count());
+    }
+
+    #[test]
+    fn no_arguments_quote_to_an_empty_line() {
+        assert_eq!(quote_arguments(&[]), vec![0]);
+        assert_eq!(round_trip(&[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn whitespace_other_than_a_space_is_quoted_too() {
+        // The receiving parser splits on space and tab; anything else has to be
+        // wrapped so it cannot become a delimiter on the other side.
+        assert_eq!(round_trip(&["a\tb"]), vec!["a\tb"]);
+        assert_eq!(round_trip(&["a\nb"]), vec!["a\nb"]);
+    }
+
+    #[test]
+    fn a_dismissed_prompt_is_a_refusal_not_a_crash() {
+        let refusal =
+            elevation_refusal(5, CANCELLED_BY_OPERATOR).expect("a dismissal must be reported");
+        assert!(
+            refusal.contains("dismissed"),
+            "the refusal does not name the dismissal: {refusal}"
+        );
+    }
+
+    #[test]
+    fn a_shell_failure_names_itself() {
+        let refusal = elevation_refusal(2, 0).expect("a failed shell request must be reported");
+        assert!(
+            refusal.contains("shell error 2") && refusal.contains("system error 0"),
+            "the refusal does not name the codes: {refusal}"
+        );
+        assert!(
+            elevation_refusal(33, 0).is_none(),
+            "a result above the error bound is an instance handle, not a failure"
+        );
+    }
+
+    #[test]
+    fn is_elevated_answers_without_panicking() {
+        // On this host the answer is the documented no-op. On Windows it is
+        // whatever the token says, which an unelevated runner concludes is false
+        // and an elevated one cannot, so only the answering is asserted.
+        #[cfg(not(windows))]
+        assert!(!is_elevated(), "the non-Windows no-op must answer false");
+        let _ = is_elevated();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn every_non_windows_entry_point_is_a_no_op() {
+        // The prompt, the probe and the verdict: off Windows nothing is asked
+        // of the shell, so the caller reads "carry on in this process".
+        let no_arguments: Vec<String> = Vec::new();
+        let one_argument = vec!["install".to_string()];
+        let an_empty_argument = vec!["".to_string()];
+        for args in [&no_arguments, &one_argument, &an_empty_argument] {
+            assert_eq!(
+                ensure_elevated(args),
+                Ok((false, None)),
+                "the no-op changed for {args:?}"
+            );
+            assert_eq!(
+                elevated_probe(args),
+                Ok(()),
+                "the no-op changed for {args:?}"
+            );
+        }
+        assert!(!is_elevated());
     }
 }

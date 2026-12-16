@@ -15,4 +15,4 @@ path = "src/lib.rs"
 # written against std. The upstream client is ureq with rustls — the same
 # version the updater already pulls, so the workspace does not gain a second
 # TLS stack.
-ureq = { version = "3.3.0", default-features = true }
+ureq = { workspace = true }

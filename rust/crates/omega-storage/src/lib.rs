@@ -457,4 +457,25 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// Go: `TestContentTypeForExtension` in `internal/storage/storage_test.go`
+    /// — the Go table asserts the MIME type of each extension it names.
+    #[test]
+    fn content_type_for_extension_matches_the_go_table() {
+        let cases = [
+            (".png", "image/png"),
+            (".jpg", "image/jpeg"),
+            (".mp4", "video/mp4"),
+            (".wav", "audio/wav"),
+            (".glb", "model/gltf-binary"),
+            (".xyz", "application/octet-stream"),
+        ];
+        for (ext, want) in cases {
+            assert_eq!(
+                content_type_for_extension(ext),
+                want,
+                "content type for {ext:?}"
+            );
+        }
+    }
 }

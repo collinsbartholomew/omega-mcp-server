@@ -26,6 +26,10 @@ impl<H: Handler> RequestIdMiddleware<H> {
     }
 }
 
+/// Go spelling of [`RequestIdMiddleware`] (`RequestIDMiddleware` in the Go
+/// source).
+pub type RequestIDMiddleware<H> = RequestIdMiddleware<H>;
+
 impl<H: Handler> Handler for RequestIdMiddleware<H> {
     fn serve(&self, req: &Request, res: &mut dyn crate::http::ResponseWriter) {
         let request_id = match req.header.get(REQUEST_ID_HEADER).filter(|v| !v.is_empty()) {

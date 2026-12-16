@@ -1,122 +1,46 @@
 //! Rust port of the `auto-services` binary (Go: `omega/cmd/auto-services/main.go`).
 //!
 //! Go's entry point is two lines: apply the memory limit, then exit with
-//! `autosvc.Main(os.Args)`. This port does the same, with three commands
-//! dispatched here because `omega_autosvc::cli::main` does not wire them, and
-//! the rest delegated to it.
+//! `autosvc.Main(os.Args)`. This port does the same, with `install`,
+//! `uninstall` and `config` dispatched here because `omega_autosvc::cli::main`
+//! does not wire them (`providers` is wired in both, and dispatched here too
+//! so it runs before any config load), and the rest delegated to it.
 //!
 //! ## What is wired and what is not (the gaps)
 //!
 //! Wired and working:
 //! - `version`, `status`, `update`, `env refresh`, `token`, `media-fix`,
-//!   `write-*`, `run`, `once`, `help` — via [`omega_autosvc::cli::main`].
+//!   `run`, `once`, `help` — via [`omega_autosvc::cli::main`].
 //! - `install` / `uninstall` — via [`omega_autosvc::installcmd::run_installer_command`],
 //!   mirroring Go's dispatch order (before the config load).
+//! - `config` — via [`omega_autosvc::configcmd::run_config_command`], the whole
+//!   `configcmd.go` group (`path`, `show`, `get`, `set`, `unset`, `validate`,
+//!   `init`, `reset-defaults`).
+//! - `providers` — via [`omega_autosvc::configcmd::run_providers_command`], the
+//!   command-driven way to add a provider family (`providers add`), in the same
+//!   position before the config load so a settings file that does not load yet
+//!   cannot block adding the family that fixes it.
+//! - **All eight client writers** — `write_crushrc`, `write-zed`,
+//!   `write-codex`, `write-hermes`, `write-antigravity`, `write-goose`,
+//!   `write-deepai` and `write-claude` are ported and registered by
+//!   [`omega_autosvc::clients::client_writers`]. Crush RC is one of the eight,
+//!   not the only one.
 //!
-//! Named gaps, all of them honest failures rather than silent no-ops:
-//! - **The probing service is not ported.** Go's `service.go` (the engine that
-//!   probes every provider and rewrites allowlists) has no Rust counterpart,
-//!   so [`PendingService`] is installed as the [`DaemonService`]. Every
-//!   service-backed command therefore fails loudly: `once` reports a provider
-//!   failure and exits 1, `media-fix` exits 1, and the `run` loop logs the
-//!   gap every cycle instead of pretending to probe.
-//! - **The client writers are not ported.** `clients.go`, `zed.go`,
-//!   `goose.go`, `claude.go`, `crushrc.go`, `providerjson.go` and
-//!   `deepai.go` have no Rust counterpart, so every [`ClientWriter`] fails
-//!   with an error; `write-*` exits 1 and the daemon's write phase logs the
-//!   failure instead of rewriting nothing and reporting success.
-//! - **The `config` command is not ported.** `configcmd.go` has no Rust
-//!   module, so `config` prints an error and exits 2.
-//! - Not reachable here at all: `feed`, `bridge`, `project` (handled inside
-//!   `cli::main` with a not-ported message), and `register`, `recover`,
-//!   `agents` (usage error). The bridge runtime is not installed, so an
-//!   enabled bridge logs a warning and the daemon runs without it.
+//! `feed`, `project`, `register`, `recover`, `agents` and `repair` are wired
+//! inside [`omega_autosvc::cli::main`], which loads the configuration those
+//! commands need themselves. The bridge runtime is wired below: when the
+//! settings enable it, `omega_bridge::Server` is wrapped in the
+//! [`BridgeRuntime`] impl and passed to [`DaemonSurfaces`]; otherwise
+//! `bridge` stays `None` and an enabled bridge logs a warning in
+//! `cli::start_bridge` and the daemon runs without it.
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use omega_autosvc::cli::{
-    ClientWriter, ClientWriters, CycleReport, DaemonService, DaemonSurfaces, ProviderReport,
-};
-use omega_autosvc::mediafix::MediaFixConfig;
+use omega_autosvc::cli::{BridgeRuntime, DaemonSurfaces};
+use omega_autosvc::config::{Config, Provider};
+use omega_autosvc::service::Service;
 use omega_logging::Logger;
 use omega_runtime::apply_memory_limit;
-
-/// The gap every service-backed command reports.
-const SERVICE_GAP: &str = "the probing service (internal/autosvc/service.go) is not ported yet";
-/// The gap every client writer reports.
-const WRITERS_GAP: &str =
-    "the client writers (internal/autosvc/clients.go and friends) are not ported yet";
-
-/// Stand-in for the probing service until `service.go` is ported.
-///
-/// Every method reports the gap; nothing is faked. `run_cycle` yields one
-/// failed provider report so `once` exits 1 through the normal failure path,
-/// and the media-fix entry points return an error for the same reason.
-struct PendingService;
-
-impl DaemonService for PendingService {
-    fn run_cycle(&self) -> CycleReport {
-        CycleReport {
-            providers: vec![ProviderReport {
-                id: "probing-service".to_string(),
-                error: Some(SERVICE_GAP.to_string()),
-                ..ProviderReport::default()
-            }],
-            timed_out: false,
-        }
-    }
-
-    fn run_model_list_refresh(&self) {
-        eprintln!("omega-auto-services: model list refresh: {SERVICE_GAP}");
-    }
-
-    fn run_limit_recheck(&self) {
-        eprintln!("omega-auto-services: limit recheck: {SERVICE_GAP}");
-    }
-
-    fn run_media_fix(&self, _cfg: &MediaFixConfig) -> Result<i64, String> {
-        Err(SERVICE_GAP.to_string())
-    }
-
-    fn run_media_fix_before(
-        &self,
-        _cfg: &MediaFixConfig,
-        _deadline: Instant,
-    ) -> Result<i64, String> {
-        Err(SERVICE_GAP.to_string())
-    }
-
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-}
-
-/// The writers Go's `writeClientConfigs` refreshes, in Go's order, each wired
-/// to fail loudly until the writer modules are ported. `zed settings` keeps
-/// Go's conditional (it only runs when Zed is enabled).
-fn pending_writers() -> ClientWriters {
-    const WRITERS: &[(&str, bool)] = &[
-        ("crush rc", false),
-        ("zed settings", true),
-        ("codex config", false),
-        ("hermes config", false),
-        ("antigravity config", false),
-        ("goose config", false),
-        ("deepai-code config", false),
-        ("claude config", false),
-    ];
-    ClientWriters {
-        writers: WRITERS
-            .iter()
-            .map(|&(name, conditional)| ClientWriter {
-                name,
-                conditional,
-                write: Box::new(|_cfg, _logger| Err(WRITERS_GAP.to_string())),
-            })
-            .collect(),
-    }
-}
 
 fn main() {
     // Go: omega.ApplyMemoryLimit(os.Getenv("OMEGA_MEMORY_LIMIT_MIB")).
@@ -135,20 +59,351 @@ fn main() {
                 &logger,
             ));
         }
-        // configcmd.go has no Rust counterpart; fail honestly instead of
-        // falling through to a usage error that hides the gap.
+        // configcmd.go's whole group: `config path|show|get|set|unset|
+        // validate|init|reset-defaults`, dispatched here because
+        // cli::main does not wire it, exactly like install/uninstall.
         if command == "config" {
-            eprintln!(
-                "omega-auto-services config: the config command (internal/autosvc/configcmd.go) is not ported yet"
-            );
+            std::process::exit(omega_autosvc::configcmd::run_config_command(
+                &args[2..],
+                &logger,
+            ));
+        }
+        // The port's own group: `providers add --prefix <PREFIX> --base-url
+        // <URL> --wire-api <chat|responses> [...]`, which is the only way to
+        // add a provider family. Same position and same reason as config: the
+        // command edits the settings file and needs nothing else loaded.
+        if command == "providers" {
+            std::process::exit(omega_autosvc::configcmd::run_providers_command(
+                &args[2..],
+                &logger,
+            ));
+        }
+    }
+
+    // The bridge ships enabled (AGENTS.md rule 55): mint and pin its auth
+    // token before the config is loaded, so the bridge runtime built below and
+    // every client config written serve and join the same bridge. Only the
+    // commands that start the bridge or write client configs need it; read-only
+    // commands (status, config, version, ...) never trigger a write.
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some(
+            "run"
+                | "once"
+                | "bridge"
+                | "write-rc"
+                | "write-crushrc"
+                | "write-zed"
+                | "write-codex"
+                | "write-hermes"
+                | "write-antigravity"
+                | "write-goose"
+                | "write-deepai"
+                | "write-claude"
+        )
+    ) {
+        if let Err(error) = omega_autosvc::config::ensure_bridge_token() {
+            eprintln!("omega-auto-services: {error}");
             std::process::exit(2);
         }
     }
 
+    let cfg = match Config::load() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            eprintln!("omega-auto-services: configuration error: {error}");
+            std::process::exit(2);
+        }
+    };
+    // The bridge binds before the daemon lock and the client-config writes,
+    // mirroring Go's start order in `internal/autosvc/bridgecmd.go`; build it
+    // while `cfg` is still borrowed, before `Service::new` consumes it.
+    let bridge = bridge_runtime(&cfg);
+
+    let service = match Service::new(cfg, logger) {
+        Ok(service) => service,
+        Err(error) => {
+            eprintln!("omega-auto-services: could not create service: {error}");
+            std::process::exit(2);
+        }
+    };
+
     let surfaces = DaemonSurfaces {
-        service: Arc::new(PendingService),
-        writers: pending_writers(),
-        bridge: None,
+        service,
+        writers: omega_autosvc::clients::client_writers(),
+        bridge,
     };
     std::process::exit(omega_autosvc::cli::main(&args, surfaces));
+}
+
+/// The ported bridge as the daemon's `BridgeRuntime`.
+///
+/// Go: `bridgecmd.go` (`startBridge`, `bridge.New`). The catalog is built
+/// from the daemon's persisted state files before the listener binds, and
+/// the listener serves until the stop guard returned by
+/// [`omega_autosvc::cli::start_bridge`] drops.
+struct BridgeServer(omega_bridge::Server);
+
+impl BridgeRuntime for BridgeServer {
+    /// Go: `server.RefreshCatalog(ctx)` — local state-file reads only.
+    fn refresh_catalog(&self) -> Result<(), String> {
+        self.0.refresh_catalog()
+    }
+    /// Go: `server.Run(ctx)` — binds and serves until the listener closes.
+    /// Maps [`std::io::Error`] into the trait's [`String`] error.
+    fn serve(&self) -> Result<(), String> {
+        self.0.run().map_err(|error| error.to_string())
+    }
+    /// Tells the accept loop to return so the listener closes and the port is
+    /// released instead of hanging until the next client or `kill -9`.
+    /// Go: the `ctx.Done()` side of `server.Run(ctx)`.
+    fn stop(&self) {
+        self.0.stop();
+    }
+}
+
+/// The bridge account for one discovered provider.
+///
+/// The family's key header and its extra headers travel from
+/// `providers.families.<n>.api_key_header` / `.extra_headers` through the
+/// daemon's `Provider` (both discovery paths map them) into this account,
+/// so a family whose gateway wants `x-api-key` and its version headers gets
+/// exactly that instead of the bearer default. An empty header keeps the
+/// `Authorization: Bearer` shape every family had before the setting existed.
+fn bridge_account(provider: &Provider) -> omega_bridge::Account {
+    omega_bridge::Account {
+        id: provider.id.clone(),
+        family: provider.family(),
+        base_url: provider.client_base_url.clone(),
+        key: provider.key.clone(),
+        free_suffix: provider.free_suffix,
+        api_key_header: provider.api_key_header.clone(),
+        extra_headers: provider.extra_headers.clone(),
+    }
+}
+
+/// Builds the bridge runtime from the daemon configuration, mirroring
+/// Go's `bridgeConfig` (`internal/autosvc/bridgecmd.go`): one account per
+/// provider (`ID`, family lowercased with trailing digits stripped,
+/// `ClientBaseURL`, resolved key, `FreeSuffix`), plus `Bind`/`Port`,
+/// `AuthToken`, `AllowAnonymous`, `StateDir` (the provider dir) and
+/// `Cooldown` and the nine runtime tunables the operator set in
+/// `settings.bridge` (`bridge_tunables`).
+///
+/// Returns `None` when the bridge is disabled in settings
+/// (`cfg.bridge_enabled`, from `settings.bridge.enabled`); the daemon then
+/// runs without a bridge, exactly as Go's `startBridge` returns a no-op
+/// cancel for a disabled bridge.
+fn bridge_runtime(cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
+    if !cfg.bridge_enabled {
+        return None;
+    }
+    let accounts: Vec<omega_bridge::Account> = cfg
+        .providers
+        .iter()
+        .map(|provider| bridge_account(provider))
+        .collect();
+    let config = omega_bridge::Config {
+        bind: cfg.bridge_bind.clone(),
+        port: cfg.bridge_port as u16,
+        auth_token: cfg.bridge_token.clone(),
+        allow_anonymous: cfg.bridge_allow_anonymous,
+        state_dir: cfg.provider_dir.clone(),
+        accounts,
+        cooldown: cfg.bridge_cooldown,
+        // The nine tunables the operator set in the settings file. An
+        // operator who touches none of them gets exactly the values the
+        // bridge has always used, because the settings defaults carry them.
+        tunables: bridge_tunables(cfg),
+    };
+    Some(Arc::new(BridgeServer(omega_bridge::Server::new(config))))
+}
+
+/// The bridge's runtime tunables as the daemon's config carries them: the
+/// operator's `settings.bridge` values, each threaded straight through.
+///
+/// Go has no counterpart: its bridge reads its own constants and the
+/// settings tree carries no tunables. The port moved those values into
+/// settings (`omega-settings`' `Bridge` section, each clamped on load to the
+/// point below which it stops bounding anything), so this is the last link
+/// that lets an operator's value reach the bridge.
+///
+/// The field-for-field pairing with the bridge's own table is tested in both
+/// directions. `omega_bridge::BridgeTunables::defaults()`
+/// (`crates/omega-bridge/src/server.rs`) stays the library's zero-config
+/// fallback — the bridge's own tests build a server from it — and the
+/// settings defaults carry exactly those numbers, so a file that names none
+/// of the nine hands the bridge precisely what it defaults to. A number
+/// changed in one place and not the other shows up as a failing test rather
+/// than as a setting that quietly does nothing.
+fn bridge_tunables(cfg: &Config) -> omega_bridge::BridgeTunables {
+    omega_bridge::BridgeTunables {
+        call_timeout: cfg.bridge_call_timeout,
+        warmup_budget: cfg.bridge_warmup_budget,
+        overload_bench: cfg.bridge_overload_bench,
+        accept_poll: cfg.bridge_accept_poll,
+        // An `i64` in the settings tree (a JSON number) and a `usize` here.
+        // The loader clamps the setting to at least one, so a negative count
+        // can only come from a hand-built config; saturate instead of
+        // wrapping, so the bridge keeps serving connections.
+        max_connections: cfg.bridge_max_connections.max(0) as usize,
+        read_timeout: cfg.bridge_read_timeout,
+        write_timeout: cfg.bridge_write_timeout,
+        roster_ttl: cfg.bridge_roster_ttl,
+        models_timeout: cfg.bridge_models_timeout,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A fresh directory under the system temp dir, named uniquely per call.
+    /// `tempfile` is not a dependency of this binary crate, and the test
+    /// needs nothing from it beyond a unique path; the test removes the tree
+    /// when it is done reading it.
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "omega-cmd-auto-services-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the temp dir");
+        dir
+    }
+
+    /// The daemon's mapping, field for field: every value the operator can
+    /// set travels to the tunable the bridge reads it from, so a transposed
+    /// pair fails here instead of quietly swapping two budgets in a running
+    /// daemon. Each value is distinct for that reason.
+    #[test]
+    fn the_tunables_carry_the_daemon_configs_fields() {
+        let cfg = Config {
+            bridge_call_timeout: Duration::from_secs(90),
+            bridge_warmup_budget: Duration::from_secs(11),
+            bridge_overload_bench: Duration::from_secs(12),
+            bridge_accept_poll: Duration::from_millis(250),
+            bridge_max_connections: 64,
+            bridge_read_timeout: Duration::from_secs(13),
+            bridge_write_timeout: Duration::from_secs(14),
+            bridge_roster_ttl: Duration::from_secs(15),
+            bridge_models_timeout: Duration::from_secs(16),
+            ..Config::default()
+        };
+        let tunables = bridge_tunables(&cfg);
+        assert_eq!(tunables.call_timeout, Duration::from_secs(90));
+        assert_eq!(tunables.warmup_budget, Duration::from_secs(11));
+        assert_eq!(tunables.overload_bench, Duration::from_secs(12));
+        assert_eq!(tunables.accept_poll, Duration::from_millis(250));
+        assert_eq!(tunables.max_connections, 64);
+        assert_eq!(tunables.read_timeout, Duration::from_secs(13));
+        assert_eq!(tunables.write_timeout, Duration::from_secs(14));
+        assert_eq!(tunables.roster_ttl, Duration::from_secs(15));
+        assert_eq!(tunables.models_timeout, Duration::from_secs(16));
+    }
+
+    /// A negative count cannot reach the bridge from the settings loader —
+    /// `max_connections` is clamped to at least one there — so the daemon
+    /// saturates rather than wrapping it into an enormous ceiling.
+    #[test]
+    fn a_negative_connection_ceiling_saturates_instead_of_wrapping() {
+        let cfg = Config {
+            bridge_max_connections: -1,
+            ..Config::default()
+        };
+        assert_eq!(bridge_tunables(&cfg).max_connections, 0);
+    }
+
+    /// The operator's live file carries an AGENTROUTER family whose gateway
+    /// auths Anthropic-style, and that family's auth is the exact shape the
+    /// bridge must send: the load of the file through the daemon to the
+    /// built account, end to end, with no host touched. A daemon that drops
+    /// the header here is a WAF rejection on both model discovery and the
+    /// chat turn.
+    #[test]
+    fn the_operator_files_family_auth_reaches_the_bridge_account() {
+        let dir = test_dir("agentrouter-auth");
+        let settings_path = dir.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"providers":{"families":[
+            {"prefix":"AGENTROUTER","display_name":"AgentRouter","key_prefix":"sk-",
+             "base_url":"https://agentrouter.org/v1","client_base_url":"https://agentrouter.org/v1",
+             "enabled":true,
+             "api_key_header":"x-api-key",
+             "extra_headers":{
+                "User-Agent":"claude-cli/2.1.258 (external, sdk-cli)",
+                "anthropic-version":"2023-06-01",
+                "anthropic-beta":"max-tokens-2024-04-09"}}],
+             "accounts":{"AGENTROUTER_AGENT_1":"sk-live-one"}}}"#,
+        )
+        .unwrap();
+        let settings_file = settings_path.to_string_lossy().into_owned();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.to_string_lossy().into_owned();
+        let values = [
+            ("HOME", home.as_str()),
+            ("OMEGA_SETTINGS_FILE", settings_file.as_str()),
+        ];
+        let lookup = |name: &str| -> String {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+                .unwrap_or_default()
+        };
+        let cfg = omega_autosvc::config::load_config(&lookup).expect("the operator's file loads");
+
+        let agentrouter = cfg
+            .providers
+            .iter()
+            .find(|provider| provider.family() == "agentrouter")
+            .expect("the family's account was discovered");
+        assert_eq!(agentrouter.key, "sk-live-one");
+
+        let account = bridge_account(agentrouter);
+        assert_eq!(account.key, "sk-live-one");
+        assert_eq!(account.api_key_header, "x-api-key");
+        assert_eq!(
+            account.extra_headers.len(),
+            3,
+            "{:?}",
+            account.extra_headers
+        );
+        assert_eq!(account.extra_headers["anthropic-version"], "2023-06-01");
+        assert_eq!(
+            account.extra_headers["User-Agent"],
+            "claude-cli/2.1.258 (external, sdk-cli)"
+        );
+        assert_eq!(
+            account.extra_headers["anthropic-beta"],
+            "max-tokens-2024-04-09"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A family that names neither field — every shipped family today — keeps
+    /// the bearer default the bridge has always sent, so an existing
+    /// install changes nothing.
+    #[test]
+    fn a_default_family_leaves_the_bearer_default() {
+        let provider = Provider {
+            id: "nvidia1".to_string(),
+            key: "nvapi-live".to_string(),
+            client_base_url: "https://integrate.api.nvidia.com/v1".to_string(),
+            ..Provider::default()
+        };
+        let account = bridge_account(&provider);
+        assert_eq!(account.family, "nvidia");
+        assert!(account.api_key_header.is_empty());
+        assert!(account.extra_headers.is_empty());
+    }
 }

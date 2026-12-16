@@ -9,3 +9,13 @@ license.workspace = true
 [lib]
 name = "omega_mcp_feedclient"
 path = "src/lib.rs"
+
+[dependencies]
+# The feed client talks to the model-feed server over HTTP, so it needs the
+# same TLS-capable transport the bridge and the updater use. Declared here
+# rather than left as a "not implemented (std-only)" stub: a stub is a defect
+# (AGENTS.md rule 33) and the crate is unusable for its whole purpose without
+# a transport.
+ureq = { version = "3.3.0", default-features = false, features = ["rustls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

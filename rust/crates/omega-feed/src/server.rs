@@ -121,7 +121,7 @@ impl ModelFeedServer {
         };
         self.agents
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(agent_id.to_string(), agent.clone());
         eprintln!(
             "agent registered: agent={} capabilities={}",
@@ -132,7 +132,12 @@ impl ModelFeedServer {
 
     /// Records a heartbeat from an agent.
     pub fn heartbeat(&self, agent_id: &str) {
-        if let Some(agent) = self.agents.lock().unwrap().get_mut(agent_id) {
+        if let Some(agent) = self
+            .agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(agent_id)
+        {
             agent.last_heartbeat = SystemTime::now();
             agent.request_count += 1;
         }
@@ -140,18 +145,33 @@ impl ModelFeedServer {
 
     /// Records that an agent's call failed.
     pub fn record_error(&self, agent_id: &str) {
-        if let Some(agent) = self.agents.lock().unwrap().get_mut(agent_id) {
+        if let Some(agent) = self
+            .agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(agent_id)
+        {
             agent.error_count += 1;
         }
     }
 
     /// Pins a key to an agent for its exclusive use.
     pub fn assign_key_to_agent(&self, agent_id: &str, key_id: &str) -> Result<(), String> {
-        if !self.agents.lock().unwrap().contains_key(agent_id) {
+        if !self
+            .agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(agent_id)
+        {
             return Err(format!("agent {} not registered", agent_id));
         }
         self.key_pool.assign_key_to_agent(key_id, agent_id)?;
-        if let Some(agent) = self.agents.lock().unwrap().get_mut(agent_id) {
+        if let Some(agent) = self
+            .agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(agent_id)
+        {
             agent.assigned_key_id = key_id.to_string();
         }
         eprintln!("key assigned to agent: agent={} key={}", agent_id, key_id);
@@ -161,7 +181,10 @@ impl ModelFeedServer {
     /// Drops an agent and the key it held.
     pub fn release_agent(&self, agent_id: &str) {
         let key_id = {
-            let mut agents = self.agents.lock().unwrap();
+            let mut agents = self
+                .agents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match agents.remove(agent_id) {
                 Some(mut agent) => {
                     let key_id = std::mem::take(&mut agent.assigned_key_id);
@@ -190,7 +213,10 @@ impl ModelFeedServer {
     /// The key an agent holds, assigning a healthy one when it has none.
     pub fn get_key_for_agent(&self, agent_id: &str) -> Result<KeyInfo, String> {
         let assigned = {
-            let agents = self.agents.lock().unwrap();
+            let agents = self
+                .agents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             match agents.get(agent_id) {
                 Some(agent) => agent.assigned_key_id.clone(),
                 None => return Err(format!("agent {} not registered", agent_id)),
@@ -202,7 +228,12 @@ impl ModelFeedServer {
                 .key_pool
                 .get_healthy_key(agent_id)
                 .ok_or_else(|| format!("no healthy API keys available for agent {}", agent_id))?;
-            if let Some(agent) = self.agents.lock().unwrap().get_mut(agent_id) {
+            if let Some(agent) = self
+                .agents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_mut(agent_id)
+            {
                 agent.assigned_key_id = entry.id.clone();
             }
             entry.id
@@ -224,7 +255,13 @@ impl ModelFeedServer {
 
     /// Every registered agent, in registration order.
     pub fn get_agent_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.agents.lock().unwrap().keys().cloned().collect();
+        let mut ids: Vec<String> = self
+            .agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
@@ -232,7 +269,11 @@ impl ModelFeedServer {
     /// What the stats endpoint reports.
     pub fn get_stats(&self) -> ModelFeedStats {
         ModelFeedStats {
-            registered_agents: self.agents.lock().unwrap().len(),
+            registered_agents: self
+                .agents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
             healthy_keys: self.key_pool.get_healthy_count(),
             total_keys: self.key_pool.get_total_count(),
             key_stats: self.key_pool.get_stats(),

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 
 use crate::catalog::{CatalogEntry, JsonValue, object_get, parse_json_value};
-use crate::http::{Request, Response};
+use crate::http::{MAX_REQUEST_BODY, Request, Response};
 use crate::server::{
     ChatCall, ChatChunk, ChatUsage, ForwardError, Server, limit_message, reader_of,
     retry_after_header, take_body,
@@ -51,6 +51,26 @@ pub(crate) fn responses_error(
             .push(("Retry-After".to_string(), retry.to_string()));
     }
     response
+}
+
+/// anthropic_error renders the Anthropic error envelope so Claude Code can
+/// parse auth failures, invalid requests, and other errors. It mirrors the
+/// shape Go's writeAnthropicError uses.
+pub(crate) fn anthropic_error(status: u16, err_type: &str, message: &str) -> Response {
+    Response::json(
+        status,
+        &JsonValue::obj(vec![
+            ("type", JsonValue::str("error")),
+            (
+                "error",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::str(err_type)),
+                    ("message", JsonValue::str(message)),
+                ]),
+            ),
+        ])
+        .to_json(),
+    )
 }
 
 /// gemini_error mirrors the Gemini error envelope so client SDKs can parse it.
@@ -861,6 +881,11 @@ impl Server {
         if request.method != "POST" {
             return gemini_error(405, "method not allowed", "FAILED_PRECONDITION");
         }
+        // The same 32 MiB cap every surface applies: an oversized body answers
+        // 413 rather than being decoded, and never reaches a provider.
+        if request.body.len() as u64 > MAX_REQUEST_BODY {
+            return gemini_error(413, "request too large", "RESOURCE_EXHAUSTED");
+        }
         let Some(gemini) = parse_gemini(&request.body) else {
             return gemini_error(
                 400,
@@ -914,7 +939,7 @@ impl Server {
             return response;
         }
         if !account.is_empty() {
-            self.note_success(&account);
+            self.note_success(&account, &entry.id);
         }
         if stream {
             return Response::streaming(
@@ -943,7 +968,7 @@ mod tests {
     const BODY: &str = r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"#;
 
     fn bridge(accounts: Vec<Account>) -> Server {
-        let mut server = Server::new(Config {
+        let server = Server::new(Config {
             bind: "127.0.0.1".to_string(),
             port: 0,
             auth_token: "tok".to_string(),
@@ -951,6 +976,7 @@ mod tests {
             state_dir: String::new(),
             accounts,
             cooldown: Duration::from_secs(120),
+            ..Default::default()
         });
         server.set_catalog(vec![
             CatalogEntry {
@@ -987,6 +1013,9 @@ mod tests {
             family: "nvidia".to_string(),
             base_url: url.to_string(),
             key: format!("k{id}"),
+            free_suffix: false,
+            api_key_header: String::new(),
+            extra_headers: Default::default(),
         }
     }
 
@@ -1162,9 +1191,9 @@ mod tests {
         ));
         assert_eq!(response.status, 200, "{}", body_of(&response));
         assert!(body_of(&response).contains(r#""text":"rotated""#));
-        // The limited account stood down; the other one carries the next call.
-        assert!(server.account_cooling("1"));
-        assert!(!server.account_cooling("2"));
+        // The limited account stood down for that model; the other one carries the next call.
+        assert!(server.account_cooling("1", "nvidia/g:free"));
+        assert!(!server.account_cooling("2", "nvidia/g:free"));
     }
 
     #[test]
@@ -1273,5 +1302,61 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(r#""text":"get_"#), "{text}");
+    }
+
+    #[test]
+    fn an_oversized_gemini_body_is_too_large() {
+        let upstream = Loopback::json(r#"{"candidates":[]}"#);
+        let response = bridge(vec![account("1", upstream.url())]).route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            &"x".repeat(MAX_REQUEST_BODY as usize + 1),
+        ));
+        assert_eq!(response.status, 413);
+        assert!(
+            body_of(&response).contains(r#""status":"RESOURCE_EXHAUSTED""#),
+            "{body}",
+            body = body_of(&response)
+        );
+        assert!(
+            upstream.quiet(),
+            "an oversized body never reaches a provider"
+        );
+    }
+
+    #[test]
+    fn the_gemini_405_envelope_is_exact() {
+        let response = bridge(Vec::new()).route(&request(
+            "PUT",
+            "/v1beta/models/nvidia/plain:generateContent",
+            BODY,
+        ));
+        assert_eq!(response.status, 405);
+        assert_eq!(
+            body_of(&response),
+            r#"{"error":{"code":405,"message":"method not allowed","status":"FAILED_PRECONDITION"}}"#
+        );
+    }
+
+    #[test]
+    fn an_unknown_path_answers_the_route_list_without_credentials() {
+        let mut request = request("GET", "/nope", "");
+        request.headers.clear();
+        let response = bridge(Vec::new()).route(&request);
+        assert_eq!(response.status, 404);
+        let body = body_of(&response);
+        for route in [
+            "/v1/models",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/responses",
+            "/v1/messages",
+            "/v1beta/models",
+            "/v1beta/models/{model}:generateContent",
+            "/healthz",
+            "/health",
+        ] {
+            assert!(body.contains(route), "{route} missing from {body}");
+        }
     }
 }

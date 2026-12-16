@@ -11,7 +11,14 @@
 
 use std::collections::BTreeSet;
 
+use crate::defaults::equal_fold;
 use crate::settings::Settings;
+
+/// Records one validation problem, the way the nested `add` inside
+/// `Settings::validate` does: the field path and the reason on one line.
+fn note(problems: &mut Vec<String>, field: &str, reason: &str) {
+    problems.push(format!("{field}: {reason}"));
+}
 
 /// Reports whether a bind address only accepts local traffic.
 ///
@@ -28,6 +35,109 @@ pub fn is_loopback_bind(addr: &str) -> bool {
 /// Ported from `omega/internal/settings/validate.go` (`isFamilyPrefixRune`).
 pub fn is_family_prefix_rune(rune: char) -> bool {
     rune == '_' || rune.is_ascii_uppercase() || rune.is_ascii_digit()
+}
+
+/// Reports whether a software config path is one the writer can resolve on
+/// every platform: it must be anchored at the user's home (`~/…`) or at a
+/// Windows environment variable (`%USERPROFILE%…`, `%APPDATA%…`).
+///
+/// A bare relative path is the defect this exists to refuse. Resolved
+/// against the daemon's working directory it silently writes into a file
+/// nobody reads — the exact failure `rust/configs/software.40.md` names when
+/// it says "a wrong path writes into a file that is not read".
+pub fn is_anchored_config_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed.starts_with("~/") || trimmed.starts_with("%")
+}
+
+/// Checks the `software` inventory: every entry that is switched on must
+/// resolve to a real, platform-anchored config path on all three desktop
+/// platforms, and no entry may name a path that resolves to the working
+/// directory (AGENTS.md rule 26, rule 44 and rule 54).
+fn validate_software(software: &[crate::settings::SoftwareTarget], problems: &mut Vec<String>) {
+    const VERDICTS: &[&str] = &["FILE", "CLI", "MARKETPLACE-GUI", "API", "UNKNOWN", "NONE"];
+    const TRANSPORTS: &[&str] = &["stdio", "sse", "streamable_http"];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (index, entry) in software.iter().enumerate() {
+        let field = format!("software[{index}]");
+        let slug = entry.slug.trim();
+        if slug.is_empty() {
+            note(problems, &format!("{field}.slug"), "must not be empty");
+            continue;
+        }
+        if !seen.insert(slug.to_ascii_lowercase()) {
+            note(
+                problems,
+                &format!("{field}.slug"),
+                "duplicate software slug",
+            );
+        }
+        if !VERDICTS.contains(&entry.mcp_verdict.trim()) {
+            note(
+                problems,
+                &format!("{field}.mcp_verdict"),
+                "must be \"FILE\", \"CLI\", \"MARKETPLACE-GUI\", \"API\", \"UNKNOWN\" or \"NONE\"",
+            );
+        }
+        for transport in &entry.transports {
+            if !TRANSPORTS.contains(&transport.trim()) {
+                note(
+                    problems,
+                    &format!("{field}.transports"),
+                    "must contain only \"stdio\", \"sse\" and \"streamable_http\"",
+                );
+            }
+        }
+        // A file-installable client with no registration key cannot be
+        // written to: the renderer has nowhere to put the entry.
+        if entry.file_installable && entry.mcp_key.trim().is_empty() {
+            note(
+                problems,
+                &format!("{field}.mcp_key"),
+                "required when the client is file-installable",
+            );
+        }
+        if !entry.enabled {
+            continue;
+        }
+        for (platform, path) in [
+            ("config_path_linux", &entry.config_path_linux),
+            ("config_path_darwin", &entry.config_path_darwin),
+            ("config_path_windows", &entry.config_path_windows),
+        ] {
+            if path.trim().is_empty() {
+                note(
+                    problems,
+                    &format!("{field}.{platform}"),
+                    "must not be empty when the entry is enabled",
+                );
+            } else if !is_anchored_config_path(path) {
+                note(
+                    problems,
+                    &format!("{field}.{platform}"),
+                    "must be anchored at the home directory (~/) or a Windows environment variable (%), never a path relative to the working directory",
+                );
+            }
+        }
+    }
+}
+
+/// Reports whether a value may be used as an HTTP header name, which RFC
+/// 7230 §3.2 defines as a `token`: one or more of `!#$%&'*+-.^_`|~`, the
+/// digits and the ASCII letters, with no spaces, colons or control
+/// characters.
+///
+/// Go does not validate the family's key header, but a name outside the
+/// token set is dropped by the HTTP stack, so the key would travel as an
+/// anonymous request and every call on that family would fail. The port
+/// refuses it here instead, naming the offending header.
+pub fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| match byte {
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+            | b'`' | b'|' | b'~' => true,
+            byte => byte.is_ascii_alphanumeric(),
+        })
 }
 
 /// Accepts the identifiers Codex and goose can use as a provider id or a
@@ -247,7 +357,80 @@ impl Settings {
                     "must be \"chat\" or \"responses\"",
                 ),
             }
+            // The free-id marker is a settings datum, so a spelling the
+            // consumers do not know must be refused here rather than read
+            // as a guess downstream.
+            match family.free_marker.trim().to_ascii_lowercase().as_str() {
+                "" | "none" | ":free" | "-free" | "both" => {}
+                _ => add(
+                    &mut problems,
+                    &format!("{}.free_marker", field),
+                    "must be \"\", \"none\", \":free\", \"-free\" or \"both\"",
+                ),
+            }
+            // The auth shape is the datum AGENTS.md rule 15 turns on: "the
+            // auth token never travels in a URL query string except on the
+            // Gemini surface", whose contract requires `?key=`. A token in a
+            // URL lands in logs, shell history and crash reports, so the one
+            // exception is pinned to the one family whose contract needs it
+            // and every other family claiming it is refused here rather than
+            // discovered in a log file.
+            match family.auth.trim().to_ascii_lowercase().as_str() {
+                "" | "bearer" | "header" | "query" | "signature" | "basic" | "none" => {}
+                _ => add(
+                    &mut problems,
+                    &format!("{}.auth", field),
+                    "must be \"\", \"bearer\", \"header\", \"query\", \"signature\", \"basic\" or \"none\"",
+                ),
+            }
+            if family.auth.trim().eq_ignore_ascii_case("query")
+                && !equal_fold(&family.prefix, "GEMINI")
+            {
+                add(
+                    &mut problems,
+                    &format!("{}.auth", field),
+                    "a credential in a URL query string is allowed only on the Gemini surface (AGENTS.md rule 15)",
+                );
+            }
+            // A family that authenticates with its own header must name it:
+            // `auth: "header"` with an empty `api_key_header` would send the
+            // key as a bearer token to an upstream that refuses one, and the
+            // failure would look like a bad credential rather than a bad
+            // entry.
+            if family.auth.trim().eq_ignore_ascii_case("header")
+                && !valid_header_name(&family.api_key_header)
+            {
+                add(
+                    &mut problems,
+                    &format!("{}.api_key_header", field),
+                    "must name the family's own header when auth is \"header\"",
+                );
+            }
+            // The key header carries a secret, so a name that cannot be an
+            // HTTP header would be dropped by the stack and every call on
+            // the family would go out anonymous. An empty value is valid:
+            // it means the default `Authorization: Bearer`.
+            const HEADER_PROBLEM: &str =
+                "must be a valid HTTP header name (no spaces, colons or control characters)";
+            if !family.api_key_header.is_empty() && !valid_header_name(&family.api_key_header) {
+                add(
+                    &mut problems,
+                    &format!("{}.api_key_header", field),
+                    &format!("{:?} {}", family.api_key_header, HEADER_PROBLEM),
+                );
+            }
+            for name in family.extra_headers.keys() {
+                if !valid_header_name(name) {
+                    add(
+                        &mut problems,
+                        &format!("{}.extra_headers", field),
+                        &format!("{:?} {}", name, HEADER_PROBLEM),
+                    );
+                }
+            }
         }
+
+        validate_software(&self.software, &mut problems);
 
         if self.feed.enabled && self.feed.auth_token.is_empty() {
             add(
@@ -458,14 +641,11 @@ impl Settings {
             if self.bridge.port < 1 || self.bridge.port > 65535 {
                 add(&mut problems, "bridge.port", "must be between 1 and 65535");
             }
-            if self.bridge.auth_token.trim().is_empty() && !self.bridge.allow_anonymous {
-                add(
-                    &mut problems,
-                    "bridge.auth_token",
-                    "required when the bridge is enabled (it fronts paid keys); set \
-                     bridge.allow_anonymous=true to front it with no token",
-                );
-            }
+            // An enabled bridge with no token is not an error: the bridge is
+            // on by default, and the loader mints and pins a random token on
+            // first load (`ensure_bridge_token`), so an operator who sets no
+            // token still gets an authenticated bridge. Only the two
+            // genuinely contradictory configurations below are refused.
             // Anything other than loopback without a token is an open proxy
             // to the configured provider keys.
             if self.bridge.allow_anonymous && !is_loopback_bind(&self.bridge.bind) {
@@ -525,6 +705,38 @@ impl Settings {
         } else {
             Some(format!("settings invalid: {}", problems.join("; ")))
         }
+    }
+}
+
+/// Reports the values that load and run but work against each other.
+///
+/// This is the advisory channel, and it is separate from `validate` on
+/// purpose: everything here is a judgement call the operator is allowed to
+/// make, so a note never refuses the file the way a problem does. The caller
+/// decides whether to print it (`config validate` is the natural place).
+impl Settings {
+    /// Returns the advisory notes for this tree, empty when every value also
+    /// reads the way it was meant.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut notes: Vec<String> = Vec::new();
+        // The bridge tunables are checked whether or not the bridge is
+        // enabled. The file is the operator's intent, so a value that is
+        // wrong today is wrong the day they enable the bridge; and a warning
+        // about a section they never turn on costs nothing either way.
+        //
+        // An overload stand-down that outlasts the cooldown benches an
+        // account for longer after a busy queue than after a provider-side
+        // limit, which takes a key out of rotation that was never the
+        // problem. Each value is clamped on its own by `normalize`, so this
+        // is advice about the pair rather than a rule about either one.
+        if self.bridge.overload_bench > self.bridge.cooldown {
+            notes.push(format!(
+                "bridge.overload_bench: {} is longer than bridge.cooldown ({}); an account stands \
+                 down for longer after an overload than it would after a limit",
+                self.bridge.overload_bench, self.bridge.cooldown
+            ));
+        }
+        notes
     }
 }
 
@@ -589,9 +801,13 @@ mod tests {
         assert!(open_bridge("127.0.0.1").validate().is_none());
         assert!(open_bridge("0.0.0.0").validate().is_some());
 
+        // An enabled bridge with no token is no longer a hard error: the
+        // bridge ships enabled and the loader mints and pins a token on
+        // first load (`ensure_bridge_token`), so the empty-token default
+        // validates.
         let mut settings = defaults("/home/test");
         settings.bridge.enabled = true;
-        assert!(settings.validate().is_some());
+        assert!(settings.validate().is_none());
     }
 
     #[test]
@@ -610,6 +826,116 @@ mod tests {
         // Opening the bridge with no token on loopback is still fine.
         settings.bridge.auth_token = String::new();
         assert_eq!(settings.validate(), None);
+    }
+
+    /// Every accepted spelling of `free_marker` validates, and a spelling
+    /// outside the set is refused with the set named.
+    #[test]
+    fn family_free_marker_names_its_accepted_set() {
+        let mut settings = defaults("/home/test");
+        // The shipped defaults are valid, NVIDIA's "marks nothing" value
+        // included.
+        assert_eq!(settings.validate(), None);
+
+        for spelling in ["", "none", ":free", "-free", "both"] {
+            settings.providers.families[0].free_marker = spelling.to_string();
+            assert_eq!(
+                settings.validate(),
+                None,
+                "{spelling:?} must be an accepted free_marker"
+            );
+        }
+
+        settings.providers.families[0].free_marker = "colon".to_string();
+        let error = settings
+            .validate()
+            .expect("an unknown spelling must be refused");
+        assert!(
+            error.contains("providers.families[0].free_marker"),
+            "the error must name the field: {error}"
+        );
+        // The accepted set is named the way the other validations name theirs.
+        for want in [":free", "-free", "both", "none"] {
+            assert!(
+                error.contains(want),
+                "the error must name {want:?}: {error}"
+            );
+        }
+        assert!(
+            !error.contains("providers.families[0].wire_api"),
+            "only the marker is wrong here: {error}"
+        );
+    }
+
+    /// A family's key header and its extra-header names must be HTTP header
+    /// tokens: a name the stack cannot carry would send every request
+    /// anonymous. An empty key header is valid (it means the default), and
+    /// every refusal names the offending header.
+    #[test]
+    fn family_key_header_must_be_a_valid_header_name() {
+        let mut settings = defaults("/home/test");
+        assert_eq!(settings.validate(), None);
+
+        // An empty value means the default `Authorization: Bearer`.
+        settings.providers.families[0].api_key_header = String::new();
+        assert_eq!(settings.validate(), None);
+
+        for name in [
+            "x-api-key",
+            "Authorization",
+            "X_Goog_Api_Key",
+            "anthropic-beta",
+        ] {
+            settings.providers.families[0].api_key_header = name.to_string();
+            assert_eq!(
+                settings.validate(),
+                None,
+                "{name:?} must be a valid header name"
+            );
+        }
+
+        settings.providers.families[0].api_key_header = "x api key".to_string();
+        let error = settings.validate().expect("a space must be refused");
+        assert!(
+            error.contains("providers.families[0].api_key_header"),
+            "the error must name the field: {error}"
+        );
+        assert!(
+            error.contains("x api key"),
+            "the error must name the offending header: {error}"
+        );
+
+        settings.providers.families[0].api_key_header = "Authorization:".to_string();
+        let error = settings.validate().expect("a colon must be refused");
+        assert!(error.contains("api_key_header"), "{error}");
+
+        settings.providers.families[0].api_key_header = "x-api-key\n".to_string();
+        let error = settings
+            .validate()
+            .expect("a control character must be refused");
+        assert!(error.contains("api_key_header"), "{error}");
+
+        settings.providers.families[0].api_key_header = String::new();
+        // The extra headers obey the same rule, and a well-formed set passes.
+        settings.providers.families[0]
+            .extra_headers
+            .insert("User-Agent".to_string(), "claude-cli/2.1".to_string());
+        assert_eq!(settings.validate(), None);
+
+        settings.providers.families[0]
+            .extra_headers
+            .insert("bad header".to_string(), "v".to_string());
+        let error = settings
+            .validate()
+            .expect("an extra header name with a space must be refused");
+        assert!(
+            error.contains("providers.families[0].extra_headers"),
+            "the error must name the field: {error}"
+        );
+        assert!(
+            error.contains("bad header"),
+            "the error must name the offending header: {error}"
+        );
     }
 
     #[test]
@@ -633,5 +959,55 @@ mod tests {
                 "validation error missing {want:?}: {error}"
             );
         }
+    }
+
+    /// An overload stand-down that outlasts the cooldown is advice, not a
+    /// refusal: the file still validates, the value is not rewritten, and the
+    /// note names both fields so the operator can pick which one to move.
+    #[test]
+    fn overload_bench_above_the_cooldown_warns_without_refusing() {
+        let mut settings = defaults("/home/test");
+        // The shipped defaults sit inside the cooldown, so nothing to say.
+        assert!(settings.warnings().is_empty());
+
+        settings.bridge.overload_bench = crate::duration::Duration(5 * 60 * 1_000_000_000);
+        let notes = settings.warnings();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("bridge.overload_bench"),
+            "the note must name the field: {}",
+            notes[0]
+        );
+        assert!(notes[0].contains("bridge.cooldown"), "{}", notes[0]);
+        // A warning never becomes an error, and never becomes a clamp either.
+        assert_eq!(settings.validate(), None);
+        assert_eq!(
+            settings.bridge.overload_bench,
+            crate::duration::Duration(5 * 60 * 1_000_000_000)
+        );
+
+        // At the cooldown itself there is nothing to warn about: an account
+        // may stand down exactly as long as a limit benches it.
+        settings.bridge.overload_bench = settings.bridge.cooldown;
+        assert!(settings.warnings().is_empty());
+    }
+
+    /// The advisory is not gated on `bridge.enabled`: the file is the
+    /// operator's intent, so a value that is wrong while the bridge is off is
+    /// wrong the day they turn it on.
+    #[test]
+    fn overload_bench_warns_even_while_the_bridge_is_disabled() {
+        let mut settings = defaults("/home/test");
+        // The bridge ships enabled (rule 55); this test is about the disabled
+        // case, so turn it off explicitly.
+        settings.bridge.enabled = false;
+        assert!(!settings.bridge.enabled);
+        settings.bridge.overload_bench = crate::duration::Duration(10 * 60 * 1_000_000_000);
+        let notes = settings.warnings();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("bridge.overload_bench"), "{}", notes[0]);
+        // The disabled bridge still validates, which is the point of keeping
+        // the note out of `validate`.
+        assert_eq!(settings.validate(), None);
     }
 }

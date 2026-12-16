@@ -43,7 +43,11 @@ pub fn default_zed_settings_path(home: &str, getenv: &dyn Fn(&str) -> String) ->
 /// from its own config dir (`~/.config/goose` on Linux and macOS), not from
 /// `XDG_CONFIG_HOME`, so the two must not be mixed up.
 #[cfg(unix)]
-pub fn default_goose_providers_dir(home: &str) -> String {
+pub fn default_goose_providers_dir(home: &str, getenv: &dyn Fn(&str) -> String) -> String {
+    // goose reads its providers from the home config dir on Unix, not from an
+    // environment variable; the parameter keeps one signature across platforms
+    // (and the daemon's injectable env lookup) and is deliberately unused here.
+    let _ = getenv;
     join(&[home, ".config", "goose", "custom_providers"])
 }
 
@@ -54,7 +58,7 @@ pub fn default_goose_providers_dir(home: &str) -> String {
 ///
 /// Ported from `omega/internal/settings/goosepath_windows.go`.
 #[cfg(windows)]
-pub fn default_goose_providers_dir(home: &str) -> String {
+pub fn default_goose_providers_dir(home: &str, getenv: &dyn Fn(&str) -> String) -> String {
     let mut base = getenv("APPDATA");
     if base.is_empty() {
         base = join(&[home, "AppData", "Roaming"]);
@@ -96,8 +100,9 @@ mod tests {
     #[test]
     fn default_goose_providers_dir_ignores_xdg() {
         let home = "/home/omega";
+        let no_env = |_: &str| String::new();
         assert_eq!(
-            default_goose_providers_dir(home),
+            default_goose_providers_dir(home, &no_env),
             "/home/omega/.config/goose/custom_providers"
         );
     }
@@ -135,7 +140,16 @@ mod tests {
     #[test]
     fn default_goose_providers_dir_uses_block() {
         let home = "C:\\Users\\test";
-        let got = default_goose_providers_dir(home);
-        assert!(got.to_lowercase().contains("block"), "{got}");
+        let getenv = |key: &str| {
+            if key == "APPDATA" {
+                return "C:\\Users\\test\\AppData\\Roaming".to_string();
+            }
+            String::new()
+        };
+        let got = default_goose_providers_dir(home, &getenv);
+        assert!(
+            got == "C:\\Users\\test\\AppData\\Roaming\\Block\\goose\\config\\custom_providers",
+            "{got}"
+        );
     }
 }

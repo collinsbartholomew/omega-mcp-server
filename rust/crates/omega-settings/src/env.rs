@@ -634,6 +634,64 @@ fn apply_env_rest(settings: &mut Settings, lookup: &dyn Fn(&str) -> String) -> R
         "OMEGA_BRIDGE_COOLDOWN_SECONDS",
         0,
     )?;
+    // The nine bridge tunables. The floors are the ones `normalize` clamps
+    // to, so an override that arrives on its own still lands sane; the accept
+    // poll passes no floor because its window (100ms..10s) is two-sided and
+    // an integer number of seconds always sits inside it.
+    set_seconds(
+        &mut settings.bridge.call_timeout,
+        lookup,
+        "OMEGA_BRIDGE_CALL_TIMEOUT_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.warmup_budget,
+        lookup,
+        "OMEGA_BRIDGE_WARMUP_BUDGET_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.overload_bench,
+        lookup,
+        "OMEGA_BRIDGE_OVERLOAD_BENCH_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.accept_poll,
+        lookup,
+        "OMEGA_BRIDGE_ACCEPT_POLL_SECONDS",
+        0,
+    )?;
+    set_int(
+        &mut settings.bridge.max_connections,
+        lookup,
+        "OMEGA_BRIDGE_MAX_CONNECTIONS",
+        1,
+    )?;
+    set_seconds(
+        &mut settings.bridge.read_timeout,
+        lookup,
+        "OMEGA_BRIDGE_READ_TIMEOUT_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.write_timeout,
+        lookup,
+        "OMEGA_BRIDGE_WRITE_TIMEOUT_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.roster_ttl,
+        lookup,
+        "OMEGA_BRIDGE_ROSTER_TTL_SECONDS",
+        60 * 1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.models_timeout,
+        lookup,
+        "OMEGA_BRIDGE_MODELS_TIMEOUT_SECONDS",
+        1_000_000_000,
+    )?;
     set_bool(
         &mut settings.bridge.mcp.enabled,
         lookup,
@@ -743,6 +801,8 @@ pub fn loose_duration(field: &mut Duration, lookup: &dyn Fn(&str) -> String, nam
 mod tests {
     use super::*;
     use crate::defaults::defaults;
+    use crate::load::load;
+    use std::fs;
 
     fn lookup_from<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> String + 'a {
         move |key: &str| {
@@ -836,5 +896,86 @@ mod tests {
         // The loose setter keeps the previous value on a parse failure.
         assert_eq!(settings.server.port, 8080);
         assert_eq!(settings.nvidia.timeout.0, 45 * 1_000_000_000);
+    }
+
+    #[test]
+    fn env_wins_over_the_file_through_load() {
+        let dir = crate::testutil::temp_dir("env-precedence");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).expect("create home");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            b"{\"autoservices\":{\"interval\":\"5m\",\"concurrency\":8}}",
+        )
+        .expect("write seed");
+        let home_text = home.to_str().expect("utf8 home").to_string();
+        let lookup = move |key: &str| {
+            if key == "HOME" {
+                home_text.clone()
+            } else if key == "OMEGA_INTERVAL_SECONDS" {
+                "120".to_string()
+            } else {
+                String::new()
+            }
+        };
+        let loaded = load(path.to_str().expect("utf8 path"), &lookup).expect("load");
+        // Environment wins over the file.
+        assert_eq!(loaded.auto_services.interval, Duration(120 * 1_000_000_000));
+        // The file value stands where the environment is silent.
+        assert_eq!(loaded.auto_services.concurrency, 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The nine bridge tunables read from `OMEGA_BRIDGE_*` variables named
+    /// after their settings keys, so a one-off override never requires
+    /// editing the file. The floors match the ones `normalize` applies, which
+    /// is what keeps an override that arrives on its own sane.
+    #[test]
+    fn bridge_tunables_read_from_the_environment() {
+        let mut settings = defaults("/home/test");
+        apply_env(
+            &mut settings,
+            &lookup_from(&[
+                ("OMEGA_BRIDGE_CALL_TIMEOUT_SECONDS", "600"),
+                ("OMEGA_BRIDGE_WARMUP_BUDGET_SECONDS", "45"),
+                ("OMEGA_BRIDGE_OVERLOAD_BENCH_SECONDS", "15"),
+                ("OMEGA_BRIDGE_ACCEPT_POLL_SECONDS", "2"),
+                ("OMEGA_BRIDGE_MAX_CONNECTIONS", "128"),
+                ("OMEGA_BRIDGE_READ_TIMEOUT_SECONDS", "30"),
+                ("OMEGA_BRIDGE_WRITE_TIMEOUT_SECONDS", "30"),
+                ("OMEGA_BRIDGE_ROSTER_TTL_SECONDS", "3600"),
+                ("OMEGA_BRIDGE_MODELS_TIMEOUT_SECONDS", "20"),
+            ]),
+        )
+        .expect("apply");
+        let second = 1_000_000_000;
+        assert_eq!(settings.bridge.call_timeout.0, 600 * second);
+        assert_eq!(settings.bridge.warmup_budget.0, 45 * second);
+        assert_eq!(settings.bridge.overload_bench.0, 15 * second);
+        assert_eq!(settings.bridge.accept_poll.0, 2 * second);
+        assert_eq!(settings.bridge.max_connections, 128);
+        assert_eq!(settings.bridge.read_timeout.0, 30 * second);
+        assert_eq!(settings.bridge.write_timeout.0, 30 * second);
+        assert_eq!(settings.bridge.roster_ttl.0, 3600 * second);
+        assert_eq!(settings.bridge.models_timeout.0, 20 * second);
+
+        // A value below a floor is raised, exactly as `normalize` would.
+        let mut settings = defaults("/home/test");
+        apply_env(
+            &mut settings,
+            &lookup_from(&[("OMEGA_BRIDGE_ROSTER_TTL_SECONDS", "5")]),
+        )
+        .expect("apply");
+        assert_eq!(settings.bridge.roster_ttl.0, 60 * second);
+
+        // A connection count of zero would refuse every connection, so it is
+        // refused here rather than silently raised.
+        let mut settings = defaults("/home/test");
+        let error = apply_env(
+            &mut settings,
+            &lookup_from(&[("OMEGA_BRIDGE_MAX_CONNECTIONS", "0")]),
+        );
+        assert!(error.is_err(), "a zero ceiling must be refused");
     }
 }

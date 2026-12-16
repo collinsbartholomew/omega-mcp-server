@@ -12,3 +12,17 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = "1.0"
+serde = { workspace = true }
+# The registry is configs/models.yaml, and YAML is read with the crate the rest
+# of the workspace already reads YAML with. A hand-rolled parser here would
+# accept a different document than Go's yaml.v3 does, which is the one thing a
+# port of this command must not get wrong.
+serde_yaml = "0.9"
+# The probe's transport: the same synchronous, rustls-backed client the bridge
+# relays through, so the workspace does not grow a second HTTP stack.
+ureq = { workspace = true }
+
+[dev-dependencies]
+# The registry tests write their file in a directory that exists only for the
+# test, so a run leaves nothing behind and never reads the operator's config.
+tempfile = { workspace = true }

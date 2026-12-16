@@ -92,20 +92,29 @@ impl<H: Handler> RateLimiter<H> {
         let state_clone = Arc::clone(&state);
         let thread = thread::spawn(move || {
             loop {
-                match stop_rx.recv_timeout(state_clone.lock().unwrap().cleanup_interval) {
+                // The interval is read out of the lock before the wait, not
+                // inside it. A guard built by an argument expression lives to
+                // the end of the `match`, so `recv_timeout(state.lock()...)`
+                // held the state mutex across the entire blocking wait: every
+                // request, which takes the same mutex to charge a token, could
+                // then block for the whole cleanup interval — a minute at the
+                // default. The lock is also recovered rather than unwrapped,
+                // so a panic elsewhere cannot wedge the limiter.
+                let interval = {
+                    let guard = state_clone
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.cleanup_interval
+                };
+                match stop_rx.recv_timeout(interval) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let interval = {
-                            let guard = state_clone.lock().unwrap();
-                            guard.cleanup_interval
-                        };
-                        let mut guard = state_clone.lock().unwrap();
+                        let mut guard = state_clone
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let now = Instant::now();
                         guard.clients.retain(|_, tb| !tb.is_stale(now));
                         drop(guard);
-                        // Re-check interval in case it changed (it does not here, but
-                        // keeps the loop aligned with the configured value).
-                        let _ = interval;
                     }
                 }
             }
@@ -130,11 +139,27 @@ impl<H: Handler> RateLimiter<H> {
     }
 }
 
+/// Go-spelling constructor of [`RateLimiter`] (`NewRateLimiter` in the Go
+/// source).
+#[allow(non_snake_case)]
+pub fn NewRateLimiter<H: Handler>(
+    next: H,
+    rate: i32,
+    burst: i32,
+    cleanup_interval: Duration,
+    max_clients: usize,
+) -> RateLimiter<H> {
+    RateLimiter::new(next, rate, burst, cleanup_interval, max_clients)
+}
+
 impl<H: Handler> Handler for RateLimiter<H> {
     fn serve(&self, req: &Request, res: &mut dyn ResponseWriter) {
         let ip = client_ip(req);
 
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tb = if let Some(tb) = guard.clients.get_mut(&ip) {
             tb
         } else {
@@ -147,10 +172,13 @@ impl<H: Handler> Handler for RateLimiter<H> {
             }
             let rate = guard.rate;
             let burst = guard.burst;
+            // The branch above found no entry for this ip, so the insert
+            // creates it; entry() hands back that same bucket without the
+            // second map walk (and its `unwrap()`) the insert-then-get took.
             guard
                 .clients
-                .insert(ip.clone(), TokenBucket::new(rate, burst));
-            guard.clients.get_mut(&ip).unwrap()
+                .entry(ip.clone())
+                .or_insert_with(|| TokenBucket::new(rate, burst))
         };
         let allowed = tb.allow();
         drop(guard);
@@ -232,5 +260,21 @@ mod tests {
         mw.serve(&req, &mut r);
         assert_eq!(r.code(), 503);
         mw.stop();
+    }
+
+    #[test]
+    fn new_rate_limiter_matches_the_struct_constructor() {
+        let a = RateLimiter::new(empty_handler(), 10, 5, Duration::from_secs(60), 1000);
+        let b = NewRateLimiter(empty_handler(), 10, 5, Duration::from_secs(60), 1000);
+        let req = Request {
+            remote_addr: "10.0.0.1:54321".to_string(),
+            ..Request::default()
+        };
+        for mw in [a, b] {
+            let mut r = Recorder::new();
+            mw.serve(&req, &mut r);
+            assert_eq!(r.code(), 200);
+            mw.stop();
+        }
     }
 }

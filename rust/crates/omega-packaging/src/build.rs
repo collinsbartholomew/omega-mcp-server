@@ -132,6 +132,15 @@ pub fn build(opt: Options) -> io::Result<()> {
 
         let deps_name = format!("omega_{}_{}.deb", clean, target.deb_arch);
         let deb_path = Path::new(&opt.output).join(&deps_name);
+        let deb_out = deb_path.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "package output path is not valid UTF-8: {}",
+                    deb_path.display()
+                ),
+            )
+        })?;
 
         let service = service_unit_name(&opt.units);
         let sync = sync_timer_name(&opt.units, &service);
@@ -148,7 +157,7 @@ pub fn build(opt: Options) -> io::Result<()> {
                 service_unit: Some(service),
                 sync_timer: Some(sync),
             },
-            deb_path.to_str().unwrap(),
+            deb_out,
         )?;
 
         println!("built {}", deps_name);
@@ -160,7 +169,18 @@ pub fn build(opt: Options) -> io::Result<()> {
         let service = service_unit_name(&opt.units);
         let sync = sync_timer_name(&opt.units, &service);
 
-        // RPM build - will be implemented in rpm.rs
+        // The RPM step (rpm.rs) reports its own failure so a host without the
+        // toolchain still produces the other packages.
+        let rpm_out = match rpm_path.to_str() {
+            Some(text) => text,
+            None => {
+                println!(
+                    "rpm skipped: output path is not valid UTF-8: {}",
+                    rpm_path.display()
+                );
+                continue;
+            }
+        };
         if let Err(e) = crate::build_rpm(
             crate::RpmOptions {
                 name: String::from("omega"),
@@ -175,7 +195,7 @@ pub fn build(opt: Options) -> io::Result<()> {
                 sync_timer: Some(sync),
                 requires: Vec::new(),
             },
-            rpm_path.to_str().unwrap(),
+            rpm_out,
         ) {
             println!("rpm skipped: {}", e);
             continue;

@@ -134,12 +134,20 @@ impl KeyPool {
 
     /// The entry with the given id, keyed under its own lock.
     fn entry(&self, key_id: &str) -> Option<Arc<Mutex<KeyEntry>>> {
-        self.inner.read().unwrap().keys.get(key_id).cloned()
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys
+            .get(key_id)
+            .cloned()
     }
 
     /// Every entry, in insert order.
     fn entries(&self) -> Vec<Arc<Mutex<KeyEntry>>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         inner
             .order
             .iter()
@@ -156,7 +164,9 @@ impl KeyPool {
 
         // Recover the keys whose cooldown has passed.
         for entry in self.entries() {
-            let mut entry = entry.lock().unwrap();
+            let mut entry = entry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let recovered = entry.health == KeyHealth::RateLimited
                 && entry.rate_limit_until.is_some_and(|until| now >= until);
             if recovered {
@@ -169,24 +179,61 @@ impl KeyPool {
         let healthy: Vec<Arc<Mutex<KeyEntry>>> = self
             .entries()
             .into_iter()
-            .filter(|entry| entry.lock().unwrap().health.takes_traffic())
+            .filter(|entry| {
+                entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .health
+                    .takes_traffic()
+            })
             .collect();
 
         if healthy.is_empty() {
-            eprintln!("no healthy keys available in pool");
+            // A "no keys" answer that does not say which key is in which
+            // state, and for a rate-limited key until when, leaves an
+            // operator unable to tell a pool to wait out from a pool whose
+            // keys must be rotated.
+            let states: Vec<String> = self
+                .entries()
+                .into_iter()
+                .map(|entry| {
+                    let entry = entry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match (entry.health, entry.rate_limit_until) {
+                        (KeyHealth::RateLimited, Some(until)) => {
+                            let left = until
+                                .duration_since(now)
+                                .map(|waited| waited.as_secs())
+                                .unwrap_or(0);
+                            format!("{} (rate_limited, {left}s left)", entry.id)
+                        }
+                        (health, _) => format!("{} ({})", entry.id, health.as_str()),
+                    }
+                })
+                .collect();
+            if states.is_empty() {
+                eprintln!("no healthy keys available in pool: the pool holds no keys");
+            } else {
+                eprintln!("no healthy keys available in pool: {}", states.join(", "));
+            }
             return None;
         }
 
-        let (start, selected) = {
-            let mut inner = self.inner.write().unwrap();
+        let selected = {
+            let mut inner = self
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let start = inner.round_robin_index % healthy.len();
             let selected = healthy[start].clone();
             inner.round_robin_index = (inner.round_robin_index + 1) % healthy.len();
-            (start, selected)
+            selected
         };
-        let _ = start;
 
-        let mut entry = selected.lock().unwrap();
+        let mut entry = selected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         entry.last_used_at = Some(now);
         if !agent_id.is_empty() {
             entry
@@ -198,8 +245,12 @@ impl KeyPool {
 
     /// The key with the given id, whether or not it is healthy.
     pub fn get_key_by_id(&self, key_id: &str) -> Option<KeyEntry> {
-        self.entry(key_id)
-            .map(|entry| entry.lock().unwrap().clone())
+        self.entry(key_id).map(|entry| {
+            entry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
     }
 
     /// Records a successful call: the failure count resets and a degraded key
@@ -208,7 +259,9 @@ impl KeyPool {
         let Some(entry) = self.entry(key_id) else {
             return;
         };
-        let mut entry = entry.lock().unwrap();
+        let mut entry = entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         entry.failure_count = 0;
         if entry.health == KeyHealth::Degraded {
             entry.health = KeyHealth::Healthy;
@@ -225,9 +278,19 @@ impl KeyPool {
         let Some(entry) = self.entry(key_id) else {
             return;
         };
-        let max_failures = self.inner.read().unwrap().max_failures;
-        let cooldown = self.inner.read().unwrap().cooldown;
-        let mut entry = entry.lock().unwrap();
+        let max_failures = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .max_failures;
+        let cooldown = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cooldown;
+        let mut entry = entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         entry.failure_count += 1;
         entry.last_error = format!("HTTP {}: {}", status_code, detail);
 
@@ -281,7 +344,9 @@ impl KeyPool {
         let Some(entry) = self.entry(key_id) else {
             return;
         };
-        let mut entry = entry.lock().unwrap();
+        let mut entry = entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         entry.health = KeyHealth::RateLimited;
         entry.rate_limit_until = Some(SystemTime::now() + retry_after);
         entry.failure_count += 1;
@@ -296,7 +361,9 @@ impl KeyPool {
         self.entries()
             .iter()
             .map(|entry| {
-                let entry = entry.lock().unwrap();
+                let entry = entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 KeyStats {
                     id: entry.id.clone(),
                     health: entry.health,
@@ -315,13 +382,23 @@ impl KeyPool {
     pub fn get_healthy_count(&self) -> usize {
         self.entries()
             .iter()
-            .filter(|entry| entry.lock().unwrap().health.takes_traffic())
+            .filter(|entry| {
+                entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .health
+                    .takes_traffic()
+            })
             .count()
     }
 
     /// How many keys the pool holds.
     pub fn get_total_count(&self) -> usize {
-        self.inner.read().unwrap().order.len()
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .order
+            .len()
     }
 
     /// Forces a key back to healthy: the operator's escape hatch.
@@ -329,7 +406,9 @@ impl KeyPool {
         let Some(entry) = self.entry(key_id) else {
             return false;
         };
-        let mut entry = entry.lock().unwrap();
+        let mut entry = entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         entry.health = KeyHealth::Healthy;
         entry.failure_count = 0;
         entry.rate_limit_until = None;
@@ -343,7 +422,9 @@ impl KeyPool {
         let Some(entry) = self.entry(key_id) else {
             return Err(format!("key {} not found in pool", key_id));
         };
-        let mut entry = entry.lock().unwrap();
+        let mut entry = entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = SystemTime::now();
         entry.last_used_at = Some(now);
         entry.agent_assignments.insert(agent_id.to_string(), now);
@@ -354,7 +435,9 @@ impl KeyPool {
     /// Drops an agent's assignments from every key.
     pub fn release_key_from_agent(&self, agent_id: &str) {
         for entry in self.entries() {
-            let mut entry = entry.lock().unwrap();
+            let mut entry = entry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             entry.agent_assignments.remove(agent_id);
         }
     }
@@ -363,7 +446,12 @@ impl KeyPool {
     pub fn get_keys_for_agent(&self, agent_id: &str) -> Vec<KeyEntry> {
         self.entries()
             .iter()
-            .map(|entry| entry.lock().unwrap().clone())
+            .map(|entry| {
+                entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
             .filter(|entry| entry.agent_assignments.contains_key(agent_id))
             .collect()
     }
@@ -372,7 +460,9 @@ impl KeyPool {
     pub fn cleanup_old_assignments(&self, max_age: Duration) {
         let cutoff = SystemTime::now() - max_age;
         for entry in self.entries() {
-            let mut entry = entry.lock().unwrap();
+            let mut entry = entry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             entry
                 .agent_assignments
                 .retain(|_, assigned_at| *assigned_at >= cutoff);
@@ -381,12 +471,18 @@ impl KeyPool {
 
     /// Sets the cooldown a rate-limited key sits out.
     pub fn set_cooldown_duration(&self, cooldown: Duration) {
-        self.inner.write().unwrap().cooldown = cooldown;
+        self.inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cooldown = cooldown;
     }
 
     /// Sets the number of failures before a key is marked dead.
     pub fn set_max_failures(&self, max_failures: i32) {
-        self.inner.write().unwrap().max_failures = max_failures;
+        self.inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .max_failures = max_failures;
     }
 }
 
@@ -489,6 +585,71 @@ mod tests {
             entry.last_error.contains("HTTP 401"),
             "{}",
             entry.last_error
+        );
+    }
+
+    /// The revocation scenario, end to end: a key that has been serving
+    /// traffic is revoked provider-side, so the next request on it is
+    /// refused. The refusal must take the key OUT of rotation — not kill
+    /// the pool, not degrade the key into still serving — while every
+    /// other key keeps carrying traffic. Then, when the operator reissues
+    /// the credential, the key is back. This is the shape Novita, Sarvam,
+    /// Scaleway and OVH present (an auth failure is `403`, not `401`), and
+    /// the shape every provider presents when a key is deleted mid-flight:
+    /// the pool must neither keep offering a dead credential nor panic the
+    /// whole pool over one revoked key.
+    #[test]
+    fn a_key_revoked_mid_flight_leaves_rotation_and_returns_when_reissued() {
+        let pool = pool();
+        // The key has been serving: it is healthy and selectable.
+        assert!(pool.get_healthy_key("agent-1").is_some());
+
+        // The provider revokes it: the in-flight request is refused. The
+        // refusal status is the one these providers use for auth failure.
+        pool.report_failure("key-1", 403, "API Key not provided");
+        assert_eq!(
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
+            KeyHealth::AuthFailed,
+            "a revoked key is an auth failure, not a transient one"
+        );
+
+        // The revoked key is never offered again, and the survivors keep
+        // carrying traffic: the pool is not dead over one revoked key.
+        for round in 0..6 {
+            let picked = pool
+                .get_healthy_key(&format!("agent-{}", round))
+                .expect("the surviving keys still serve");
+            assert_ne!(
+                picked.id, "key-1",
+                "a revoked key was offered to traffic again"
+            );
+        }
+        assert_eq!(
+            pool.get_key_by_id("key-2").expect("listed").health,
+            KeyHealth::Healthy,
+            "one revoked key must not drag a healthy one down"
+        );
+
+        // The operator reissues the credential: the key is healthy again
+        // and selectable once more.
+        assert!(pool.force_recover_key("key-1"));
+        assert_eq!(
+            pool.get_key_by_id("key-1")
+                .expect("the key is listed")
+                .health,
+            KeyHealth::Healthy,
+            "a reissued key is back in rotation"
+        );
+        // One full round of the rotation offers the reissued key: with
+        // three healthy keys, three selections visit every position.
+        let offered: Vec<String> = (0..3)
+            .filter_map(|_| pool.get_healthy_key("agent-after-reissue").map(|k| k.id))
+            .collect();
+        assert!(
+            offered.contains(&"key-1".to_string()),
+            "the reissued key must be offered within one round of the rotation: {offered:?}"
         );
     }
 
