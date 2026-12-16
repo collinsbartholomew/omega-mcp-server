@@ -1,0 +1,44 @@
+# OPPER — status codes
+
+Every status code this provider returns, with the reason for it and what the caller
+must do. The routing decision is only as good as this table: a status treated as
+a limit when it is a rejection benches the wrong thing, and a status treated as a
+rejection when it is a transient overflow drops a call that a five-second wait
+would have cleared.
+
+TRANSIENT OVERLOAD (retry with backoff; first-token patience matters — see the
+flex row): `429` (a flex-capacity refusal, or a provider rate limit surfaced
+through the gateway).
+PERMANENT REJECTION (correct the request, rules, or billing first): `400`,
+`401`, `402`, `403`, `404`, `422`, plus `500` while it is a platform-internal
+failure that a retry cannot fix by itself.
+
+Opper documents error behaviour in its OpenAPI reference (`/tmp/pdocs/op-chat.md`,
+from `https://docs.opper.ai/v3-api-reference/compatibility/chat-completions`),
+its service-tier page (`/tmp/pdocs/op-tiers.md`) and its spend-limit page
+(`/tmp/pdocs/op-spend.md`). Errors are returned "in the OpenAI error shape".
+The dated unauthenticated probe `/tmp/probe-results.txt` (2026-12-14T05:25Z)
+confirmed `GET /v3/compat/models` → 200 (public catalogue) and
+`POST /v3/compat/chat/completions` → 401 with the onboarding body below.
+
+## Codes
+
+| Status | Meaning | Info / Warning / Error | What the caller must do | Evidence |
+|---|---|---|---|---|
+| `200` | Success. Streams follow the OpenAI chunk shape; `service_tier` is echoed per chunk and the tier that actually ran is in `X-Opper-Served-Service-Tier` on every response — "On a stream, the header is written before the provider confirms the tier, so treat the final chunk (or `response.completed`) as the authoritative answer." | Info / Warning | For streams, read the final chunk for tier/usage facts; the header can be provisional. | `/tmp/pdocs/op-tiers.md` (See which tier served the request) |
+| `400` | Bad request. Documented cases: an unknown `service_tier` value ("Any other value is a `400`"), and `service_tier: "batch"` on a normal request ("`service_tier: "batch"` on a normal request answers `400`" — batch runs through `POST /v3/batches` instead). | Error (PERMANENT REJECTION) | Use a valid `service_tier` (`flex`, `priority`/`fast`, `ultrafast`, `default`, or the aliases `auto`/`standard`/`standard_only`/`scale` that mean the standard tier), or move the batch job to the Batch API. | `/tmp/pdocs/op-tiers.md` (Request a tier; NOTE on batch) |
+| `401` | Unauthorized — probe-confirmed verbatim body (2026-12-14T05:25Z): `{"docs_url":"https://docs.opper.ai/quickstart","error":"No API key was sent. Send it as \"Authorization: Bearer <key>\". Sign up without a credit card at https://opper.ai/sign-up/free?via=api-401, or run \"npx @opperai/cli login\" to get a key. A coding agent can instead connect to the MCP server at https://api.opper.ai/mcp and create the key itself once you approve it in the browser. Docs: https://docs.opper.ai/quickstart","mcp_url":"https://api.opper.ai/mcp","signup_url":"https://opper.ai/sign-up/free?via=api-401"}` | Error (PERMANENT REJECTION) | Create a project key (each key belongs to one project) and send `Authorization: Bearer <key>`; the body's `signup_url`/`mcp_url` are the documented fix paths. | `/tmp/probe-results.txt` (2026-12-14); `/tmp/pdocs/op-quickstart.md` (Get an API key) |
+| `402` | Payment Required — the documented spend-limit response: "The call that reaches or crosses the limit completes. Opper blocks the next call with **HTTP 402 Payment Required**, so final spend can be slightly higher than the configured amount." Budgets reset at the start of each calendar month in UTC, and "Adding credit does not clear a budget block because the limit applies to spend, not account balance." | Error (PERMANENT REJECTION until the limit is raised — a monthly calendar block, not an overload) | Raise or remove the monthly budget (or the project cap) in the platform; "Opper re-evaluates the block as soon as you save." | `/tmp/pdocs/op-spend.md` (What happens when you reach a limit) |
+| `403` | Forbidden — "The caller's rules or the project's Model access lock refused the call, in the OpenAI error shape. The status and the error's code or type are the same for every refusal; `error.details.reason` says which it was." Also applies when a request would break a data-residency/ZDR rule: "Anything that breaks a rule is rejected at the gateway before it reaches a provider." | Error (PERMANENT REJECTION) | Read `error.details.reason` to identify the violated rule (model access, EU residency, ZDR, key IP restriction) and adjust the model/route or the rule; do not retry. | `/tmp/pdocs/op-chat.md` (`403` response description); `/tmp/pdocs/op-gateway.md` (Keep data in the EU) |
+| `404` | Not found (OpenAI error shape) — model/endpoint not in the catalogue. The catalogue is the source of truth: ids of the form `provider/model`, `provider:location/model`, org aliases, and `<provider>[:<location>]:<tier>/<model>` tier endpoints. | Error (PERMANENT REJECTION, model-scope) | Resolve the id against `GET /v3/models` (filterable by `?service_tier=`, `?model=`, `?inference_location=EU`, `?limit=0`). | `/tmp/pdocs/op-tiers.md` (Find the models that offer a tier) |
+| `429` | Too many requests — two documented triggers. (a) Flex capacity: "when the provider has no flex capacity the call fails with 429 instead of running at the full price" — and per the tier page, "the request fails (for example `429` or `503`). It never silently runs at the full price." (b) A provider rate limit encountered while trying the `models` fallback chain. | Error (TRANSIENT OVERLOAD — but a capacity-shaped 429 on flex means the tier, not the account, is full) | Retry with backoff, or name the standard-tier endpoint as a fallback entry (`models` array / pool "Cheapest first"); a refusal never silently upgrades to full price. | `/tmp/pdocs/op-tiers.md` (What happens when the tier isn't available); `/tmp/pdocs/op-chat.md` (`service_tier` description) |
+| `500` | Internal server error — documented in the chat-completions reference as the gateway's own `500` response (`ErrorResponse`, "Internal server error"). | Error (TRANSIENT OVERLOAD on the availability meaning; the docs publish no per-status retry table, so treat as transient with backoff) | Retry with backoff; if persistent, check the platform status/support. Note Opper's fallback chain only fires on "provider error; rate limit; timeout; a member blocked by one of your rules" — a gateway-internal 500 is the caller's to retry. | `/tmp/pdocs/op-chat.md` (`500` response) |
+| `503` | Service unavailable — the second documented shape of a tier-capacity failure ("the request fails (for example `429` or `503`)") when no endpoint answers at the requested tier. | Error (TRANSIENT OVERLOAD) | Retry with backoff or add the standard-tier endpoint as a fallback. | `/tmp/pdocs/op-tiers.md` (What happens when the tier isn't available) |
+
+## Not established
+
+- **A published status-code catalogue for the gateway.** Unlike Cline or Requesty, Opper prints no HTTP-error table; the rows above are assembled from the OpenAPI response descriptions, the tier-failure table, and the spend-limit page. Checked: `/tmp/pdocs/op-chat.md` (whole OpenAPI reference), `/tmp/pdocs/op-tiers.md`, `/tmp/pdocs/op-spend.md`, `/tmp/pdocs/op-gateway.md`, `/tmp/pdocs/op-rules.md`, `/tmp/pdocs/op-llms.txt` (no error-codes or rate-limits page exists in the index).
+- **Any numeric rate limit** (RPM, TPM, concurrency, free-tier quota). The gateway markets "no per-provider … rate limits to manage" and publishes spend limits only; no request-rate ceiling appears anywhere in the captured docs. Checked: `/tmp/pdocs/op-gateway.md` ("no per-provider SDKs, keys, billing, or rate limits to manage"), `/tmp/pdocs/op-spend.md`, `/tmp/pdocs/op-models.md`.
+- **Whether a `429`/`503` carries `Retry-After`.** No retry guidance mentioning headers exists in the captured pages; no rate-limit response is on disk. Checked: `/tmp/pdocs/op-chat.md`, `/tmp/pdocs/op-tiers.md`, `/tmp/probe-results.txt` (2026-12-14 — the captured refusal was a 401).
+- **Server-side timeout values** beyond the flex first-token rule ("Opper waits up to 10 minutes for the first token of a flex request instead of its usual first-token limit" — the usual limit's value is not published). Checked: `/tmp/pdocs/op-tiers.md` (Timeouts for flex).
+- **Pagination and idempotency surfaces.** The models endpoint supports `?limit=` (with `limit=0` returning everything) but no cursor/offset scheme is documented, and no idempotency key exists. Checked: `/tmp/pdocs/op-tiers.md` (model queries), `/tmp/pdocs/op-chat.md`.

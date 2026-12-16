@@ -1,0 +1,8 @@
+# ModelDescription requires title, provider and model. An entry with no model
+# (and an apiBase that is a list) is refused by the schema rather than being
+# read as a broken entry the config loader has to guess about.
+models:
+  - name: omega
+    provider: openai
+    apiBase:
+      - http://127.0.0.1:8091/v1

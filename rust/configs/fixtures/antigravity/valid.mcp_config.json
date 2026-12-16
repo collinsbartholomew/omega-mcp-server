@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "omega": {
+      "command": "/usr/local/bin/omega-auto-services",
+      "args": [
+        "bridge",
+        "mcp"
+      ],
+      "env": {
+        "OMEGA_SETTINGS_FILE": "/home/operator/.config/omega/settings.json"
+      }
+    }
+  }
+}

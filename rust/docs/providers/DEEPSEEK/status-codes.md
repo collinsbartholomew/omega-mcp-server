@@ -1,0 +1,41 @@
+# DEEPSEEK — status codes
+
+Every status code this provider returns, with the reason for it and what the caller
+must do. The routing decision is only as good as this table: a status treated as
+a limit when it is a rejection benches the wrong thing, and a status treated as a
+rejection when it is a transient overflow drops a call that a five-second wait
+would have cleared.
+
+TRANSIENT OVERLOAD (retry with backoff and jitter, small attempt limit): `408`,
+`429`, `500`, `503`, `504`, and any connection failure or socket reset.
+PERMANENT REJECTION (correct the request or credentials first): `400`, `401`,
+`402`, `413`, `422`.
+
+## Codes
+
+| Status | Meaning | Info / Warning / Error | What the caller must do | Evidence |
+|---|---|---|---|---|
+| `200` | Success. Streaming: a sequence of `text/event-stream` chunks sharing one completion `id`, terminated by `data: [DONE]`. | Info | Nothing to correct. With `stream_options.include_usage` the last content chunk carries the whole request's `usage`; there is no separate usage-only chunk, and that last chunk's `choices` array holds exactly one element with no new content and a non-null `finish_reason`. | `https://api-docs.deepseek.com/api/create-chat-completion/` (`stream`, `stream_options`, response schema); `/tmp/cn-docs/deepseek-chatapi.txt` |
+| `400` | **Invalid Format** — the request body format itself is wrong. Also returned as `400 Content Exists Risk` when the content-safety review rejects the input, and for specific parameter combinations (see below). | Error (PERMANENT REJECTION; a safety 400 is a *policy* rejection, not a format one) | Read the hint in the error message and fix the request body; for a safety rejection the content must change or `safety_check` lowered — retrying the same bytes re-fails. Documented 400 causes: `stream_options` supplied without `stream: true`; `safety_check.level` not `low`/`high`; a required/named `tool_choice` used while thinking mode is on; a User Metadata Marker placed anywhere other than immediately before the user message it belongs to; `file_id`/`file_data` both given or neither given on file input. | `https://api-docs.deepseek.com/quick_start/error_codes` (400, 422 rows) · `https://api-docs.deepseek.com/guides/safety/` · `https://api-docs.deepseek.com/api/create-chat-completion/` (`stream_options`, `safety_check`, User Metadata Marker) |
+| `401` | **Authentication Fails** — wrong API key, or no key on a route that requires one. | Error (PERMANENT REJECTION, account-scope) | Check the key; create one if absent. Do not retry with the same credential. Live body: `{"error":{"message":"Authentication Fails (governor) (request_id: <uuid>)","type":"authentication_error","param":null,"code":"authentication_error"}}`; with no key at all the wording becomes `Authentication Fails (missing key) (request_id: <uuid>)`. | `https://api-docs.deepseek.com/quick_start/error_codes` (401 row) · 2026-12-14 live probes, `/tmp/cn-docs/probes/deepseek.txt` |
+| `402` | **Insufficient Balance** — the account's balance is exhausted. | Error (PERMANENT REJECTION, account-scope) | Check the balance on the account page and top up. `GET /user/balance` returns `is_available` (whether balance suffices) plus `total_balance`, `granted_balance` and `topped_up_balance` per currency; granted balance is spent before topped-up balance. Do not retry until funded. | `https://api-docs.deepseek.com/quick_start/error_codes` (402 row) · `https://api-docs.deepseek.com/api/get-user-balance/` · `https://api-docs.deepseek.com/quick_start/pricing` (Deduction Rules) |
+| `408` | **Request Timeout** — an upload was too slow (documented for the OCR and speech-to-text APIs). | Error (TRANSIENT OVERLOAD on the caller's network path) | Check the network and retry; on repeat, respect the documented per-API upload limits. | `https://api-docs.deepseek.com/quick_start/error_codes` (408 row) |
+| `413` | **Request Too Large** — the uploaded file exceeds the limit (documented for the OCR and speech-to-text APIs). | Error (PERMANENT REJECTION) | Reduce the file size and consult the guide's limits for that API; retrying the same file fails identically. | `https://api-docs.deepseek.com/quick_start/error_codes` (413 row) |
+| `422` | **Invalid Parameters** — the request carries invalid parameters. | Error (PERMANENT REJECTION) | Modify the parameters according to the hint in the error message. | `https://api-docs.deepseek.com/quick_start/error_codes` (422 row) |
+| `429` | **Rate Limit Reached** — requests are too fast, or a concurrency or QPS limit is exceeded. DeepSeek states explicitly that exceeding the account's concurrency limit returns `429`. | Error (TRANSIENT OVERLOAD — bench it) | Pace the requests reasonably: reduce in-flight requests to the model's concurrency ceiling and back off. Limits are per account, not per key; a `user_id` that exceeds its own sub-limit 429s for that `user_id` only. | `https://api-docs.deepseek.com/quick_start/error_codes` (429 row) · `https://api-docs.deepseek.com/quick_start/rate_limit` (Concurrency Limit, user_id Isolation) |
+| `500` | **Server Error** — DeepSeek's server hit an issue. | Error (TRANSIENT OVERLOAD) | Retry after a brief wait; if it persists, contact DeepSeek. | `https://api-docs.deepseek.com/quick_start/error_codes` (500 row) |
+| `503` | **Server Overloaded** — high traffic on the service. | Error (TRANSIENT OVERLOAD) | Retry after a brief wait; this is the overflow signal, never a request fault. | `https://api-docs.deepseek.com/quick_start/error_codes` (503 row) |
+| `504` | **Gateway Timeout** — the request did not finish within its time limit (documented for OCR and document upload). | Error (TRANSIENT OVERLOAD, but a time limit may leave work running) | Retry later, or send a smaller file. Do not assume the earlier attempt did nothing. | `https://api-docs.deepseek.com/quick_start/error_codes` (504 row) |
+
+## Not established
+
+- **Whether DeepSeek uses any status outside 400/401/402/408/413/422/429/500/503/504/200** on the inference path — for example `403`, `404`, `409`, `418`, `425`, `529` or an OpenAI-style `invalid_request_error` code other than the ones above. Checked: the full Error Codes page (`https://api-docs.deepseek.com/quick_start/error_codes`) lists exactly the ten codes tabled here; the API reference response section for `POST /chat/completions` documents only `200` streaming and non-streaming schemas; no other status appears anywhere in the captured pages (`/tmp/cn-docs/deepseek-*.txt`).
+- **The verbatim body of any status other than `401`.** Only `401` was producible without a key; every other route answered `401` before validating the body, so a key is required to capture `400/402/422/429/5xx` bodies. Checked: the 2026-12-14 probes in `/tmp/cn-docs/probes/deepseek.txt` (all nine probes returned 401).
+- **Whether a `429` or `5xx` carries `Retry-After` or any rate-limit header.** No probe could reach a rate-limited state, and no documentation page mentions a header. Checked: `/tmp/cn-docs/probes/deepseek.txt` (no rate-limit headers on the 401 responses — only `Server: elb`), and all captured doc pages.
+- **Numeric RPM/QPS/TPM ceilings.** DeepSeek publishes concurrency numbers (2500 `deepseek-flash`, 500 `deepseek-v4-pro`, account-wide) but no requests-per-minute, queries-per-second or tokens-per-minute table. Checked: `https://api-docs.deepseek.com/quick_start/rate_limit` and `/quick_start/pricing` (both give the concurrency figure and nothing more).
+- **Whether the legacy `402` and other codes carry a machine-readable `code` field** beyond `authentication_error` seen on `401`. Checked: the `401` body shape in the probe capture; no other body is documented or observable.
+- **Whether an overload response is distinguishable from a rate-limit response in the body.** Both are documented as bare status codes with no body schema. Checked: `https://api-docs.deepseek.com/quick_start/error_codes`.
+
+Fill from the platform's own documentation and from live responses. Cite the
+source for each row; an uncited row is a guess, and a guess is what this folder
+exists to prevent.

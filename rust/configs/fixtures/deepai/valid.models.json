@@ -1,0 +1,17 @@
+{
+  "providers": {
+    "nvidia1": {
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "apiKey": "${NVIDIA_AGENT_1}",
+      "models": [
+        {
+          "id": "z-ai/glm-5.3-flash",
+          "name": "GLM 5.3 Flash",
+          "input": [
+            "text"
+          ]
+        }
+      ]
+    }
+  }
+}

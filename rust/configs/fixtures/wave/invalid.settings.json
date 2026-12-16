@@ -1,0 +1,4 @@
+{
+  "ai:base_url": "http://127.0.0.1:8091/v1",
+  "ai:model": "nvidia/z-ai/glm-5.3-flash"
+}

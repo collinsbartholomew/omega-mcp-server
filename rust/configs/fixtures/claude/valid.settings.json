@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "ask": [
+      "Bash"
+    ],
+    "deny": [
+      "WebSearch",
+      "WebFetch"
+    ]
+  },
+  "allowManagedPermissionRulesOnly": true,
+  "allowManagedHooksOnly": true,
+  "strictKnownMarketplaces": [],
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8091",
+    "ANTHROPIC_AUTH_TOKEN": "bridge-credential"
+  },
+  "mcpServers": {
+    "omega": {
+      "command": "/usr/local/bin/omega-auto-services",
+      "args": [
+        "bridge",
+        "mcp"
+      ]
+    }
+  }
+}

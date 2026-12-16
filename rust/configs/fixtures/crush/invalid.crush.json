@@ -1,0 +1,13 @@
+{
+  "$schema": "https://charm.land/crush.json",
+  "providers": {
+    "omega": {
+      "id": "omega",
+      "name": "Omega bridge",
+      "type": "completions",
+      "base_url": "http://127.0.0.1:8091/v1",
+      "api_key": "$OMEGA_BRIDGE_AUTH_TOKEN",
+      "api_key_env": "OMEGA_BRIDGE_AUTH_TOKEN"
+    }
+  }
+}

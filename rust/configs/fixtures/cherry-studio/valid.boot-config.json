@@ -1,0 +1,20 @@
+{
+  "language": "en-US",
+  "theme": "auto",
+  "providers": [
+    {
+      "id": "omega",
+      "type": "openai",
+      "name": "Omega bridge",
+      "apiHost": "http://127.0.0.1:8091/v1",
+      "apiKey": "bridge-credential",
+      "models": [
+        {
+          "id": "nvidia/z-ai/glm-5.3-flash",
+          "name": "GLM 5.3 Flash",
+          "contextWindow": 1048576
+        }
+      ]
+    }
+  ]
+}

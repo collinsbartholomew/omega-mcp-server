@@ -1,0 +1,10 @@
+{
+  "language_models": {
+    "openai_compatible": {
+      "omega": {
+        "api_url": "http://127.0.0.1:8091/v1",
+        "available_models": "nvidia/z-ai/glm-5.3-flash"
+      }
+    }
+  }
+}

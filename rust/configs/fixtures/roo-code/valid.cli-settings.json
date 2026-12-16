@@ -1,0 +1,14 @@
+{
+  "providerProfiles": {
+    "current": "omega",
+    "profiles": [
+      {
+        "name": "omega",
+        "apiProvider": "openai",
+        "openAiNativeApiKey": "bridge-credential",
+        "openAiBaseUrl": "http://127.0.0.1:8091/v1",
+        "openAiModelId": "nvidia/z-ai/glm-5.3-flash"
+      }
+    ]
+  }
+}

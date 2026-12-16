@@ -1,0 +1,30 @@
+# GROQ — behaviours
+
+Everything else that affects agentic work, so long as the original platform
+documents it: rate limits and the headers that report them, retry and backoff
+semantics, streaming behaviour, concurrency limits, tier transitions, timeouts,
+pagination, idempotency, and every scenario that changes what a call should do.
+
+## Behaviours
+
+| Behaviour | What it is | Effect on routing | Evidence |
+|---|---|---|---|
+| Limit dimensions | RPM, RPD, TPM, TPD, ASH (audio seconds per hour), ASD (audio seconds per day), plus ITPM/OTPM for some organizations. "You can hit any limit type depending on which threshold you reach first." | Seven-plus ceilings; the request example shows an RPM-only breach (50 requests of 100 tokens each under a 200K TPM cap still limits). | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14; "Understanding Rate Limits") |
+| Cache exemption | "Cached tokens do not count towards your rate limits." | Prompt caching multiplies the effective TPM ceiling — a bench that reuses prefixes measures a higher limit than a cold one. | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14) |
+| Limit scope | "Rate limits apply at the organization level, not individual users." | A shared key across workers draws one allowance; a 429 says nothing about which caller or model exhausted it. | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14) |
+| ITPM/OTPM split | Some organizations also carry separate input-token (ITPM) and output-token (OTPM) per-minute limits; visible on the Limits page as an "X in / Y out" breakdown, absent when the org has a single combined TPM cap. | An output-heavy task can exhaust OTPM while TPM stays clear; whether the split applies is account-specific. | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14; "Input and Output Token Rate Limits") |
+| Free-plan example ceilings | Free plan per-model values include `openai/gpt-oss-120b` 30 RPM / 1K RPD / 8K TPM / 200K TPD; `openai/gpt-oss-20b` and `qwen/qwen3.8-27b` the same; `openai/gpt-oss-safeguard-20b` 3 RPM / 1K RPD / 2K TPM / 200K TPD; `meta-llama/llama-prompt-guard-2-22m`/`-86m` 30 RPM / 14.4K RPD / 15K TPM / 500K TPD; `whisper-large-v3` 20 RPM / 2K RPD / 7.2K ASH / 28.8K ASD. "The following is a high level summary and there may be exceptions to these limits." | Model choice changes the ceiling by 10x within one plan (30 RPM vs 3 RPM for the safeguard model); audio models bench in seconds-per-hour, not tokens. | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14; rate-limit tables) |
+| Plan transition | "Upgrade to Developer plan to access higher limits, Batch and Flex processing, and more. Note that the limits shown below are the base limits for the Developer plan, and higher limits are available for select workloads and enterprise use cases." | The documented tier boundary is a plan upgrade (Free → Developer); exact live values live on the account Limits page. | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14) |
+| Live limits surface | "You can view the current, exact rate limits for your organization on the limits page in your account settings." | The router polls the console Limits page; the docs' tables are a summary, not the contract. | `https://console.groq.com/docs/rate-limits` (fetched 2026-12-14) |
+| Retry semantics | Per-code: `429` — "Implement request throttling and respect rate limits"; `498` — "You can try again later"; `502` — "retrying the request might resolve it"; `503` — "Wait before retrying the request"; `500` — "Try the request again later". | Retryable set is the 429/498/5xx family with backoff; the 4xx family (except the hallucination-shaped 422 hint) is not. | `https://console.groq.com/docs/errors` (fetched 2026-12-14; per-code solutions) |
+| Server-error billing rule | "You will not be charged for requests that return server error codes." | A 5xx bench costs nothing; a flex-tier `498` also won't be processed. Both are safe to retry without spend concerns. | `https://console.groq.com/docs/errors` (fetched 2026-12-14; "Server Error Codes") |
+| Flex tier capacity | `498` is Groq's custom code for "the flex tier is at capacity and the request won't be processed" — Flex Processing is a documented service tier with its own docs page. | Flex traffic has a distinct capacity signal separate from `429`; a Flex bench must read `498` as its overload row. | `https://console.groq.com/docs/errors` (fetched 2026-12-14) · `/docs/flex-processing` (documented service tier) |
+| Dependency failures (Remote MCP) | `424` "may occur when using Remote MCP in the case of authentication issues". | A tool-dependency auth fault surfaces as Groq's own 424 — not an inference overload; benching the model for it is wrong. | `https://console.groq.com/docs/errors` (fetched 2026-12-14) |
+| Route liveness | Unauthenticated route probe on 2026-12-13 answered 401 (route exists); probe result recorded as `probe:401`; key prefix `gsk_` from first-party repo examples. The inventory note adds "Free tier, hard rate limits (headers report remaining)." | The route is credential-gated and the free tier is documented; the specific remaining-quota header names are not on the fetched pages — see "Not established". | `rust/docs/providers/GROQ/README.md` (Verification date 2026-12-13) · `rust/configs/providers.100.md` (GROQ row) |
+
+## Not established
+
+- **The exact rate-limit response header names** (the inventory note says headers report remaining; the docs pages fetched 2026-12-14 point to the console Limits page instead). Checked: `https://console.groq.com/docs/rate-limits` and `/docs/errors` (fetched 2026-12-14).
+- **Numeric server timeouts and idempotency-key semantics.** Not documented on the fetched pages. Checked: same pages.
+- **Streaming and pagination behaviour.** Not covered by the fetched pages. Checked: same pages.
+- **In-flight concurrency limits.** Only RPM/RPD/TPM/TPD/ASH/ASD/ITPM/OTPM are documented. Checked: same pages.

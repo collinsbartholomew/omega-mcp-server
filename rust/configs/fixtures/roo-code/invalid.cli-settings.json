@@ -1,0 +1,11 @@
+{
+  "providerProfiles": {
+    "current": "omega",
+    "profiles": [
+      {
+        "name": "omega",
+        "apiProvider": "omega-bridge"
+      }
+    ]
+  }
+}

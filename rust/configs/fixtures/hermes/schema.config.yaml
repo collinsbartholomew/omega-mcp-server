@@ -1,0 +1,14 @@
+# DOCUMENTED-SHAPE fixture -- there is no upstream Hermes repository on this
+# disk, so this is the shape recorded in omega/docs/user/04-clients.md, not a
+# vendored upstream file. Treated as the contract the port's writer must emit
+# until an upstream source is reachable; the fixture is honest about that.
+#
+# ~/.hermes/config.yaml:
+#   providers:
+#     <account>:
+#       api: <base url>
+#       api_key: ${<FAMILY>_AGENT_<N>}     # a variable reference, never a literal
+#       discover_models: false
+#       models: [<model id>, ...]
+#
+# ~/.hermes/.env carries the literal value of every ${VAR} referenced.

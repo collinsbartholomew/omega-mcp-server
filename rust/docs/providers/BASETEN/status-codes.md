@@ -1,0 +1,44 @@
+# BASETEN — status codes
+
+Every status code this provider returns, with the reason for it and what the caller
+must do. The routing decision is only as good as this table: a status treated as
+a limit when it is a rejection benches the wrong thing, and a status treated as a
+rejection when it is a transient overflow drops a call that a five-second wait
+would have cleared.
+
+TRANSIENT OVERLOAD (retry with exponential backoff and jitter; honour `Retry-After`):
+`429`, `500`, `502`, `503`, `504`, `529`.
+PERMANENT REJECTION (do not retry; fix the request or the credentials): `400`,
+`401`, `402`, `403`, `404`, `413`, `422`.
+`499` is informational, not an error: the client itself hung up.
+
+## Codes
+
+| Status | Meaning | Info / Warning / Error | What the caller must do | Evidence |
+|---|---|---|---|---|
+| `200` | Success — normal predict response. | Info | Nothing. For a stream, the headers (and the `200`) are written before the first chunk, so a mid-stream failure cannot change the status. | `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` (HTTP status codes table) |
+| `201` | Created — an async `/async_predict` request was queued successfully. | Info | Use a webhook for the output; poll the status endpoint only to monitor the request lifecycle, never for output. | `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` |
+| `400` | Bad request — malformed request body or wrong path; for a dedicated OpenAI-compatible server, an invalid body. | Error (PERMANENT REJECTION) | Check the body is valid JSON and the path is correct. Do not retry. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` (HTTP 400, 401, 403, 404) |
+| `401` | Unauthorized — credentials are missing. | Error (PERMANENT REJECTION) | Send a Baseten API key in `Authorization`. Account-scope for the bridge. Do not retry. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` · `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` |
+| `402` | Payment required — an unresolved billing issue on the account (exhausted credits, no payment method on file). | Error (PERMANENT REJECTION, account-scope) | Fix billing. Do not retry; no model on this key answers while it holds. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` (HTTP 402) · `rust/crates/omega-bridge/src/upstream.rs` `limit_scope` (401..=403 = Account) |
+| `403` | Forbidden — the key is invalid or revoked, does not permit the request, or a standard endpoint was used for an environment that requires a regional endpoint. | Error (PERMANENT REJECTION, account-scope) | Confirm the key belongs to the right workspace; for a regional environment use its regional endpoint. Do not retry. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` · `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` · `rust/crates/omega-bridge/src/upstream.rs` |
+| `404` | Not found — wrong model slug or deployment ID, or the body's `model` field does not match a served model (a custom server such as vLLM returns its own `404`). | Error (PERMANENT REJECTION, model-scope) | Confirm the exact supported slug; for vLLM set `model` to the `--served-model-name`. The model is not routable on this key. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` · `rust/crates/omega-bridge/src/upstream.rs` (`404` = Model) |
+| `413` | Payload too large — the edge ingress proxy caps the request body at 100 MB; async requests have a per-organization cap of 256 KiB. The message reports both sizes. | Error (PERMANENT REJECTION) | Send a file or URL instead of inlining bytes where the endpoint and model accept it. The 100 MB edge limit is not configurable. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` (HTTP 413) |
+| `429` | Too many requests — request or token rate limit exceeded, load shedding on routing memory pressure or the soft queue limit, or (before the 3 Dec 2026 overload rollout, and for decision models after it) no serving capacity. | Error (TRANSIENT OVERLOAD for the capacity cases) | Back off and retry with exponential backoff and jitter; check `x-ratelimit-remaining-requests` / `x-ratelimit-remaining-tokens`. For a genuine limit, wait out the allowance. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` (429) · `/home/omega/.cache/omega-probe/docs/baseten-limits.md` (Response headers) |
+| `499` | Client closed request — the client disconnected before the response was written (client-side timeout, cancelled call, closed tab). | Info | No server-side action. A steady stream means a client timeout shorter than the model's response time: set the client timeout to match expected latency. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` (499) |
+| `500` | Internal server error — for a dedicated deployment, the parking timeout expired before a replica became available (cold start / scale from zero), or your model code raised an exception (`Internal Server Error (in model/chainlet).`), or routing failed (`Failed to route request`). | Error (TRANSIENT OVERLOAD on Model APIs; a persistent `500` needs support) | Retry with bounded backoff. If it recurs, keep minimum replicas above zero or reduce startup time. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` · `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` |
+| `502` | Bad gateway — the model container was unreachable (crashed, restarting, `OOMKilled`) mid-request, or a transient gateway/routing failure. | Error (TRANSIENT OVERLOAD) | Retry with bounded backoff; check model logs for `OOMKilled` or repeated restarts; reduce batch/payload size or move to a larger instance if memory pressure is the cause. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` |
+| `503` | Service unavailable — the container is not available yet (draining during a deploy or scale-down), routing found no workload plane, or a circuit breaker is open. Async requests return `503` rather than `502` when the async service is not set up on the workload plane. Server-side tool execution returns `503` when its execution fleet is at capacity. | Error (TRANSIENT OVERLOAD) | Retry with exponential backoff; mostly transient. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` |
+| `504` | Gateway timeout — the request exceeded the server-side predict timeout (1200 s sync, 3600 s per async inference attempt). | Error (TRANSIENT OVERLOAD, but a persistent one needs investigation) | Retry; if persistent reduce input/output length, profile the model, raise resources, or move the work to the async API. Check the client's own timeout first if the failure came before 1200 s. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` · `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` |
+| `529` | Overloaded (non-standard) — Baseten shed the request because capacity was exhausted, or the queue crossed its hard load-shedding limit. Can occur even when the organisation is within its rate limits. | Error (TRANSIENT OVERLOAD) | Include `529` in retry policies and capacity alerts; retry with exponential backoff and jitter; wait at least as long as any `Retry-After`. Some clients treat unrecognised 5xx codes as fatal, so check the client retries `529`. | `/home/omega/.cache/omega-probe/docs/baseten-errors.md` (529) · `/home/omega/.cache/omega-probe/docs/baseten-lifecycle.md` |
+| `422` | Validation error (documented as a non-retryable status). | Error (PERMANENT REJECTION) | Correct the request; do not retry. | `/home/omega/.cache/omega-probe/docs/baseten-http.md` (Implement retries — "Don't retry on these status codes") |
+
+## Not established
+
+- **The exact JSON error bodies for Model API failures.** The docs state the body shape depends on the endpoint and source — it "can contain a message string, such as `{"error": "<message>"}`, or a structured error object" — and warn against inferring the source from the shape alone. Only the vLLM `404` body is shown verbatim (`/home/omega/.cache/omega-probe/docs/baseten-errors.md`). An authenticated capture is needed for the rest.
+- **Whether `429` carries a `Retry-After` header.** The docs say to honour it "if the response includes" one but never list `Retry-After` among the rate-limit response headers, and no probe capture with headers is on disk. Checked: `/home/omega/.cache/omega-probe/docs/baseten-limits.md` (Response headers), `/home/omega/.cache/omega-probe/docs/baseten-http.md`.
+- **`401` vs `403` on a live key.** The docs assign `401` to missing credentials and `403` to an invalid key, but no dated probe of a live key exists in the scratch. The folder README records only an unauthenticated route probe answered 401/403/400.
+
+Fill from the platform's own documentation and from live responses. Cite the
+source for each row; an uncited row is a guess, and a guess is what this folder
+exists to prevent.

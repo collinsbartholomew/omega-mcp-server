@@ -1,0 +1,35 @@
+# FEATHERLESS — status codes
+
+Every status code this provider returns, with the reason for it and what the caller
+must do. The routing decision is only as good as this table: a status treated as
+a limit when it is a rejection benches the wrong thing, and a status treated as a
+rejection when it is a transient overflow drops a call that a five-second wait
+would have cleared.
+
+TRANSIENT OVERLOAD: `429` with `capacity_exhausted` or `request_throttled`, plus
+`500` and `503`. PERMANENT until the caller changes something: `400`, `401`, `403`,
+and a `429` with `concurrency_limit_exceeded` or
+`model_switching_limit_exceeded` (a plan ceiling, not a momentary spike).
+
+## Codes
+
+| Status | Meaning | Info / Warning / Error | What the caller must do | Evidence |
+|---|---|---|---|---|
+| `200` | Success. Note two silent-failure modes: unrecognised request fields are accepted and discarded with a normal 200, and a custom model's error can arrive inside a 200 body. | Info / Warning | Do not treat a 200 as evidence a field was honoured; check the response's documented shape. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (`https://featherless.ai/docs/audio-speech-model-kokoro` — "The request body accepts fields it does not recognize… A successful response is therefore never evidence that a field was honored") |
+| `400` | Invalid request, a context/output-token limit, or a cold (not yet loaded) model. "A 400 response can mean an unsupported parameter, an input/output token limit, or a model that is cold and not ready for inference." | Error (PERMANENT REJECTION except the cold-model case) | "Follow the specific message rather than treating every 400 as a cold-model error." For a cold model, wait before retrying or choose another model; for a limit, shorten the input or reduce `max_tokens`; for an unsupported setting, remove it. Retrying the same invalid request will not resolve it. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (`https://featherless.ai/docs/api-reference-error-codes`) |
+| `400` with `code: max_tokens_too_large` | The output allowance leaves no room for the prompt: `max_tokens` cannot exceed 32,768 on any plan and must be smaller when less context space remains. | Error (PERMANENT REJECTION) | Set `max_tokens` below the limit, leaving room for all input, or shorten the conversation. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes) |
+| `401` | Unauthenticated — the key is missing, inactive, mistyped, belongs to another account, or is not being sent to Featherless. | Error (PERMANENT REJECTION, account-scope) | Send `Authorization: Bearer FEATHERLESS_API_KEY`. Do not retry. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes) |
+| `403` | Access denied — model access or licence requirements (a required "Unlock Model" step), or a security service (Cloudflare) blocking the request. | Error (PERMANENT REJECTION, account-scope; a licence block is model-scope in effect) | If the message concerns model access, check the model page and complete the licence/Unlock steps. If it is a security or Cloudflare error, share the full sanitised message with support rather than assuming a licence problem. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes) |
+| `403` with `code: organization_permission_denied` | The key lacks the `manage_billing` permission for the organisation (an Editor, Developer or Viewer key on `/credits/balance`). | Error (PERMANENT REJECTION, account-scope) | Use an Admin key for that route. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (`https://featherless.ai/docs/api-reference-credits`) |
+| `404` | Not found — a wrong model ID or path (the application guides cite 404/Not Found as the symptom of a wrong URL). | Error (PERMANENT REJECTION, model-scope) | Use the exact model ID including capitals; check the client's base URL. The model is not routable on this key. | `/home/omega/.cache/omega-probe/docs/feather-root` (application guides troubleshooting) · `rust/crates/omega-bridge/src/upstream.rs` (`404` = Model) |
+| `429` | Too many requests — on chat and text completions every 429 has `type: rate_limit_error`; the `code` field tells four causes apart. | Error (mixed: two are transient, two are plan ceilings) | Read the code, then: `capacity_exhausted` → retry the same model after `Retry-After` or choose another; `request_throttled` → retry after `Retry-After`; `concurrency_limit_exceeded` → wait for in-flight requests or upgrade; `model_switching_limit_exceeded` → reuse a model used in the last minute, or retry in up to 60 s. Never a tight loop. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes) |
+| `402` (billing block, status not published) | Credit balance exhausted — "requests are blocked when the usable balance reaches zero or below, until more credits are available." | Error (PERMANENT REJECTION, account-scope) | Read the returned billing message, check the balance, add credits or review the subscription. See Not established for the status. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (`https://featherless.ai/docs/request-pricing-and-credits`) |
+| `500` | Internal server error — "The request failed on the service side." | Error (TRANSIENT OVERLOAD) | Wait before retrying with increasing delays; if it persists, contact support with the error, model, approximate time and request ID. "An error code alone does not establish the underlying cause." | `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes) |
+| `503` | Service temporarily unavailable — "the request failed on the Featherless side. Check the exact message and model status." | Error (TRANSIENT OVERLOAD) | Wait before retrying, use increasing delays, or choose another suitable model. Avoid tight retry loops; no specific restoration time is guaranteed. Cold-model and capacity errors are not necessarily the same problem. | `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes) |
+
+## Not established
+
+- **The status code returned for the credit-balance block** ("requests are blocked when the usable balance reaches zero or below") and for the classifier endpoint's numeric-code variant. Checked: `/home/omega/.cache/omega-probe/docs/feather-faq2` (api-reference-error-codes has no 402 row; request-pricing-and-credits describes the block without a status).
+- **`408`, `409`, `413`, `422` on the inference path** (422 is documented only for the speech endpoint's schema validation: `response_format` outside the accepted enum and `speed` outside 0.25–4.0). Checked: the whole `feather-faq2`, `feather-getting-started` and `feather-root` captures.
+- **Whether a `503`/`500` carries `Retry-After`.** The docs only promise `Retry-After` for the 429 family. Checked: api-reference-error-codes.
+- **Any per-key numeric request-per-minute limit.** Only the concurrency-unit budget and the model-switching-per-minute limit are described; no RPM/TPM table exists. Checked: docs/plans and docs/concurrency-limits content captured in `feather-faq2`.

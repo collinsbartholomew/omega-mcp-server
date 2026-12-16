@@ -1,0 +1,34 @@
+# GEMINI — messages
+
+The literal message text or shape this provider returns, mapped to the status code
+that carries it, so a message can be recognised rather than guessed at. The
+bridge answers a provider's own words when it relays an error; this table is how
+a reader knows which words mean what.
+
+Gemini's documented envelope is `{"error": {"code": <snake_case>, "message": ...}}`
+— a machine-readable `code` plus a human-readable `message` — and "any error code
+not listed above falls back to the `snake_case` version of the HTTP status". Every
+string below is quoted from the docs (fetched 2026-12-14); nothing is invented.
+
+## Messages
+
+| Status | Message (verbatim where possible) | What it means | What the caller must do | Evidence |
+|---|---|---|---|---|
+| Envelope shape (any error) | `{"error": {"code": "invalid_request", "message": "The value 'invalid_tool_type_xyz' is not supported for 'type' at 'tools[0]'. Supported values: 'function', 'code_execution', 'mcp_server', 'filesystem', 'google_maps', 'google_search', 'bash', 'computer_use', 'file_search', 'url_context'."}}` | The documented error object; the example is an unsupported tool type. | Read `error.code` programmatically; the message is human-readable only. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "Error response format") |
+| `400` | `The value 'invalid_tool_type_xyz' is not supported for 'type' at 'tools[0]'.` (with the supported-values list) | An unknown/unsupported parameter value — here a tool type. | Use one of the supported values. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "Error response format") |
+| `400` (tool retrieval) | `Tool call part is missing thought_signature.` / `Tool response part is missing thought_signature.` | A stateless request's `tool_search_call` / `tool_search_result` step lacks its `signature` field. | Send the steps back with their `signature` values unchanged. | `https://ai.google.dev/gemini-api/docs/troubleshooting` (fetched 2026-12-14; "Tool retrieval errors") |
+| `403` | `Your API key was reported as leaked. Please use another API key.` | The key was proactively blocked by Google (known-leaked key). | Generate a new key in AI Studio and never embed keys in client code or public repos. | `https://ai.google.dev/gemini-api/docs/troubleshooting` (fetched 2026-12-14; "Confirm if your keys are affected") |
+| `403` | `403 PERMISSION_DENIED` (`FREE_TIER_VERIFICATION_REQUIRED`) / `Your project has been denied access` | Project verification needed, restricted, or free tier unavailable. | Verify with a mobile device in AI Studio or set up billing for the paid tier; a new key in the same project won't fix it. | `https://ai.google.dev/gemini-api/docs/troubleshooting` (fetched 2026-12-14; "Project restricted or unavailable") |
+| `429` | `429 RESOURCE_EXHAUSTED` | Per-minute/per-second request or token limit, or the rolling 10-minute spend-based limit. | Wait and retry with exponential backoff; reduce expensive-request rate for spend windows. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14) · `https://ai.google.dev/gemini-api/docs/rate-limits` (fetched 2026-12-14) |
+| `499` | `cancelled` | The client cancelled/completed the request by disconnecting. | No action needed. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14) |
+| Streamed error (after HTTP 200) | `{"event_type": "error", "error": {"code": "not_found", "message": "Failed to get completed interaction: Result not found."}}` | An error delivered inside an SSE stream — the HTTP status already said 200. | Handle `event_type: "error"` events with the same `code`/`message` logic as non-streamed errors. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "How errors are delivered" — Streaming (SSE) requests) |
+| Live API (WebSocket) | `"Session closed due to client inactivity."` (close code `1008`, HTTP/gRPC `409 ABORTED`) | The 120-second client inactivity timeout fired — no post-setup client messages (or active model output after client input) for 120 s. | Close sessions during pauses and reconnect on demand; protocol Ping/Pong frames do not reset this timer. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "Live API `409` conditions") |
+| Live API (WebSocket) | `GoAway` message with a `timeLeft` drain window — remaining connected closes `409 ABORTED` (`1008`) on `gemini-4-live-translate` / `gemini-3.1-flash-live-preview`, or `504 DEADLINE_EXCEEDED` (`1011`) on `gemini-4-live`. | The server signalled session end and the client stayed past the drain deadline. | Handle `GoAway` notices before max session duration; reconnect (with the resumption token where supported). | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "Live API `409` conditions"; close-code table) |
+| Generation blocked (body code, no fixed status) | `safety` / `recitation` / `language` / `prohibited_content` / `spii` / `blocklist` / `image_safety` / `image_prohibited_content` / `image_recitation` / `image_other` / `content_blocked` | Policy, safety or content restrictions blocked the output; `BlockedReason.OTHER` may indicate a terms-of-service violation; `RECITATION` means the output resembled certain data. | Modify the input and retry; review prompt vs configured filters; make prompt/context unique for recitation. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "Generation blocked codes") · `https://ai.google.dev/gemini-api/docs/troubleshooting` (fetched 2026-12-14) |
+| Generation error (body code, no fixed status) | `malformed_function_call` / `malformed_tool_call` / `unexpected_tool_call` / `no_image` / `too_many_tool_calls` / `missing_thought_signature` | A structural issue with the model's generated output (unparseable call, undeclared tool, etc.). | Retry with corrected/declared tools; send the full tools array every request. | `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14; "Generation error codes") |
+
+## Not established
+
+- **A verbatim body for the plain `rate_limit_exceeded` / `quota_exceeded` / `too_many_requests` codes** beyond the code names. The docs give the codes and actions but print no sample body for them. Checked: `https://ai.google.dev/gemini-api/docs/api-errors` (fetched 2026-12-14).
+- **A verbatim `404 model_not_found` body.** Only the code and action are documented. Checked: same page.
+- **The deprecation-warning header names** emitted when Gemini 4 / Gemini 3.6+ models receive `temperature`/`top_p`/`top_k` ("return deprecation warning headers"). The header names are not printed. Checked: `https://ai.google.dev/gemini-api/docs/troubleshooting` (fetched 2026-12-14).

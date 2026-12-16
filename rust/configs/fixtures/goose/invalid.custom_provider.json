@@ -1,0 +1,13 @@
+{
+  "name": "omega",
+  "engine": "openai",
+  "display_name": "Omega bridge",
+  "api_key": "bridge-credential",
+  "base_url": "http://127.0.0.1:8091/v1",
+  "models": [
+    {
+      "name": "nvidia/z-ai/glm-5.3-flash",
+      "context_limit": 1048576
+    }
+  ]
+}

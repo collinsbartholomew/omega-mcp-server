@@ -1,0 +1,32 @@
+{
+  "$schema": "https://charm.land/crush.json",
+  "providers": {
+    "omega": {
+      "id": "omega",
+      "name": "Omega bridge",
+      "type": "completions",
+      "base_url": "http://127.0.0.1:8091/v1",
+      "api_key": "$OMEGA_BRIDGE_AUTH_TOKEN",
+      "discover_models": false,
+      "models": [
+        {
+          "id": "nvidia/z-ai/glm-5.3-flash",
+          "name": "GLM 5.3 Flash",
+          "pricing": {
+            "input": 0,
+            "output": 0
+          },
+          "context_window": 1048576,
+          "default_max_tokens": 32768,
+          "reasoning": {
+            "thinking": "off"
+          },
+          "capabilities": {
+            "vision": false,
+            "audio": false
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,41 @@
+# BEDROCK — messages
+
+The literal message text or shape this provider returns, mapped to the status code
+that carries it, so a message can be recognised rather than guessed at. The
+bridge answers a provider's own words when it relays an error; this table is how
+a reader knows which words mean what.
+
+Bedrock's Common Error Types page documents each error as an exception name plus a
+one-paragraph description (quoted verbatim below), not as JSON bodies. The
+OpenAI-compatible Chat Completions surface adds one verbatim rejection string
+(`model `<model-id>` isn't supported on this route`). Everything below is quoted
+from the docs fetched 2026-12-14; nothing is invented.
+
+## Messages
+
+| Status | Message (verbatim where possible) | What it means | What the caller must do | Evidence |
+|---|---|---|---|---|
+| `404` | `404 UnknownOperationException` — "The action or operation isn't recognized. Verify that the action name is spelled correctly and that it's supported by the API version you're using." | On `bedrock-runtime`, this is the documented answer to an OpenAI-compatible model listing ("listing models against that base URL returns `404 UnknownOperationException`"). | List models with `ListFoundationModels`/`ListInferenceProfiles` or via `bedrock-mantle`'s Models API. | `https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html` (fetched 2026-12-14) · `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14; `UnknownOperationException`) |
+| Route rejection (mantle) | `model `<model-id>` isn't supported on this route` | The request used the wrong path prefix for the model (`/v1` vs `/openai/v1` on `bedrock-mantle`). | Confirm the model's base URL in the "Programmatic Access" table on its model card. | `https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html` (fetched 2026-12-14; endpoint note) |
+| `400` | `ThrottlingException` — "Your request rate is too high. The AWS SDKs automatically retry requests that receive this exception. Reduce the frequency of requests." | Rate/throughput exceeded (token quota admission on mantle surfaces as HTTP 429). | Reduce frequency; rely on SDK retry or apply exponential backoff. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `400` | `ValidationError` — "The input doesn't meet the required format or constraints. Check that all required parameters are included and that values are valid." | Request content invalid. | Fix parameters; no retry. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `400` | `MalformedHttpRequestException` — "The request body can't be processed. This typically happens when the request body can't be decompressed using the specified content encoding algorithm." | Content-encoding/compression mismatch. | Match the content-encoding header to the compression format. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `400` | `RequestAbortedException` — "The request was aborted before a response could be returned. This typically happens when the client closes the connection." | Client-side disconnect. | No server action; check client timeouts. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `401` | `NotAuthorized` — "You don't have permissions to perform this action. Verify that your IAM policy includes the required permissions." | Auth failure (IAM policy). | Fix permissions. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `403` | `AccessDeniedException` — "You don't have permission to perform this action. Verify that your IAM policy includes the required permissions." | IAM policy denies the action. | Fix the IAM policy. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `403` | `ExpiredTokenException` — "The security token included in the request has expired. Request a new security token and try again." | Expired SigV4 session token. | Refresh credentials. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `403` | `IncompleteSignature` — "The request signature doesn't conform to AWS standards. Verify that you're using valid AWS credentials and that your request is properly formatted. If you're using an SDK, ensure it's up to date." | SigV4 signing defect. | Fix signing or update the SDK. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `403` | `UnrecognizedClientException` — "The X.509 certificate or AWS access key ID you provided doesn't exist in our records. Verify that you're using valid credentials and that they haven't expired." | Unknown/expired credential. | Use valid credentials. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `403` | `OptInRequired` — "Your AWS account needs a subscription for this service. Verify that you've enabled the service in your account." | Service not enabled for the account. | Enable the service. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `408` | `RequestTimeoutException` — "The request timed out. The server didn't receive the complete request within the expected time frame. Try again." | Incomplete request within the time frame. | Retry. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `413` | `RequestEntityTooLargeException` — "The request entity is too large. Reduce the size of the request body and try again." | Body too large. | Reduce the body. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `429` (mantle admission) | "If admitting the request would exceed the quota, the request is throttled with an HTTP 429 response." | Input tokens + `max_tokens` exceed the input-TPM quota at admission. | Retry/backoff or lower `max_tokens`; request a quota increase. | `https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-mantle.html` (fetched 2026-12-14) |
+| `500` | `InternalFailure` — "The request can't be processed right now because of an internal server issue. Try again later. If the problem persists, contact AWS Support." | AWS-side failure. | Retry later; escalate if persistent. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| `503` | `ServiceUnavailable` — "The service is temporarily unavailable. Try again later." | Temporary unavailability. | Retry later. | `https://docs.aws.amazon.com/bedrock/latest/APIReference/CommonErrors.html` (fetched 2026-12-14) |
+| Response header (any call) | `x-request-id` — the docs' sample guardrail error handler reads it from `e.response.headers.get("x-request-id")` to correlate a failure. | Correlates a failure with Bedrock/AWS logs. | Save it with every failure. | `https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html` (fetched 2026-12-14; guardrail sample) |
+
+## Not established
+
+- **A JSON error body shape for the OpenAI-compatible Chat Completions API** (field names like `error.code`/`error.message`, or an AWS `__type` field on the wire). The Bedrock API reference pages render client-side; only the prose exception descriptions are published. Checked: the Common Error Types page and the chat-completions page (fetched 2026-12-14).
+- **Verbatim bodies for `AccessDeniedException` / `ThrottlingException` on the inference path** (only the paragraph descriptions above are published). Checked: Common Error Types.
+- **In-stream SSE `error` events on the Chat Completions API.** Streaming is documented with chunk examples, but no stream-error event shape appears on the fetched pages. Checked: the chat-completions page (fetched 2026-12-14).

@@ -1,0 +1,48 @@
+{
+  "providers": {
+    "families": [
+      {
+        "prefix": "GROQ",
+        "display_name": "Groq",
+        "key_prefix": "gsk_",
+        "base_url": "http://api.groq.com/openai/v1",
+        "client_base_url": "http://api.groq.com/openai/v1",
+        "enabled": true,
+        "wire_api": "chat",
+        "auth": "bearer"
+      }
+    ]
+  },
+  "software": [
+    {
+      "slug": "librechat",
+      "name": "LibreChat",
+      "enabled": true,
+      "config_path_linux": "librechat.yaml",
+      "config_path_darwin": "librechat.yaml",
+      "config_path_windows": "librechat.yaml",
+      "format": "yaml",
+      "mcp_key": "mcpServers",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": ["stdio", "quic"],
+      "only_if_installed": true,
+      "rotation": "bridge"
+    },
+    {
+      "slug": "aider",
+      "name": "Aider",
+      "enabled": true,
+      "config_path_linux": "~/.aider.conf.yml",
+      "config_path_darwin": "~/.aider.conf.yml",
+      "config_path_windows": "%USERPROFILE%\\.aider.conf.yml",
+      "format": "yaml",
+      "mcp_key": "",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": ["stdio"],
+      "only_if_installed": true,
+      "rotation": "bridge"
+    }
+  ]
+}

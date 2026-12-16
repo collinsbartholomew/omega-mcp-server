@@ -1,0 +1,33 @@
+# ARCEE — behaviours
+
+Everything else that affects agentic work, so long as the original platform
+documents it: rate limits and the headers that report them, retry and backoff
+semantics, streaming behaviour, concurrency limits, tier transitions, timeouts,
+pagination, idempotency, and every scenario that changes what a call should do.
+
+Arcee documents a thin surface: an OpenAI-compatible chat endpoint, a streamed
+variant, and two usage endpoints. Rate limits, concurrency, timeouts and
+idempotency are largely unestablished — see the notes at the end.
+
+## Behaviours
+
+| Behaviour | What it is | Effect on routing | Evidence |
+|---|---|---|---|
+| Base URL | Two forms appear in the docs: the OpenAI-compatible base `https://api.arcee.ai/api/v1` (client examples and the README's spelling) and the OpenAPI server `https://api.arcee.ai` with the path `/v1/chat/completions`. | Both resolve to the same platform; a client that appends its own `/api/v1` prefix to the OpenAPI server URL double-prefixes and gets a 404. | `https://docs.arcee.ai/api-reference/your-first-api-call.md` (base_url row) · `https://docs.arcee.ai/api-reference/chat-completion.md` (servers.url) · `rust/docs/providers/ARCEE/README.md` |
+| Authentication | HTTP bearer; the security scheme is described as "Arcee API key (prefixed with `rcai-`)". | A non-`rcai-` token is a 401, not a 403. | `https://docs.arcee.ai/api-reference/chat-completion.md` (securitySchemes.bearerAuth) |
+| Streaming | `stream: true` returns `text/event-stream` with OpenAI-style `data: {chunk}\n\n` frames terminated by `data: [DONE]\n\n`. The worked example shows `data: {"choices":[{"delta":{"content":"Hello"}}]}` deltas. | Read to the `data: [DONE]` terminator; an early close is an interrupted stream, not a completion. | `https://docs.arcee.ai/api-reference/chat-completion.md` (200 description) · `https://docs.arcee.ai/capabilities/streaming-messages.md` |
+| Streaming benefit the docs claim | "Instant Responses: Content appears progressively without waiting for the full output… Lower Latency." | Marketing framing, not a routing constraint. | `https://docs.arcee.ai/capabilities/streaming-messages.md` |
+| Reasoning output | Non-streaming examples print both `choices[0].message.content` and `choices[0].message.reasoning`. | A reasoning field rides alongside content on the same response object. | `https://docs.arcee.ai/api-reference/your-first-api-call.md` |
+| Request-level timeout field | The chat request body accepts an optional `timeout` (number or integer, default `null`). | The caller can bound a single call at the request level — the only timeout knob documented anywhere for Arcee. | `https://docs.arcee.ai/api-reference/chat-completion.md` (requestBody schema) |
+| Tool calling | `tools` accepts function tools only ("Currently only function tools are supported"); `tool_choice` is `auto`, `none` or `required`. `functions`/`function_call` legacy fields remain in the schema. | A tool request that needs built-in server-side tools is not routable here. | `https://docs.arcee.ai/api-reference/chat-completion.md` (Tool schema, tool_choice) |
+| Provider extras stripped | "Standard fields (`id`, `object`, `created`, `model`, `choices`, `usage`) are returned; provider-specific extras are stripped before responding." | The response shape is normalised, so the caller sees a canonical OpenAI response regardless of which upstream served the model. | `https://docs.arcee.ai/api-reference/chat-completion.md` (ChatCompletionResponse description) |
+| Usage endpoints | `GET /api/v1/usage/stats` and `GET /api/v1/usage/summary` return per-day, per-model, per-provider, per-source aggregates scoped to the key's organisation. | Allowance discovery is per organisation, not per key title; a shared key reads the org's totals. | `https://docs.arcee.ai/api-reference/usage.md` |
+| Pagination | `usage/stats` takes `limit` (default 100, max 1000, min 1) and `offset` (default 0) and returns an array. | Offset pagination: a caller must re-walk as usage grows, and records are not de-duplicated by cursor. | `https://docs.arcee.ai/api-reference/usage.md` (parameters) |
+| Usage filtering | `start_date`, `end_date` (ISO date-time), `model`, `model_provider`, and `source` (`api` or `app`). | Usage is split by source, so API traffic and in-app traffic are separable in the same org. | `https://docs.arcee.ai/api-reference/usage.md` |
+| Pricing | Per-1M-token USD rates published on the pricing page (for example `zai-org/glm-5.3-flash` $0.15 in / $0.50 out / $0.03 cached input; `moonshotai/kimi-k3` $3.00 / $15.00 / $0.30). | Cached input is priced differently from fresh input, so a cached prefix is cheaper but still billable. | `https://docs.arcee.ai/get-started/pricing.md` |
+| Rate limits | A `429` "Rate Limit Reached" exists on the inference endpoint, but no RPM/TPM number, no concurrency ceiling and no rate-limit header is published anywhere in the documentation index. | The router cannot pace from Arcee; it can only observe 429s. | `https://docs.arcee.ai/api-reference/chat-completion.md` (responses) · `https://docs.arcee.ai/llms.txt` (no rate-limit page) |
+| Retry semantics | Not documented. The only guidance the platform gives is the status list itself: `500` "Server Error" and `503` "Server Overloaded" are the transient pair. | Treat 500/503 as transient and everything else as permanent; no backoff policy is prescribed. | `https://docs.arcee.ai/api-reference/chat-completion.md` |
+| Tier transitions | Not documented — no free/paid tiers, no quota ladder, no upgrade path in the docs. | Any tier change is invisible to a caller reading only the docs. | Not established — checked `https://docs.arcee.ai/llms.txt` |
+| Timeouts | Only the optional per-request `timeout` field; no server-side timeout value is published. | The router's own timeout is the only deadline. | `https://docs.arcee.ai/api-reference/chat-completion.md` |
+| Idempotency | Not documented. No idempotency key, no request-ID header, no retry-safety statement. | A retried call is a second charge; the caller must track its own request identity. | Not established — checked the chat-completion and usage specs |
+| Other surfaces | The platform also ships Conductor (an agent product), Orchestra (a workflow product) and quick-deploy guides; none of them document rate limits or retry behaviour either. | Those products are separate APIs from the inference path this folder covers. | `https://docs.arcee.ai/llms.txt` (index) |

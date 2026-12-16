@@ -1,0 +1,43 @@
+{
+  "providers": {
+    "families": [
+      {
+        "prefix": "OPENAI",
+        "display_name": "OpenAI copy",
+        "key_prefix": "sk-",
+        "base_url": "https://api.openai.com/v1",
+        "client_base_url": "https://api.openai.com/v1",
+        "enabled": true,
+        "wire_api": "chat",
+        "auth": "query"
+      },
+      {
+        "prefix": "openai",
+        "display_name": "OpenAI again",
+        "key_prefix": "sk-",
+        "base_url": "https://api.openai.com/v1",
+        "client_base_url": "https://api.openai.com/v1",
+        "enabled": true,
+        "wire_api": "chat",
+        "auth": "header"
+      }
+    ]
+  },
+  "software": [
+    {
+      "slug": "librechat",
+      "name": "LibreChat",
+      "enabled": true,
+      "config_path_linux": "librechat.yaml",
+      "config_path_darwin": "librechat.yaml",
+      "config_path_windows": "librechat.yaml",
+      "format": "yaml",
+      "mcp_key": "mcpServers",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": ["stdio", "quic"],
+      "only_if_installed": true,
+      "rotation": "bridge"
+    }
+  ]
+}

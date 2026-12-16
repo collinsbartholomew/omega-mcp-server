@@ -1,0 +1,29 @@
+# COHERE — behaviours
+
+Everything else that affects agentic work, so long as the original platform
+documents it: rate limits and the headers that report them, retry and backoff
+semantics, streaming behaviour, concurrency limits, tier transitions, timeouts,
+pagination, idempotency, and every scenario that changes what a call should do.
+
+## Behaviours
+
+| Behaviour | What it is | Effect on routing | Evidence |
+|---|---|---|---|
+| Key classes | Three: **Trial** (free, limited), **Production** (paid, "much less limited"), and **Evaluation** (free, "the same rate limits as production keys", granted by Cohere — request from sales). | The tier is a property of the key, not the account, so a router must key its ceiling per credential. | `https://docs.cohere.com/v2/docs/rate-limits.md` (fetched 2026-12-14) |
+| Trial key limits | 20 req/min per chat model, and "Trial keys (and prod keys on newer Chat model variants) are limited to 1,000 API calls a month." | A second, monthly ceiling on top of the per-minute one: an agentic workload can exhaust 1,000 calls quickly and then stop being routable for the month. | `https://docs.cohere.com/v2/docs/rate-limits.md` |
+| Per-model chat limits | Trial: 20 req/min for Command A+, Command A Reasoning, Command A Translate, Command A Vision, Command A, Command R+, Command R, Command R7B, North Mini Code. Production/evaluation: 500 req/min for Command A, R+, R, R7B and North Mini Code; "Contact sales" for Command A+, Command A Reasoning, Command A Translate and Command A Vision. | Limits are per **model**, and four models have no published production number at all — an unknown ceiling for those. | `https://docs.cohere.com/v2/docs/rate-limits.md` |
+| Prod keys on newer models | "Prod keys work like trial keys for newer model variants such as Command A Reasoning. Please contact sales if you intend to use those models in production." | A paid key does **not** buy higher limits on the newest models — 20 req/min applies regardless of tier. | `https://docs.cohere.com/v2/docs/rate-limits.md` |
+| Token rate limit | `429` message: `trial token rate limit exceeded, limit is 100000 tokens per minute`. | A trial token ceiling of 100,000 tokens/minute, separate from the request ceiling. | `https://docs.cohere.com/v2/reference/errors.md` |
+| Endpoint-specific limits | Audio Transcriptions: trial 20 req/min + 1,000 req/month; prod/eval contact sales. Embed: 2,000 inputs/min (both tiers). Embed (Images): trial 5 inputs/min, prod 400 inputs/min. EmbedJob: trial 5 req/min, prod 50 req/min. Rerank: trial 10 req/min, prod 1,000 req/min. Tokenize: trial 100 req/min, prod 2,000 req/min. Parse: 500 req/min for both. Default (anything not covered): 500 req/min for both. | The limit surface is per endpoint, and a few (Parse, Embed, Default) are identical across tiers — so a tier upgrade does not lift every ceiling. | `https://docs.cohere.com/v2/docs/rate-limits.md` |
+| Image embeddings | "Embed (Images)": trial 5 inputs/min, production 400 inputs/min. | Image embedding has an *input-count* limit, not a request limit — a batch of images counts individually. | `https://docs.cohere.com/v2/docs/rate-limits.md` |
+| `499` semantics | "sent when a user cancels the request. To resolve these errors, try the request again." | A cancellation is recoverable and is reported with a message that mentions streaming, so a cancelled stream lands here. | `https://docs.cohere.com/v2/reference/errors.md` |
+| Billing reset | The 402 message states: "Your billing capacity will reset at the beginning of next month." | A monthly billing window with a named reset — an over-limit key recovers without a purchase. | `https://docs.cohere.com/v2/reference/errors.md` |
+| Expired vs invalid key | `401` has three distinct messages including `Your API key has expired. Please create a production key…`. | An expired key is not fixable by retrying or by re-copying; it needs a new key. | `https://docs.cohere.com/v2/reference/errors.md` |
+| Retry semantics | Not documented. No backoff, no attempt count, no `Retry-After` guidance anywhere on either page. | Recovery is entirely the caller's; the 429 message's only advice is "please wait and try again later". | Not established — checked `https://docs.cohere.com/v2/reference/errors.md` and `https://docs.cohere.com/v2/docs/rate-limits.md` |
+| Rate-limit headers | None documented. No `x-ratelimit-*`, no `Retry-After`. | A caller cannot pace itself from Cohere's responses; it must count its own requests and tokens per minute per model. | Not established — same check |
+| Concurrency | Not documented. Only request and token rates are published. | No open-session ceiling exists in the docs. | Not established — same check |
+| Streaming | `499` mentions "streaming error", and the docs' streaming guides exist, but no stream-end marker or mid-stream error contract is published on the errors page. | Treat an interrupted stream as a retryable failure; nothing more specific is documented. | `https://docs.cohere.com/v2/reference/errors.md` |
+| Timeouts | Not documented. | The router's own timeout is the only deadline. | Not established — same check |
+| Pagination | Not documented for the inference path. | No pagination concern for the calls a router makes. | Not established — same check |
+| Idempotency | Not documented. | A retried call is a second charge against the monthly trial allowance. | Not established — same check |
+| Tier transitions | Trial → Production is a key upgrade in the dashboard; there is no spend-based ladder (unlike Friendli). Evaluation keys are granted out of band. | The tier changes only when the caller makes a new key, so it is a manual step, not automatic. | `https://docs.cohere.com/v2/docs/rate-limits.md` |

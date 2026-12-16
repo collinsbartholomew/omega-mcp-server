@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/charmbracelet/crush/internal/config/config#providers",
+  "type": "object",
+  "description": "crush.json - excerpt: the providers key of $defs.Config plus the $defs it points at",
+  "additionalProperties": false,
+  "properties": {
+    "providers": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ProviderConfig"
+      },
+      "type": "object",
+      "description": "AI provider configurations"
+    },
+    "$schema": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "ProviderConfig": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier for the provider",
+          "examples": [
+            "openai"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable name for the provider",
+          "examples": [
+            "OpenAI"
+          ]
+        },
+        "base_url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Base URL for the provider's API",
+          "examples": [
+            "https://api.openai.com/v1"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "completions",
+            "responses",
+            "messages",
+            "hyper",
+            "litellm",
+            "llamacpp",
+            "lmstudio",
+            "ollama",
+            "omlx"
+          ],
+          "description": "Provider type that determines the API format",
+          "default": "openai"
+        },
+        "api_key": {
+          "type": "string",
+          "description": "API key for authentication with the provider",
+          "examples": [
+            "$OPENAI_API_KEY"
+          ]
+        },
+        "oauth": {
+          "$ref": "#/$defs/Token",
+          "description": "OAuth2 token for authentication with the provider"
+        },
+        "auth": {
+          "$ref": "#/$defs/AuthSpec",
+          "description": "OAuth configuration that lets crush login authenticate this provider"
+        },
+        "usage": {
+          "$ref": "#/$defs/UsageSpec",
+          "description": "Endpoint that reports the quota remaining on this provider's plan"
+        },
+        "gateway": {
+          "$ref": "#/$defs/GatewaySpec",
+          "description": "jq programs rewriting requests and responses to the provider's wire format"
+        },
+        "catalog": {
+          "$ref": "#/$defs/CatalogSpec",
+          "description": "Endpoint and jq program that read the provider's model catalog"
+        },
+        "disable": {
+          "type": "boolean",
+          "description": "Whether this provider is disabled",
+          "default": false
+        },
+        "system_prompt_prefix": {
+          "type": "string",
+          "description": "Custom prefix to add to system prompts for this provider"
+        },
+        "extra_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object",
+          "description": "Additional HTTP headers to send with requests"
+        },
+        "session_affinity_header": {
+          "type": "string",
+          "description": "Extra header that carries the session hash for gateway session affinity",
+          "examples": [
+            "x-litellm-session-id"
+          ]
+        },
+        "extra_body": {
+          "type": "object",
+          "description": "Additional fields to include in request bodies, only works with openai-compatible providers"
+        },
+        "provider_options": {
+          "type": "object",
+          "description": "Additional provider-specific options for this provider"
+        },
+        "aws_auth_refresh": {
+          "type": "string",
+          "description": "Shell command to run when AWS credentials expire (Bedrock only)."
+        },
+        "flat_rate": {
+          "type": "boolean",
+          "description": "Flat-rate mode for this provider"
+        },
+        "discover_models": {
+          "type": "boolean",
+          "description": "Auto-discover models from /v1/models endpoint. When true with existing models they are merged (yours win)",
+          "default": true
+        },
+        "models": {
+          "items": {
+            "$ref": "#/$defs/Model"
+          },
+          "type": "array",
+          "description": "List of models available from this provider"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "Model": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pricing": {
+          "$ref": "#/$defs/Pricing"
+        },
+        "context_window": {
+          "type": "integer"
+        },
+        "default_max_tokens": {
+          "type": "integer"
+        },
+        "reasoning": {
+          "$ref": "#/$defs/Reasoning"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/Capabilities"
+        },
+        "max_attachments": {
+          "type": "integer"
+        },
+        "options": {
+          "$ref": "#/$defs/ModelOptions"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "pricing",
+        "context_window",
+        "default_max_tokens",
+        "reasoning",
+        "capabilities"
+      ]
+    },
+    "Pricing": {
+      "properties": {
+        "input": {
+          "type": "number"
+        },
+        "output": {
+          "type": "number"
+        },
+        "cache_create": {
+          "type": "number"
+        },
+        "cache_hit": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "input",
+        "output"
+      ]
+    },
+    "Reasoning": {
+      "properties": {
+        "thinking": {
+          "type": "string"
+        },
+        "effort_levels": {
+          "items": {
+            "$ref": "#/$defs/EffortLevel"
+          },
+          "type": "array"
+        },
+        "default_effort_level": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "thinking"
+      ]
+    },
+    "Capabilities": {
+      "properties": {
+        "vision": {
+          "type": "boolean"
+        },
+        "audio": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "vision",
+        "audio"
+      ]
+    }
+  }
+}

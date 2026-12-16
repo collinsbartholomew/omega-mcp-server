@@ -1,0 +1,4 @@
+# The shape goose refuses to start on: the file's root is a list, so there is no
+# mapping to read active_provider or a provider entry out of. A writer that
+# overwrote this would destroy the operator's file, so the port refuses instead.
+- omega

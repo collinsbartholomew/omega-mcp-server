@@ -1,0 +1,9 @@
+# goose's config.yaml: the active provider plus that provider's entry. A custom
+# provider file alone is not enough -- goose refuses to start without an
+# active_provider (documentation/docs/guides/config-files.md).
+active_provider: omega
+providers:
+  omega:
+    enabled: true
+    configured: true
+    model: nvidia/z-ai/glm-5.3-flash

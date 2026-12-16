@@ -1,0 +1,7 @@
+{
+  "ai:baseurl": "http://127.0.0.1:8091/v1",
+  "ai:apitoken": "bridge-credential",
+  "ai:apitype": "openaichat",
+  "ai:model": "nvidia/z-ai/glm-5.3-flash",
+  "ai:preset": "omega"
+}

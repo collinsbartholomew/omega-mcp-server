@@ -1,0 +1,98 @@
+{
+  "software": [
+    {
+      "slug": "crush",
+      "name": "Crush",
+      "enabled": true,
+      "config_path_linux": "~/.config/crush/crushrc",
+      "config_path_darwin": "~/.config/crush/crushrc",
+      "config_path_windows": "%USERPROFILE%\\.config\\crush\\crushrc",
+      "format": "json",
+      "mcp_key": "mcp",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": [
+        "stdio",
+        "sse",
+        "streamable_http"
+      ],
+      "project_path": ".crush.json",
+      "only_if_installed": true,
+      "rotation": "bridge"
+    },
+    {
+      "slug": "zed",
+      "name": "Zed",
+      "enabled": true,
+      "config_path_linux": "~/.config/zed/settings.json",
+      "config_path_darwin": "~/Library/Application Support/Zed/settings.json",
+      "config_path_windows": "%APPDATA%\\Zed\\settings.json",
+      "format": "json",
+      "mcp_key": "context_servers",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": [
+        "stdio",
+        "sse",
+        "streamable_http"
+      ],
+      "only_if_installed": true,
+      "rotation": "bridge",
+      "notes": "The only client whose top-level MCP key differs: context_servers."
+    },
+    {
+      "slug": "goose",
+      "name": "Goose",
+      "enabled": true,
+      "config_path_linux": "~/.config/goose/config.yaml",
+      "config_path_darwin": "~/.config/goose/config.yaml",
+      "config_path_windows": "%APPDATA%\\Block\\goose\\config\\config.yaml",
+      "format": "yaml",
+      "mcp_key": "extensions",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": [
+        "stdio",
+        "streamable_http"
+      ],
+      "only_if_installed": true,
+      "rotation": "bridge",
+      "notes": "SSE is explicitly unsupported; migrate to streamable_http."
+    },
+    {
+      "slug": "codex-cli",
+      "name": "Codex CLI",
+      "enabled": true,
+      "config_path_linux": "~/.codex/config.toml",
+      "config_path_darwin": "~/.codex/config.toml",
+      "config_path_windows": "%USERPROFILE%\\.codex\\config.toml",
+      "format": "toml",
+      "mcp_key": "mcp_servers",
+      "mcp_verdict": "FILE",
+      "file_installable": true,
+      "transports": [
+        "stdio",
+        "streamable_http"
+      ],
+      "only_if_installed": true,
+      "rotation": "bridge",
+      "notes": "An inline bearer_token is refused; bearer_token_env_var only."
+    },
+    {
+      "slug": "aider",
+      "name": "Aider",
+      "enabled": false,
+      "config_path_linux": "",
+      "config_path_darwin": "",
+      "config_path_windows": "",
+      "format": "yaml",
+      "mcp_key": "",
+      "mcp_verdict": "NONE",
+      "file_installable": false,
+      "transports": [],
+      "only_if_installed": true,
+      "rotation": "bridge",
+      "notes": "Established absence of an MCP surface (PLUGIN-MCP-SURFACE.md section 11)."
+    }
+  ]
+}

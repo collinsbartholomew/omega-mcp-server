@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "omega": {
+      "command": "/usr/local/bin/omega-auto-services",
+      "allowTools": [
+        "*"
+      ]
+    }
+  }
+}

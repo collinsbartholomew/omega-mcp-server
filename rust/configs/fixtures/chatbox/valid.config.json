@@ -1,0 +1,19 @@
+{
+  "settings": {
+    "providers": {
+      "chatbox-ai": {
+        "apiHost": "http://127.0.0.1:8091/v1",
+        "apiKey": "bridge-credential",
+        "models": [
+          {
+            "modelId": "nvidia/z-ai/glm-5.3-flash",
+            "contextWindow": 1048576,
+            "capabilities": [
+              "tools"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

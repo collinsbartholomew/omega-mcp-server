@@ -1,0 +1,30 @@
+# TOGETHER — behaviours
+
+Everything else that affects agentic work, so long as the original platform
+documents it: rate limits and the headers that report them, retry and backoff
+semantics, streaming behaviour, concurrency limits, tier transitions, timeouts,
+pagination, idempotency, and every scenario that changes what a call should do.
+
+## Behaviours
+
+| Behaviour | What it is | Effect on routing | Evidence |
+|---|---|---|---|
+| Rate limits by design | "In most cases, you can use Together AI serverless inference without encountering rate limits. Rate limiting may occasionally occur with high request volumes or large bursts of traffic." | The default state is unlimited-shaped; a 429 is a demand event, not a standing quota. Benching conclusions must state the demand window. | `https://docs.together.ai/docs/serverless/rate-limits` (fetched 2026-12-14) |
+| Performance goals under demand | Together "may limit requests to maintain these performance goals" — tokens per second (TPS) and time to first token (TTFT); "You may receive a `429 Too Many Requests` or `503 Service Unavailable` response." | The limit is a documented protection of latency, not a quota counter; retrying against full demand re-429s. | `https://docs.together.ai/docs/serverless/rate-limits` (fetched 2026-12-14) |
+| Best-effort serverless | "Serverless performance is best-effort. For committed throughput and reliability guarantees, see provisioned throughput." | A serverless bench has no SLA behind it; treat its numbers as indicative. | `https://docs.together.ai/docs/serverless/rate-limits` (fetched 2026-12-14) |
+| Retry guidance | `429`: "Reduce your request rate. Spread requests out over time and avoid sending large bursts. Use exponential backoff when retrying." `503`: "Wait briefly, then retry. Use exponential backoff if the error continues." "Limit retries to fit your application's latency needs." | One retry layer with exponential backoff bounded by the application's latency budget — not an unbounded retry. | `https://docs.together.ai/docs/serverless/rate-limits` (fetched 2026-12-14) |
+| Replica ceiling as a limit | `529` = "The model has reached its maximum replica count and can't take more requests" — a capacity ceiling raisable via support. | The model's max replica count is the standing capacity contract; a bench at the ceiling measures scale-out limit. | `https://docs.together.ai/docs/error-codes` (fetched 2026-12-14) |
+| Contract-protected limits | "Enterprise and Scale contracts: If you have an active Enterprise or Scale contract, your purchased rate limits stay in place until the contract expires. Nothing changes during your current term." | Contracted limits are frozen for the term — a bench must not assume the default best-effort shape for a contracted account. | `https://docs.together.ai/docs/serverless/rate-limits` (fetched 2026-12-14) |
+| Model-specific limits | "When a model is in especially high demand, Together may apply custom rate limits or access restrictions to that model." | Per-model throttling can single out one model in an otherwise fine account — routing must scope the 429 to the model. | `https://docs.together.ai/docs/serverless/rate-limits` (fetched 2026-12-14) |
+| Dedicated-endpoint GPU quotas | A `429` can mean "a deployment on a dedicated endpoint would exceed your project's or organization's GPU quota for its GPU type" — fixes are lowering replica count, stopping unused deployments on that GPU type, or raising the quota. | A completely separate quota plane (GPU-type, project/org) from serverless demand limiting; mixing them misreads the 429. | `https://docs.together.ai/docs/error-codes` (fetched 2026-12-14) |
+| Context-length shaping | `400` includes "the input token count plus `max_tokens` exceeds the model's context length" — the docs recommend lowering `max_tokens` or setting it `null` to "let the model decide when to stop generating." | `max_tokens` participates in admission checking; an oversized reservation is a client-side rejection. | `https://docs.together.ai/docs/error-codes` (fetched 2026-12-14) |
+| Payload-size shaping | `413` limits "vary by endpoint"; large images/audio should be URLs, and "Direct audio uploads are capped at 80 MB". | The size ceiling is per-endpoint; embedding large media in the body is a client-side fault. | `https://docs.together.ai/docs/error-codes` (fetched 2026-12-14) |
+| Batch surface | A Batch API exists with "a separate rate limit pool" (documented in the docs index: "Run asynchronous inference workloads from a JSONL file, with a separate rate limit pool."). | Bulk work is quota-isolated from interactive traffic on Together's own documentation. | `https://docs.together.ai/docs/llms.txt` (fetched 2026-12-14; batch overview entry) |
+| Model lifecycle | Together publishes a deprecations page as its model lifecycle policy ("upgrades, redirects, and deprecation schedules"). | Model retirements are scheduled, not spontaneous; the router reads the deprecations page before benching a model. | `https://docs.together.ai/docs/llms.txt` (fetched 2026-12-14; Deprecations entry) |
+| Route liveness | Unauthenticated route probe on 2026-12-13 answered 401 (route exists); probe result recorded as `probe:401`. The inventory notes "Free hosted endpoints (e.g. Llama) mark the free tier" and no key prefix. | The route is credential-gated; the free-tier model marking is the catalogue fact to check, not the key. | `rust/docs/providers/TOGETHER/README.md` (Verification date 2026-12-13) · `rust/configs/providers.100.md` (TOGETHER row) |
+
+## Not established
+
+- **Rate-limit response headers.** Neither fetched page documents any. Checked: `https://docs.together.ai/docs/error-codes` and `/docs/serverless/rate-limits` (fetched 2026-12-14).
+- **Numeric server timeouts, in-flight concurrency limits, and idempotency-key semantics.** Not documented on the fetched pages. Checked: same pages.
+- **Pagination of catalog/allowance endpoints.** Not covered by the fetched pages. Checked: same pages.

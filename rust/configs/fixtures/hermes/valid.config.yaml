@@ -1,0 +1,6 @@
+providers:
+  nvidia1:
+    api: https://integrate.api.nvidia.com/v1
+    api_key: ${NVIDIA_AGENT_1}
+    discover_models: false
+    models: [z-ai/glm-5.3-flash]

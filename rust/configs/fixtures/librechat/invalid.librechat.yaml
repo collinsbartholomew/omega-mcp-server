@@ -1,0 +1,6 @@
+# endpoints.custom must be a list of objects: a bare string cannot carry
+# baseURL/apiKey/models, and the loader fails the file rather than dropping the
+# entry.
+version: 1.2.0
+endpoints:
+  custom: "Omega bridge"

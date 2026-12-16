@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/google-gemini/gemini-cli/main/schemas/settings.schema.json",
+  "title": "Antigravity CLI settings - excerpt (mcpServers surface)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mcpServers": {
+      "title": "MCP Servers",
+      "description": "Configuration for MCP servers.",
+      "markdownDescription": "Configuration for MCP servers.\n\n- Category: `Advanced`\n- Requires restart: `yes`\n- Default: `{}`",
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/MCPServerConfig"
+      }
+    }
+  },
+  "$defs": {
+    "MCPServerConfig": {
+      "type": "object",
+      "description": "Definition of a Model Context Protocol (MCP) server configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "Executable invoked for stdio transport."
+        },
+        "args": {
+          "type": "array",
+          "description": "Command-line arguments for the stdio transport command.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "description": "Environment variables to set for the server process.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for the server process."
+        },
+        "url": {
+          "type": "string",
+          "description": "URL for SSE or HTTP transport. Use with \"type\" field to specify transport type."
+        },
+        "httpUrl": {
+          "type": "string",
+          "description": "Streaming HTTP transport URL."
+        },
+        "headers": {
+          "type": "object",
+          "description": "Additional HTTP headers sent to the server.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "tcp": {
+          "type": "string",
+          "description": "TCP address for websocket transport."
+        },
+        "type": {
+          "type": "string",
+          "description": "Transport type. Use \"stdio\" for local command, \"sse\" for Server-Sent Events, or \"http\" for Streamable HTTP.",
+          "enum": [
+            "stdio",
+            "sse",
+            "http"
+          ]
+        },
+        "timeout": {
+          "type": "number",
+          "description": "Timeout in milliseconds for MCP requests."
+        },
+        "trust": {
+          "type": "boolean",
+          "description": "Marks the server as trusted. Trusted servers may gain additional capabilities."
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable description of the server."
+        },
+        "includeTools": {
+          "type": "array",
+          "description": "Subset of tools that should be enabled for this server. When omitted all tools are enabled.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "excludeTools": {
+          "type": "array",
+          "description": "Tools that should be disabled for this server even if exposed.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "extension": {
+          "type": "object",
+          "description": "Metadata describing the Gemini CLI extension that owns this MCP server.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "boolean",
+              "number"
+            ]
+          }
+        },
+        "oauth": {
+          "type": "object",
+          "description": "OAuth configuration for authenticating with the server.",
+          "additionalProperties": true,
+          "properties": {
+            "authorizationResponseIssParameterSupported": {
+              "type": "boolean",
+              "description": "Whether the authorization server returns the \"iss\" parameter in the authorization response (RFC 9207). When true, callbacks without \"iss\" are rejected; when false, they are accepted. A provided \"iss\" is always validated. Overrides the \"authorization_response_iss_parameter_supported\" value discovered from server metadata."
+            },
+            "allowPrivateNetwork": {
+              "type": "boolean",
+              "description": "Allow OAuth endpoints on private enterprise networks (RFC 1918, RFC 6598, RFC 4193, .internal, .local)."
+            }
+          }
+        },
+        "authProviderType": {
+          "type": "string",
+          "description": "Authentication provider used for acquiring credentials (for example `dynamic_discovery`).",
+          "enum": [
+            "dynamic_discovery",
+            "google_credentials",
+            "service_account_impersonation"
+          ]
+        },
+        "targetAudience": {
+          "type": "string",
+          "description": "OAuth target audience (CLIENT_ID.apps.googleusercontent.com)."
+        },
+        "targetServiceAccount": {
+          "type": "string",
+          "description": "Service account email to impersonate (name@project.iam.gserviceaccount.com)."
+        }
+      }
+    }
+  }
+}

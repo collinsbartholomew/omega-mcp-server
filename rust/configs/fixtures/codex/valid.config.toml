@@ -1,0 +1,12 @@
+# A minimal Codex config.toml: one custom provider plus the model selection.
+# Shape per codex-rs/core/config.schema.json (ModelProviderInfo).
+
+model_provider = "omega"
+model_reasoning_effort = "medium"
+
+[model_providers.omega]
+name = "Omega bridge"
+base_url = "http://127.0.0.1:8091/v1"
+wire_api = "responses"
+model_catalog_url = "http://127.0.0.1:8091/v1/models"
+env_key = "OMEGA_BRIDGE_AUTH_TOKEN"

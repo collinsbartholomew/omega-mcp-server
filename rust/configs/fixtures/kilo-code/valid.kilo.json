@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "omega": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Omega bridge",
+      "options": {
+        "baseURL": "http://127.0.0.1:8091/v1",
+        "apiKey": "${OMEGA_BRIDGE_AUTH_TOKEN}"
+      },
+      "models": {
+        "nvidia/z-ai/glm-5.3-flash": {
+          "name": "GLM 5.3 Flash"
+        }
+      }
+    }
+  }
+}

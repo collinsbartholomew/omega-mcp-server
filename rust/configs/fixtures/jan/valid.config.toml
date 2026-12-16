@@ -1,0 +1,8 @@
+# ~/.jan/config.toml: one provider table with the endpoint, the credential
+# variable name and the model list.
+default_model = "nvidia/z-ai/glm-5.3-flash"
+
+[providers.omega]
+api_key = "bridge-credential"
+base_url = "http://127.0.0.1:8091/v1"
+models = ["nvidia/z-ai/glm-5.3-flash"]

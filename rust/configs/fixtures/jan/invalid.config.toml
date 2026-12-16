@@ -1,0 +1,5 @@
+# The shape serde refuses to deserialize: providers is a list of strings, so
+# there is no table to read api_key/base_url/models out of. A missing file is
+# an empty provider set; a malformed one is an error.
+default_model = "nvidia/z-ai/glm-5.3-flash"
+providers = ["omega"]

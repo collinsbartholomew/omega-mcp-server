@@ -1,0 +1,8 @@
+{
+  "language": "en-US",
+  "providers": {
+    "omega": {
+      "apiHost": "http://127.0.0.1:8091/v1"
+    }
+  }
+}

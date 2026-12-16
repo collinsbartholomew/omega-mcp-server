@@ -1,0 +1,16 @@
+# ~/.continue/config.yaml: one model entry with a custom OpenAI-compatible
+# endpoint, per extensions/vscode/config_schema.json ($defs.ModelDescription:
+# title, provider and model are required; apiBase, apiKey, contextLength and
+# capabilities are the endpoint/credential/metadata fields).
+name: Omega bridge config
+version: "1.0.0"
+models:
+  - title: Omega bridge
+    provider: openai
+    model: nvidia/z-ai/glm-5.3-flash
+    apiBase: http://127.0.0.1:8091/v1
+    apiKey: ${OMEGA_BRIDGE_AUTH_TOKEN}
+    contextLength: 1048576
+    capabilities:
+      tools: true
+      uploadImage: true

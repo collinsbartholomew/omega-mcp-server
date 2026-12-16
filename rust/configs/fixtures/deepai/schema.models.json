@@ -1,0 +1,19 @@
+# DOCUMENTED-SHAPE fixture -- the deepai-code app ships no public source, so
+# this is the shape recorded in omega's client documentation
+# (omega/docs/user/04-clients.md) and enforced by the port's writer, not a
+# vendored upstream file.
+#
+# ~/.pi/agent/models.json -- model metadata with a variable reference:
+#   {
+#     "providers": {
+#       "<account>": {
+#         "baseUrl": "<endpoint>",
+#         "apiKey": "${<FAMILY>_AGENT_<N>}",   # a reference, never the literal
+#         "models": [{"id": "...", "name": "...", "input": ["text"]}]
+#       }
+#     }
+#   }
+#
+# ~/.pi/agent/auth.json -- the literal credential, written 0600. The app reads
+# and rewrites both files, so the writer merges and never writes a key into
+# models.json.

@@ -1,0 +1,14 @@
+# The two shapes codex-rs/core/config.schema.json refuses:
+#  - wire_api is a one-value enum ("responses" only since 0.174),
+#  - ModelProviderInfo has additionalProperties: false, so a literal key or
+#    an auth block is not silently ignored.
+model_provider = "omega"
+
+[model_providers.omega]
+name = "Omega bridge"
+base_url = "http://127.0.0.1:8091/v1"
+wire_api = "chat"
+
+[model_providers.omega.auth]
+command = "/usr/local/bin/omega-auto-services"
+args = ["token"]

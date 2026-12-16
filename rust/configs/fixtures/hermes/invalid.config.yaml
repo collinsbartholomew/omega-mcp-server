@@ -1,0 +1,5 @@
+# The shape the port refuses to write into: `providers` that is not a mapping
+# of account -> entry. A list here would silently drop every account, so the
+# writer fails instead of merging.
+providers:
+  - nvidia1

@@ -1,0 +1,13 @@
+# <project-root>/librechat.yaml: one custom OpenAI-compatible endpoint.
+version: 1.2.0
+cache: true
+endpoints:
+  custom:
+    - name: "Omega bridge"
+      apiKey: "${OMEGA_BRIDGE_AUTH_TOKEN}"
+      baseURL: "http://127.0.0.1:8091/v1"
+      models:
+        default: ["nvidia/z-ai/glm-5.3-flash"]
+        fetch: true
+      titleConvo: true
+      titleModel: "nvidia/z-ai/glm-5.3-flash"
