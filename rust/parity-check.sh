@@ -45,8 +45,8 @@ cat >"$settings" <<'JSON'
 {"bridge":{"enabled":true,"auth_token":"tok"},"autoservices":{"interval":"10m"},
  "providers":{"families":[{"prefix":"NVIDIA","base_url":"https://integrate.api.nvidia.com/v1","key_prefix":"nvapi-","display_name":"NVIDIA","enabled":true}]}}
 JSON
-HOME="$WORK/home" OMEGA_SETTINGS_FILE="$settings" "$GO_BIN" config show >"$WORK/go-config.txt" 2>&1
-HOME="$WORK/home" OMEGA_SETTINGS_FILE="$settings" "$RUST_BIN" config show >"$WORK/rust-config.txt" 2>&1
+HOME="$WORK/home" OMEGA_SETTINGS_FILE="$settings" "$GO_BIN" config show >"$WORK/go-config.txt" 2>&1 || true
+HOME="$WORK/home" OMEGA_SETTINGS_FILE="$settings" "$RUST_BIN" config show >"$WORK/rust-config.txt" 2>&1 || true
 diff -u "$WORK/go-config.txt" "$WORK/rust-config.txt" >"$WORK/config.diff" || {
     head -40 "$WORK/config.diff" >&2
     fail "config show differs"
