@@ -29,8 +29,12 @@ func TestGooseClientSettingsAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if !defaults.Clients.Goose.Enabled || !defaults.Clients.Goose.OnlyIfInstalled {
-		t.Errorf("goose must default to enabled and install-gated: %+v", defaults.Clients.Goose)
+	// The install gate defaults OFF on every client target: a fresh machine has
+	// no config files yet, and gating on a file's own existence makes the
+	// first write impossible — the daemon could never tell "not installed"
+	// from "installed but never configured".
+	if !defaults.Clients.Goose.Enabled || defaults.Clients.Goose.OnlyIfInstalled {
+		t.Errorf("goose must default to enabled and NOT install-gated: %+v", defaults.Clients.Goose)
 	}
 	if defaults.Clients.Goose.Dir == "" {
 		t.Error("goose dir default is empty")

@@ -24,7 +24,7 @@ Single Go module `omega` (go 1.27.3) combining the AI media production MCP serve
 
 - `cmd/` — 4 entry points (one dir each)
 - `internal/autosvc/` — probing service: config, env (credential discovery), service loop, probe, plan, state, status, files (atomic writes), lock_unix/lock_windows, keyfile, cli, providerjson (shared credential/base-URL helpers), crushrc (Crush provider blocks), clients (Codex/Hermes/Antigravity), zed (editor writer), mediafix (pure-Go SQLite)
-- `deploy/` — scheduling templates: systemd user units (Linux), launchd plist (macOS), Task Scheduler script (Windows)
+- `deploy/` — scheduling templates: systemd system units (Linux — `WantedBy=multi-user.target`/`timers.target`; the installer generates the live units itself), launchd plist (macOS), Task Scheduler script (Windows)
 - `internal/feed/` — key pool (health tracking, failover), model feed HTTP server, reverse proxy with key rotation
 - `internal/middleware/` — request ID, logging, CORS, rate limiter (trusted-proxy aware), timeout
 - `internal/logging/`, `internal/health/`, `internal/metrics/`, `internal/circuit/` — observability
@@ -46,7 +46,7 @@ Every runtime knob lives in one JSON file, `~/.config/omega/settings.json` (over
 - Precedence is defaults < file < environment, so existing `OMEGA_*`/`SERVER_*`/`DB_*`/`JOB_*` variables keep working and always win. A value that is only in the file stays as written.
 - The loader rejects unknown fields (a typo fails loudly) and validates the whole document at once, reporting every problem in one message. `config set` validates before writing, so a bad edit never lands.
 - The daemon watches the file and applies changes to a running process: probe interval, timeouts, concurrency, probe-slot cap, overload cooldown, media-fix settings, writer enable/paths, provider families and account keys, feed limits, and the log level/destination are all live. An invalid edit is logged and the running configuration stays untouched. Set `autoservices.reload_interval` to `0` to disable watching.
-- Sections: `autoservices` (daemon + writers + reload), `media_fix`, `providers` (families, `keys_file`, inline `accounts`, `max_accounts`), `feed` (server + rate limits + key pool), `logging`, `server`, `database`, `storage`, `nvidia`, `mcp`, `job`. The non-autoservices sections are honoured by `internal/config`, i.e. by `cmd/api`, `cmd/worker` and `cmd/media-mcp`, whenever the file exists.
+- Sections (17, matching the `Settings` struct): `autoservices` (daemon + writers + reload), `media_fix`, `providers` (families, `keys_file`, inline `accounts`, `max_accounts`), `feed` (server + rate limits + key pool), `logging`, `server`, `database`, `storage`, `nvidia`, `mcp`, `job`, `update`, `bridge`, `limits`, `memory`, `clients`, `agents`. The non-autoservices sections are honoured by `internal/config`, i.e. by `cmd/api`, `cmd/worker` and `cmd/media-mcp`, whenever the file exists.
 - Platform paths resolve per OS: Zed settings live in `%APPDATA%\Zed\settings.json` on Windows and `$XDG_CONFIG_HOME/zed/settings.json` (else `~/.config/zed`) elsewhere.
 
 ## Releases, self-update and privileged install

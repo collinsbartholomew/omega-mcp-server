@@ -1,4 +1,24 @@
-# Rust Port Risk Analysis — Omega MCP Server daemon
+# Rust Port Risk Analysis — Omega Agentic Studio daemon
+
+> **Re-verified 2026-12-16 (doc-truth audit), read-only.** Status of each
+> finding against the current tree:
+>
+> | # | Finding | Status |
+> |---|---|---|
+> | 1 | ffmpeg/ffprobe deadline + kill | **CLOSED** — `omega-production/src/ffprobe.rs` now runs every media tool under a hard deadline with a kill (`waitDelay` bounds a killed process's pipes; the runner "turns the deadline into a kill") |
+> | 2 | Bridge serial accept, unbounded reads, poison panics, silent listener death | **CLOSED** — per-connection scoped threads (`server.rs:1747-1816`, `spawn_scoped` with a refused-spawn path that does not kill the listener), `serve_keep_alive`, in-flight cap (`BridgeTunables::max_connections`), zero request-path lock unwraps (grep: 0) |
+> | 3 | SQLite subset: panic on overflow, u8 cells, flush-only sync | **CLOSED** — `pager.rs` stores the cell count as `u16` (:428), returns errors instead of panicking on leaf overflow, and `sync` temp-files, `sync_all`s, atomically renames, and `sync_all`s the parent directory (lib.rs:20-21, :266-267) |
+> | 4 | Job pool lock-across-recv, silent worker death | **CLOSED** — `omega-jobs/src/lib.rs:468-480`: the processor runs inside `catch_unwind`, a panicking job transitions to `Failed`, the lock is not held across `recv` |
+> | 5 | `fsx::replace` no fsync | **CLOSED** — `replace_unix.rs` brackets the rename with the source `sync_all` and the directory `sync_all` (lib.rs:13-17, :40-43) |
+> | 6 | Shared `LAST_STAMP` watcher collision | **CLOSED** — per-watcher state (RUST-PORT-PLAN §12 "What closed") |
+> | 7 | `run_capture` captures nothing | **CLOSED** — children spawn with piped stdio drained on reader threads (`ffprobe.rs:243-256`) |
+> | 8 | Lock-poison `.unwrap()` landmines | **PARTIALLY OPEN** — the bridge is clean, but `omega-auth/src/store.rs:60,67`, `omega-metrics/src/lib.rs:58,72,78` and `omega-health/src/lib.rs:75,80` still unwrap guards (DOC-TRUTH-AUDIT CD-8) |
+> | 9 | Poll-only cancellation | **SUPERSEDED** — the bridge no longer relies on the daemon-loop poll; per-connection threads own their deadlines |
+> | 10 | Uninterruptible background threads | **PARTIALLY OPEN** — media-fix/worker threads still lack a shutdown kill path tied to the daemon (unchanged from the finding) |
+>
+> The "Crates out of scope" note at the bottom of this file is stale:
+> `omega-memory`, `omega-feed` and the `omega-mcp` server now compile and carry
+> 26, 37 and 61 tests respectively (COVERAGE-REPORT, 2026-12-16).
 
 Scope: `crates/` of the std-only Rust port (`/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust`).
 Method: read-only review of the ported sources against the Go behaviours they replace

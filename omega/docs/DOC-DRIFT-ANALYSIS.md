@@ -1,5 +1,15 @@
 # DOC-DRIFT-ANALYSIS
 
+> **Status update (2026-12-16, doc-truth audit).** The fixes this document
+> recommended were verified against the frozen Go tree and **applied**: the two
+> AGENTS.md items (rules 4 and 5) had already been applied before this audit;
+> the eight PROMPT-COVERAGE items ([14], [25], [163], [164], [168], [180],
+> [183], [324]) were corrected in `PROMPT-COVERAGE-1/2/3.md` on 2026-12-16.
+> Items 12-13 below (about `RUST-PORT-PLAN.md`) are themselves now historical:
+> the plan says 40 members/crates, and `omega-updater`'s `sign.rs` compiles
+> (52 tests, COVERAGE-REPORT). This document is kept as the record of the drift
+> pass; nothing was deleted.
+
 Per-doc correction list for stale claims, wrong `file:line` citations, false code claims, and false "FULLY IMPLEMENTED"/"Done"/"SHIPPED" verdicts found while verifying every doc in the Omega MCP Server repo against the actual code tree.
 
 Method: every `file:line` citation, every code-behavior claim, and every "implemented/SHIPPED/Done" verdict in each target doc was grepped against the Go tree (`omega/`) and the Rust tree (`rust/`). A claim is **stale** when the cited line does not contain what the doc says, the cited symbol does not exist, or the verdict contradicts the code.

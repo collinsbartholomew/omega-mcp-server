@@ -105,7 +105,7 @@ omega-auto-services install --user          # user-level service, no root
 
 ```sh
 omega-auto-services config set update.manifest_url \
-  https://github.com/collinsbartholomew/omega-mcp-server/releases/latest/download/latest.json
+  https://github.com/collinsbartholomew/omega-agent-studio/releases/latest/download/latest.json
 ```
 
 The release repository is public, so installations fetch the manifest

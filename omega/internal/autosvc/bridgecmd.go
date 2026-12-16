@@ -33,8 +33,13 @@ func bridgeConfig(cfg Config, logger *slog.Logger) bridge.Config {
 	for _, provider := range cfg.Providers {
 		family := strings.ToLower(strings.TrimSuffix(provider.ID, digitsOf(provider.ID)))
 		accounts = append(accounts, bridge.Account{
-			ID: provider.ID, Family: family, BaseURL: provider.ClientBaseURL,
-			Key: provider.Key, FreeSuffix: provider.FreeSuffix,
+			ID:           provider.ID,
+			Family:       family,
+			BaseURL:      provider.ClientBaseURL,
+			Key:          provider.Key,
+			FreeSuffix:   provider.FreeSuffix,
+			APIKeyHeader: provider.APIKeyHeader,
+			ExtraHeaders: provider.ExtraHeaders,
 		})
 	}
 	return bridge.Config{

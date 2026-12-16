@@ -209,6 +209,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,6 +264,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -296,6 +308,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -310,6 +328,16 @@ name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "indexmap"
+version = "2.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+dependencies = [
+ "equivalent",
+ "hashbrown",
+]
 
 [[package]]
 name = "itoa"
@@ -374,15 +402,24 @@ name = "omega-autosvc"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "omega-bridge",
+ "omega-database",
+ "omega-feed",
  "omega-fslock",
  "omega-fsx",
  "omega-installer",
  "omega-logging",
+ "omega-mcp",
+ "omega-memory",
  "omega-settings",
  "omega-updater",
  "omega-version",
+ "serde",
+ "serde_json",
+ "serde_yaml",
  "tar",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -400,7 +437,10 @@ version = "0.1.0"
 name = "omega-cmd-api"
 version = "0.1.0"
 dependencies = [
+ "omega-config",
+ "omega-health",
  "omega-jobs",
+ "omega-middleware",
 ]
 
 [[package]]
@@ -408,6 +448,7 @@ name = "omega-cmd-auto-services"
 version = "0.1.0"
 dependencies = [
  "omega-autosvc",
+ "omega-bridge",
  "omega-logging",
  "omega-runtime",
 ]
@@ -438,6 +479,7 @@ version = "0.1.0"
 dependencies = [
  "omega-packaging",
  "omega-updater",
+ "omega-version",
 ]
 
 [[package]]
@@ -461,19 +503,30 @@ dependencies = [
 name = "omega-cmd-verify-endpoints"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
 name = "omega-cmd-worker"
 version = "0.1.0"
 dependencies = [
+ "omega-config",
  "omega-jobs",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
 name = "omega-config"
 version = "0.1.0"
+dependencies = [
+ "omega-settings",
+]
 
 [[package]]
 name = "omega-continuity"
@@ -507,6 +560,9 @@ version = "0.1.0"
 [[package]]
 name = "omega-installer"
 version = "0.1.0"
+dependencies = [
+ "windows-sys 0.52.0",
+]
 
 [[package]]
 name = "omega-jobs"
@@ -526,6 +582,11 @@ dependencies = [
 [[package]]
 name = "omega-mcp-feedclient"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq",
+]
 
 [[package]]
 name = "omega-memory"
@@ -543,6 +604,7 @@ version = "0.1.0"
 name = "omega-packaging"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "sha2",
 ]
 
@@ -562,6 +624,7 @@ dependencies = [
  "omega-providers-adapters",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -576,6 +639,10 @@ dependencies = [
 [[package]]
 name = "omega-providers-registry"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "omega-quality"
@@ -750,6 +817,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -791,11 +864,26 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -903,6 +991,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

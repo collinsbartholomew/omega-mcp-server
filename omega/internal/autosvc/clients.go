@@ -496,8 +496,54 @@ func parseRCSelections(rcPath string) (large, small string) {
 	return large, small
 }
 
+// replaceDelimitedBlock swaps this tool's own block (begin marker through end
+// marker) for a freshly generated one. The operator's text before the begin
+// marker and after the end marker both keep their position: the ordering in
+// these files is semantic (a `model add` needs its `provider add` declared
+// earlier), so a custom section written after the block must stay after it.
+// Gluing the tail into the prefix — the previous behaviour — silently moved a
+// custom section in front of the block and broke the file on the next load.
 func replaceDelimitedBlock(content, begin, end, block string) string {
-	return joinManagedBlock(removeDelimitedBlock(content, begin, end), block, true)
+	prefix, suffix := splitDelimitedBlock(content, begin, end)
+	return assembleManagedBlock(prefix, block, suffix)
+}
+
+// splitDelimitedBlock cuts the file at this tool's markers: the prefix is the
+// text before the begin marker, the suffix the text after the end marker. A
+// file without both markers is all prefix.
+func splitDelimitedBlock(content, begin, end string) (prefix, suffix string) {
+	start := strings.Index(content, begin)
+	if start < 0 {
+		return content, ""
+	}
+	stop := strings.Index(content[start:], end)
+	if stop < 0 {
+		return content, ""
+	}
+	return content[:start], content[start+stop+len(end):]
+}
+
+// assembleManagedBlock joins the three parts with idempotent spacing: one blank
+// line separates the prefix from the block, and the suffix stays after the
+// block. A second run sees exactly the bytes it wrote.
+func assembleManagedBlock(prefix, block, suffix string) string {
+	var out strings.Builder
+	head := strings.TrimRight(prefix, "\n")
+	if strings.TrimSpace(head) != "" {
+		out.WriteString(head)
+		out.WriteString("\n\n")
+	}
+	out.WriteString(block)
+	if !strings.HasSuffix(block, "\n") {
+		out.WriteString("\n")
+	}
+	tail := strings.Trim(suffix, "\n")
+	if strings.TrimSpace(tail) != "" {
+		out.WriteString("\n")
+		out.WriteString(tail)
+		out.WriteString("\n")
+	}
+	return out.String()
 }
 
 // joinManagedBlock appends a managed block to the text that precedes it.

@@ -394,32 +394,31 @@ func runCommand(mode string, cfg Config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// A second daemon must fail fast: systemd restarts it anyway. The `once`
-	// pass is the periodic sync, and it must wait for an in-flight daemon
-	// sweep or model-list refresh instead of failing the unit, because
-	// probing is its whole job.
-	var lock *fileLock
-	if mode == "once" {
-		lock, err = acquireLockWait(cfg.LockFile, 5*time.Minute)
-	} else {
-		lock, err = acquireLock(cfg.LockFile)
-	}
-	if err != nil {
-		return fmt.Errorf("acquire lock: %w", err)
-	}
-	defer func() { lock.Unlock() }()
-
 	// A restart is one stop plus one start, so the port is unavailable for
 	// the process's own lifetime and nothing more. The bridge therefore
-	// binds before the slower startup work - writing eight client configs,
-	// scanning the project roots - which then happens while the listener is
-	// already accepting. An agent whose traffic comes through this daemon
-	// waits out the process start instead of a connection refused.
+	// binds before the lock and the slower startup work - writing eight
+	// client configs, scanning the project roots - which then happens while
+	// the listener is already accepting. An agent whose traffic comes
+	// through this daemon waits out the process start instead of a
+	// connection refused, and a daemon that restarts while the periodic
+	// sync holds the lock serves that whole wait instead of crash-looping
+	// the unit every five seconds. A second daemon still fails fast: the
+	// bridge's port is the guard, because the first daemon holds it.
 	var stopBridge func()
 	if mode == "run" {
 		stopBridge = startBridge(ctx, cfg, logger)
 		defer func() { stopBridge() }()
 	}
+
+	// The lock waits on either path. A probe cycle holds it for as long as
+	// probing takes (media probes are slow by design), so both the periodic
+	// sync and a restarting daemon queue behind it rather than being turned
+	// away; only a genuinely stuck holder outlives the wait.
+	lock, err := acquireLockWait(cfg.LockFile, 5*time.Minute)
+	if err != nil {
+		return fmt.Errorf("acquire lock: %w", err)
+	}
+	defer func() { lock.Unlock() }()
 
 	writeClientConfigsErr := writeClientConfigs(cfg, logger)
 	if writeClientConfigsErr != nil {

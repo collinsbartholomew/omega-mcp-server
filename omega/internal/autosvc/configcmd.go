@@ -220,7 +220,7 @@ func shapeDocument(base settings.Settings) (map[string]any, error) {
 	// out of the document too and `config set` reports it as unknown - exactly
 	// backwards for a key the operator must set once, like the pinned release
 	// signing key. These paths are materialised empty so they can be written.
-	const emptyStringPaths = `{"update":{"public_key":""}}`
+	const emptyStringPaths = `{"update":{"public_key":""},"agents":{"default_account":"","default_model":""}}`
 	doc, err := toDocument(base)
 	if err != nil {
 		return nil, err

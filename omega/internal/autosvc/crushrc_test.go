@@ -39,24 +39,40 @@ func TestWriteCrushrcGeneratesManagedProvidersWithoutSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := string(data)
+	// The registrations live in omega-models.sh beside the crushrc: the
+	// crushrc only references that file, so it is never a rewrite target.
+	modelsPath := crushModelsPath(cfg.Clients.Crush)
+	modelsData, err := os.ReadFile(modelsPath)
+	if err != nil {
+		t.Fatalf("read the managed file: %v", err)
+	}
+	generated := string(modelsData)
 	for _, want := range []string{
-		"# user content", "option provider-timeout 99", "option request-timeout 1500",
-		"provider add 'nvidia1'", "provider add 'tokenharbor'", "NVIDIA_AGENT_1", "TOKENHARBOR_AGENT_1",
 		"option request-timeout 1500",
+		"provider add 'nvidia1'", "provider add 'tokenharbor'", "NVIDIA_AGENT_1", "TOKENHARBOR_AGENT_1",
 	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("crushrc missing %q:\n%s", want, got)
+		if !strings.Contains(generated, want) {
+			t.Errorf("managed file missing %q:\n%s", want, generated)
 		}
 	}
 	// No key VALUE ever lands in the file: a quoted literal after --api-key
 	// would mean an embedded secret. The family prefix inside the guard
 	// pattern ("nvapi-*") is not a secret and must be allowed.
-	if strings.Contains(got, "--api-key '") {
-		t.Errorf("crushrc embeds a literal key:\n%s", got)
+	if strings.Contains(generated, "--api-key '") {
+		t.Errorf("managed file embeds a literal key:\n%s", generated)
 	}
-	if strings.Contains(got, "thk_live") || strings.Contains(got, "nvapi-token") {
-		t.Errorf("crushrc contains a key value:\n%s", got)
+	if strings.Contains(generated, "thk_live") || strings.Contains(generated, "nvapi-token") {
+		t.Errorf("managed file contains a key value:\n%s", generated)
+	}
+	// The crushrc keeps the operator's lines and only sources the file.
+	got := string(data)
+	for _, want := range []string{"# user content", "option provider-timeout 99", "source \"" + modelsPath + "\""} {
+		if !strings.Contains(got, want) {
+			t.Errorf("crushrc missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "provider add") {
+		t.Errorf("crushrc still carries inline registrations:\n%s", got)
 	}
 	if out, err := exec.Command("bash", "-n", path).CombinedOutput(); err != nil {
 		t.Fatalf("generated crushrc is not valid bash: %v\n%s", err, out)
@@ -86,6 +102,42 @@ func TestWriteCrushrcRemovesDeadAccountBlock(t *testing.T) {
 	}
 	if strings.Count(string(data), crushBegin) != 1 {
 		t.Errorf("managed block duplicated:\n%s", data)
+	}
+}
+
+func TestWriteCrushrcKeepsCustomSectionAfterTheBlock(t *testing.T) {
+	cfg, path := crushTestConfig(t)
+	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
+		t.Fatal(err)
+	}
+	// An operator's custom section lives after the managed block: a `model add`
+	// needs its `provider add` declared earlier, so moving it in front of the
+	// block silently breaks the file on the next load.
+	custom := "\n# custom\nmodel add 'hms/extra' --name 'extra' --supports-images false --max-attachments 0 --reasoning-effort max\n"
+	data, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, append(data, []byte(custom)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
+		t.Fatal(err)
+	}
+	rewritten, _ := os.ReadFile(path)
+	text := string(rewritten)
+	endAt := strings.Index(text, crushEnd)
+	customAt := strings.Index(text, "model add 'hms/extra'")
+	if customAt < 0 {
+		t.Fatalf("custom registration lost:\n%s", text)
+	}
+	if endAt < 0 || customAt < endAt {
+		t.Errorf("custom section moved in front of the managed block:\n%s", text)
+	}
+	// The rewrite is idempotent: another run produces the same bytes.
+	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
+		t.Fatal(err)
+	}
+	third, _ := os.ReadFile(path)
+	if string(third) != text {
+		t.Errorf("second rewrite not idempotent:\nfirst:\n%s\nsecond:\n%s", text, third)
 	}
 }
 
@@ -214,11 +266,12 @@ func TestWriteCrushrcBridgeByDefault(t *testing.T) {
 	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	data, err := os.ReadFile(cfg.Clients.Crush.Path)
+	// The registrations live in omega-models.sh beside the crushrc.
+	modelsData, err := os.ReadFile(crushModelsPath(cfg.Clients.Crush))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read the managed file: %v", err)
 	}
-	content := string(data)
+	content := string(modelsData)
 	// One provider per family, each a plain endpoint: a base URL and the
 	// bridge token, no command and no environment variable.
 	for _, family := range []string{"nvidia", "tokenharbor"} {
@@ -259,11 +312,13 @@ func TestWriteCrushrcFallsBackToDirectWithoutBridgeToken(t *testing.T) {
 	if err := WriteCrushrc(cfg, discardLogger()); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	data, err := os.ReadFile(cfg.Clients.Crush.Path)
+	// The direct blocks are generated into the managed file like every other
+	// registration; the crushrc only references it.
+	modelsData, err := os.ReadFile(crushModelsPath(cfg.Clients.Crush))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read the managed file: %v", err)
 	}
-	if !strings.Contains(string(data), "provider add 'nvidia1'") {
-		t.Errorf("direct fallback did not happen:\n%s", data)
+	if !strings.Contains(string(modelsData), "provider add 'nvidia1'") {
+		t.Errorf("direct fallback did not happen:\n%s", modelsData)
 	}
 }

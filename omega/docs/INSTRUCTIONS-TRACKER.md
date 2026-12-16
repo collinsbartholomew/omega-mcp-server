@@ -1,5 +1,12 @@
 # Instruction tracker — every instruction from the user, its status, and its evidence
 
+> **HISTORICAL RECORD (note added 2026-12-16 by the doc-truth audit).** The
+> source file named below, `docs/INSTRUCTIONS-FULL.md`, is **no longer in the
+> tree**. This tracker is the 2026-12-08 Go-era record; the recovered and
+> re-checked record of every instruction is `TOTAL-PROMPTS.MD` (939 prompts)
+> and `PROMPT-INSTRUCTION-MATRIX.md` (per-prompt state, re-checked 2026-12-15)
+> at the repository root. Kept as history; nothing here was deleted.
+
 Source: `docs/INSTRUCTIONS-FULL.md` (verbatim user messages from session
 224d5ec0, 5,803 messages, 2026-11-05..2026-12-08) plus the continuation
 instructions given in session ec3d2432 (2026-12-08). Each row: the instruction,

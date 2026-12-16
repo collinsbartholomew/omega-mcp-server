@@ -113,9 +113,12 @@ install: build
 
 # deploy swaps the daemon binary under the service's feet and restarts it in
 # one command. The new binary is staged beside its final path and renamed
-# atomically, the unit restarts once, and readiness is polled (never slept on)
-# so the command returns the instant the bridge answers. The bridge now binds
-# before it builds its catalog, so this window is the process's own lifetime.
+# atomically, the unit restarts once, and readiness is polled once a second so
+# the command returns within a second of the bridge answering. The bridge now
+# binds before it builds its catalog, so this window is the process's own
+# lifetime. Earlier the loop polled with no pause at all, which a connection the
+# bridge refuses answers instantly: twenty probes burned their budget in
+# milliseconds and every successful deploy still reported failure.
 BRIDGE_PORT ?= 8091
 deploy: build
 	@set -e; \
@@ -124,8 +127,9 @@ deploy: build
 	systemctl restart omega-auto-services.service; \
 	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
 	  if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:$(BRIDGE_PORT)/healthz 2>/dev/null; then \
-	    echo "bridge ready after $$i polls"; exit 0; \
+	    echo "bridge ready after $$i seconds"; exit 0; \
 	  fi; \
+	  sleep 1; \
 	done; \
 	echo "bridge did not answer within the poll budget"; exit 1
 

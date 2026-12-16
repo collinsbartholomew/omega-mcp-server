@@ -1,4 +1,4 @@
-# Omega MCP Server — Release Playbook
+# Omega Agentic Studio — Release Playbook
 
 This is the runbook for cutting an Omega release: version bump, dist artifacts,
 signatures, OS packages, GitHub release, pinned update key, and post-release
@@ -40,7 +40,7 @@ command -v go git gh rpmbuild zip python3 >/dev/null
 - `rpmbuild` is optional: packages builds the deb and the Homebrew formula
   regardless, and skips the rpm when `rpmbuild` is missing.
 - GitHub: `gh` authenticated (`gh auth status`) with permission to create
-  releases in `collinsbartholomew/omega-mcp-server`.
+  releases in `collinsbartholomew/omega-agent-studio`.
 - The release signing private key: either already on the build host
   (`$HOME/.omega/release-signing-key`, mode `0600`), or generated in Phase 3.
 
@@ -181,9 +181,15 @@ signature the pinned key can verify.
 
 ```
 make build VERSION=$VERSION
-cp bin/omega-auto-services bin/omega-auto-services@amd64   # paths the packager expects
-cp bin/omega-media-mcp bin/omega-media-mcp@amd64
-[ -f bin/omega-api ] && cp bin/omega-api bin/omega-api@amd64   # amd64 hosts only
+# `make build` produces bin/auto-services, bin/media-mcp, bin/api and
+# bin/worker; `make packages` consumes the packager's staging names
+# bin/omega-<name>@amd64, so stage them first:
+cp bin/auto-services bin/omega-auto-services@amd64
+cp bin/media-mcp bin/omega-media-mcp@amd64
+# The Makefile passes omega-api=…@amd64 to the packager only when the host
+# is NOT amd64 (`$(if $(filter amd64,$(GOARCH)),,…)`), so an arm64 release
+# host also needs:
+[ -f bin/api ] && cp bin/api bin/omega-api@amd64
 make packages VERSION=$VERSION
 ```
 
@@ -371,11 +377,16 @@ omega-auto-services update check
 ### 3. Probe the bridge
 
 The bridge serves its health endpoint at its configured bind/port
-(`bridge.bind` / `bridge.port` in settings; default `127.0.0.1:8080`):
+(`bridge.bind` / `bridge.port` in settings; default `127.0.0.1:8091`) and
+answers `{"status":"ok","models":N}` (the `handleHealth` writer in
+`internal/bridge/bridge.go`). The `api` binary is a different surface: it
+listens on `:8080` (`SERVER_PORT`) and answers
+`{"status":"healthy","service":"omega-production"}` — do not probe the two
+against each other's expectations.
 
 ```
-curl -sS http://127.0.0.1:8080/health
-# expect: {"status":"healthy","service":"omega-production"}  (HTTP 200)
+curl -sS http://127.0.0.1:8091/health
+# expect: {"status":"ok","models":<count>}  (HTTP 200)
 ```
 
 Override host/port with:

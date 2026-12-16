@@ -28,8 +28,8 @@ This report analyzes prompts 321-482 from PROMPTS.MD against the current impleme
 ### [324] "2026-12-07 18:27"
 **Verdict: PARTIAL**
 **Quote: "just leave the deepai for now..."**
-**Evidence: DeepAI was removed per Phase 14 (IMPLEMENTATION-LOG.md:346). deepai-code writer exists in goose.go.**
-**Remaining work: None - DeepAI provider removed, deepai-code writer restored**
+**Evidence: The DeepAI *provider family* was removed from the settings defaults (deprecated-section stripping still loads `autoservices.deepai`/`clients.deepai` from old files). The deepai-code *client writer* was NOT removed: it lives in `internal/autosvc/deepai.go` (with `deepai_test.go`), and `write-deepai` is a registered subcommand (`internal/autosvc/cli.go:79`, handler at :185-187). (Corrected 2026-12-16 by the doc-truth audit: this row claimed the writer "exists in goose.go" and that DeepAI "was removed" — both false against the tree; see DOC-DRIFT-ANALYSIS.md item 11.)**
+**Remaining work: None - DeepAI provider family removed from defaults, deepai-code writer intact and wired**
 
 ### [325] "2026-12-08 00:18"
 **Verdict: PARTIAL**

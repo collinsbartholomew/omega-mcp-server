@@ -147,6 +147,24 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 					Models:  "all",
 					Enabled: true,
 				},
+				{
+					// AgentRouter: an OpenAI-compatible chat gateway at agentrouter.org.
+					// /v1/models requires x-api-key auth plus Claude Code wire-image
+					// headers to pass its WAF; chat completions use standard Bearer auth.
+					// Only deepseek-v4.1-flash is available in the default group.
+					Prefix:        "AGENTROUTER",
+					DisplayName:   "AgentRouter",
+					KeyPrefix:     "sk-",
+					BaseURL:       "https://agentrouter.org/v1",
+					ClientBaseURL: "https://agentrouter.org/v1",
+					APIKeyHeader:  "x-api-key",
+					ExtraHeaders: map[string]string{
+						"User-Agent":        "claude-cli/2.1.258 (external, sdk-cli)",
+						"anthropic-version": "2023-06-01",
+						"anthropic-beta":  "max-tokens-2024-04-09,computer-use-2024-10-22,prompt-caching-2024-07-31",
+					},
+					Enabled: true,
+				},
 			},
 		},
 		Feed: Feed{
@@ -216,24 +234,24 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 				Enabled:         true,
 				Path:            ClaudePath(home),
 				MCP:             true,
-				OnlyIfInstalled: true,
+				OnlyIfInstalled: false,
 			},
 			Crush: CrushTarget{
 				Enabled:         true,
 				Path:            CrushRcPath(home),
 				RequestTimeout:  Duration(1500 * time.Second),
-				OnlyIfInstalled: true,
+				OnlyIfInstalled: false,
 				// The bridge is the default for every client: one endpoint, one
 				// credential, and the account keys never leave the daemon.
 				Rotation: "bridge",
 			},
-			Codex:  CodexTarget{Enabled: true, Path: CodexPath(home), OnlyIfInstalled: true},
+			Codex:  CodexTarget{Enabled: true, Path: CodexPath(home), OnlyIfInstalled: false},
 			Hermes: hermesTarget(home),
 			Antigravity: AntigravityTarget{
 				Enabled:         true,
 				Path:            AntigravityMCPPath(home),
 				SettingsPath:    AntigravitySettingsPath(home),
-				OnlyIfInstalled: true,
+				OnlyIfInstalled: false,
 			},
 			// goose keeps its config under ~/.config/goose and its declarative
 			// providers in custom_providers/; on Windows that is
@@ -241,7 +259,7 @@ func DefaultsFor(home string, lookup func(string) string) Settings {
 			Goose: GooseTarget{
 				Enabled:         true,
 				Dir:             GooseProvidersDir(home),
-				OnlyIfInstalled: true,
+				OnlyIfInstalled: false,
 				Rotation:        "bridge",
 			},
 			DeepAICode: DeepAICodeTarget{
@@ -312,5 +330,5 @@ func equalFold(a, b string) bool {
 // hermesTarget builds the hermes target from the platform-aware paths.
 func hermesTarget(home string) HermesTarget {
 	configPath, envPath := HermesPaths(home)
-	return HermesTarget{Enabled: true, Path: configPath, EnvPath: envPath, OnlyIfInstalled: true}
+	return HermesTarget{Enabled: true, Path: configPath, EnvPath: envPath, OnlyIfInstalled: false}
 }

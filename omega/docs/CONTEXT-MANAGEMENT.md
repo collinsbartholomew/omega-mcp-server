@@ -1,6 +1,12 @@
 # Context management for Omega MCP: research, design, and step-by-step plan
 
-Status: researched and designed; implementation queued (todo list). This document
+Status: researched and designed; **implemented** (status line corrected 2026-12-16
+by the doc-truth audit — it said "implementation queued"). The Go tree ships
+`internal/memory` and the MCP ledger tools (TRACEABILITY.md row 16: Done,
+server-side half), and the Rust port implements the same surface:
+`omega-memory`'s `append`/`read`/`compact`/`search`
+(`rust/crates/omega-memory/src/lib.rs:200,225,314,367`) with the ledger tools
+registered in `rust/crates/omega-autosvc/src/bridgemcp.rs`. This document
 is the contract for the implementation so no requirement is lost.
 
 ## 1. Problem and evidence

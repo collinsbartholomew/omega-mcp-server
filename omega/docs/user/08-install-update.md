@@ -43,7 +43,8 @@ sequenceDiagram
 ```
 
 - Build: `make dist VERSION=1.2.3` → `dist/1.2.3/` with
-  `omega-auto-services_<version>_<os>_<arch>.tar.gz|.zip`, per-file `.sha256`
+  `omega_<version>_<os>_<arch>.tar.gz|.zip` (the archive is named `omega_…`,
+  not `omega-auto-services_…` — Makefile `dist` target), per-file `.sha256`
   and `latest.json`.
 - Publish: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds
   every platform and attaches the artifacts.
@@ -76,7 +77,7 @@ sequenceDiagram
   "published_at": "…",
   "notes": "…",
   "platforms": {
-    "linux-amd64": {"name": "omega-auto-services_1.2.3_linux_amd64.tar.gz", "sha256": "…", "size": 123}
+    "linux-amd64": {"name": "omega_1.2.3_linux_amd64.tar.gz", "sha256": "…", "size": 123}
   }
 }
 ```

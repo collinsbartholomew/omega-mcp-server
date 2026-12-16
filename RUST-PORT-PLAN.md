@@ -1,14 +1,24 @@
-# Omega MCP Server — Go → pure-Rust port plan
+# Omega Agentic Studio — Go → pure-Rust port plan
 
-Status: **port in progress; not yet green**. The `rust/` workspace holds 40
-crates with real port logic in most of them; a few crates are still stubs or
-in-flight rewrites. See §11 (history) and §12 (current, measured state).
+Status: **port landed; gates green as of the last recorded verification**
+(§12 and the 2026-12-12 rework section; `rust/verify-port.sh` is the gate that
+proves it on any given host — re-run it rather than trusting this line). The
+`rust/` workspace holds 40 crates with real port logic in all of them; the
+former stubs are closed (§12 "Stubs: none remaining"). See §11 (history) and
+§12 (current, measured state).
 
-Source of truth for everything below is the Go tree in
-`/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/omega` (module `omega`,
-go 1.27.3, 30 330 lines of non-test Go across 30 internal packages and
-8 commands) plus `omega/docs/IMPLEMENTATION-LOG.md` (21 phases; the decisions
-recorded there are treated as binding requirements, not suggestions).
+The requirement documents are the source of truth for the port:
+`rust/BRIDGE-CONTRACT.md`, `rust/INSTALLER-CONTRACT.md`,
+`rust/PACKAGING-CONTRACT.md`, `PROMPT-INSTRUCTION-MATRIX.md` and the AGENTS.md
+rules. **The Go tree in `/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/omega`
+(module `omega`, go 1.27.3, 33 132 lines of non-test Go across 30 internal
+packages and 8 commands, measured 2026-12-16) is frozen and is NOT the
+reference**: it carries implementations the operator recorded as wrong
+(AGENTS.md rule 33), so comparisons against it are divergence reports to be
+explained, not parity gates. `omega/docs/IMPLEMENTATION-LOG.md` (21 phases)
+records the decisions the Go build made; where a decision conflicts with a
+contract document or a rule, the contract and the rules win and the conflict
+is recorded.
 
 ---
 
@@ -18,11 +28,17 @@ recorded there are treated as binding requirements, not suggestions).
    no `libsqlite3-sys` linked against a system SQLite. Every dependency must
    be pure Rust (see §3). The single tolerated exception is optional and
    feature-gated (§3, row 9).
-2. **Behaviour parity, not improvement.** The Go implementation encodes many
-   hard-won behaviours (4-provider-family key resolution, family-qualified
-   model ids, bridge rotation, daemon lock semantics, atomic install). §6
-   lists the ones that must be reproduced byte-for-byte and are the acceptance
-   criteria for the corresponding milestones.
+2. **Contract behaviour, not byte-parity with Go.** (Corrected 2026-12-16 by
+   the doc-truth audit; this row originally said "Behaviour parity, not
+   improvement" and made Go's implementation the acceptance criterion.) The
+   acceptance criteria are the contract documents (`rust/BRIDGE-CONTRACT.md`,
+   `rust/INSTALLER-CONTRACT.md`, `rust/PACKAGING-CONTRACT.md`) and the
+   AGENTS.md rules. The Go implementation encodes many hard-won behaviours
+   (4-provider-family key resolution, family-qualified model ids, bridge
+   rotation, daemon lock semantics, atomic install) and those are reproduced —
+   but Go is not the reference: it carries implementations the operator
+   recorded as wrong (rule 33), so every Go↔Rust difference is a divergence
+   report that must be explained, never a pass/fail gate.
 3. **One Rust crate per Go internal package**, plus one crate per Go
    `cmd/`. Same boundaries, same file→module mapping, so a Go file is ported
    into exactly one Rust module and nothing is reorganised during the port.
@@ -31,8 +47,12 @@ recorded there are treated as binding requirements, not suggestions).
    with `cargo build --target <triple>` and no C cross-compiler. Anything that
    breaks this goes behind a cargo feature that defaults on for host builds
    and off for cross builds.
-5. **The Go code stays authoritative until the Rust code passes parity tests.**
-   No deletions, no rewrites of `omega/` while porting.
+5. **The Go code stays untouched while porting — it is not authoritative.**
+   (Corrected 2026-12-16; this row originally said "The Go code stays
+   authoritative until the Rust code passes parity tests.") No deletions, no
+   rewrites of `omega/` while porting. The authority is the contract
+   documents and the AGENTS.md rules; the 2026-12-12 rework section below
+   records the operator's ruling that ended Go-as-reference.
 
 ## 2. Environment (verified on this machine)
 
@@ -96,7 +116,7 @@ rust/
     omega-mcp/               # internal/mcp              (tool server + result sanitizer)
     omega-feed/              # internal/feed             (model feed + key pool + proxy)
     omega-bridge/            # internal/bridge           (OpenAI/Gemini/Anthropic bridge)
-    omega-autosvc/           # internal/autosvc          (the 67-file daemon)
+    omega-autosvc/           # internal/autosvc          (the 68-file daemon: 36 non-test Go files, measured 2026-12-16)
     omega-updater/           # internal/updater          (manifest, verify, apply, re-exec)
     omega-installer/         # internal/installer        (systemd/launchd/schtasks plans)
     omega-packaging/         # internal/packaging        (deb/rpm/homebrew/checksums)
@@ -374,7 +394,7 @@ Go files → modules:
 
 | Go | Rust module | Notes |
 |---|---|---|
-| `bridge.go` | `src/lib.rs`, `src/server.rs`, `src/rotate.rs`, `src/auth.rs`, `src/openai_chat.rs`, `src/models.rs`, `src/limits.rs`, `src/errors.rs` | server struct, handler mount, rotation, auth, `/v1/models`, `/v1/chat/completions`, `/v1/limits`, `/healthz` |
+| `bridge.go` | `src/lib.rs`, `src/server.rs`, `src/rotate.rs`, `src/auth.rs`, `src/openai_chat.rs`, `src/models.rs`, `src/limits.rs`, `src/errors.rs` | server struct, handler mount, rotation, auth, `/v1/models`, `/v1/chat/completions`, `/v1/limits`, `/healthz`. *(2026-12-16 audit note: the `/v1/limits` HTTP surface was removed from the Go bridge in commit d746a77 and never ported — the Rust bridge has no `limits.rs`; limits reach clients through the `bridge limits` CLI and `status.json`.)* |
 | `catalog.go` | `src/catalog.rs` | upstream `/v1/models` fetch, free/paid detection, tier eligibility, roster merge, catalog refresher task |
 | `responses.go` | `src/responses.rs` | OpenAI Responses surface (incl. the unprefixed `/responses` route) |
 | `anthropic.go` | `src/anthropic.rs` | Anthropic Messages surface + SSE translation |
@@ -407,7 +427,7 @@ Tricky bits:
   the caller's context (`upstream_context`).
 * Body caps: request bodies 32 MiB (`errBodyTooLarge`), 1 MiB drain on close.
 
-### 5.7 The daemon (`omega-autosvc`) — 40 Go files
+### 5.7 The daemon (`omega-autosvc`) — 36 non-test Go files (68 with tests; measured 2026-12-16)
 
 | Go file | Rust module | Notes |
 |---|---|---|
@@ -742,7 +762,9 @@ stub upstream (`hyper` fixture server on `127.0.0.1:0` that answers
 programmable status codes) and then:
 
 * drives `GET /healthz`, `/v1/models`, `/v1/chat/completions`,
-  `/v1/responses`, `/v1/messages`, `/v1beta/models/...`, `/v1/limits`,
+  `/v1/responses`, `/v1/messages`, `/v1beta/models/...` *(the `/v1/limits`
+  drive-list entry this row originally carried names a surface that no longer
+  exists in either tree — removed from the Go bridge in d746a77, never ported)*
 * checks the 401 bodies differ per surface (`{"error":"unauthorized"}` vs the
   Responses envelope),
 * exercises the rotation: two accounts, first answers 429 → second serves;
@@ -841,8 +863,10 @@ Rough sizing: M1-M3 ≈ 2 500 lines of Rust; M4-M5 ≈ 4 000; M6 ≈ 5 000
   plus a placeholder function so the workspace compiles standalone.
 * No `Cargo.lock` is committed by hand; it is generated on the first build
   that actually has dependencies (M1's `tempfile`/`tracing` additions).
-* `omega/` (the Go tree) is untouched and remains the reference until M8's
-  parity tests pass.
+* `omega/` (the Go tree) is untouched. It was planned as the reference until
+  M8's parity tests; the 2026-12-12 rework section below records the operator's
+  ruling that ended that: the Go tree is frozen history and a divergence
+  report, never the acceptance criterion.
 
 ## 11. Skeleton status (historical, 2026-12-10 — largely superseded)
 
@@ -864,7 +888,7 @@ current truth is §12; if this section and §12 disagree, §12 wins.
 
 ---
 
-## 12. Port status (measured 2026-12-11; last full verification ~12:05 WAT)
+## 12. Port status (measured 2026-12-11; last full verification ~17:45 WAT)
 
 Supersedes the 2026-12-10 snapshot entirely. Numbers below carry timestamps;
 the tree is still under concurrent edits, so re-measure before relying on them.
@@ -885,19 +909,56 @@ Reference points, for the record: ~05:02 the build failed (omega-bridge E0425 ×
 ~05:13 it built, ~05:15 bridge was 63/63, ~08:40 tests were 73 targets / 532
 passed / 0 failed but fmt still showed 24 blocks (all in omega-memory/src/lib.rs).
 
-### Parity gate (running)
+**Re-verified ~17:45 WAT the same day, after the parity work landed:** every
+gate clean — `cargo build --workspace --offline` zero warnings, `cargo clippy
+--workspace --all-targets --offline` zero warnings, `cargo fmt --check` clean,
+`cargo test --workspace --offline` **73 targets, 612 passed / 0 failed**, and the
+Go↔Rust parity harness green (below).
 
-The Go↔Rust parity gate is running. One known divergence so far: the Rust
-version string reads `devel` while the Go binary reports `1.4.0` — i.e. the
-release-stamping limb (`OMEGA_VERSION`) is not being set at link/build time for
-the Rust artifacts (Go behaves the same way when unstamped; this is a
-build-stamping gap, not a logic difference). Being tracked with athena. No
-other divergences reported as of this writing.
+### Parity gate (green as of ~17:45 WAT)
+
+`rust/parity-check.sh` passes end to end against the deployed Go binary
+(`/usr/bin/omega-auto-services`): **"parity harness: version, install plans,
+config show all match"**, exit 0. The version string, both install-plan scopes
+(`--system` and `--user`) and `config show` match byte for byte.
+
+Superseded divergences, for the record: the Rust version string read `devel`
+while the Go binary reported `1.4.0` (~12:05) — fixed by
+`crates/omega-version/build.rs`, which stamps `OMEGA_VERSION` from the release
+tag (`git describe --tags --abbrev=0`, leading `v` stripped, with
+`CARGO_PKG_VERSION` and `unknown` fallbacks), `OMEGA_COMMIT` and
+`OMEGA_BUILD_DATE`, tolerating a missing git. The installer's dry-run then
+diverged on file-mode rendering (octal `644` against Go's symbolic
+`-rw-r--r--`) — fixed by porting Go's `os.FileMode.String()` in
+`omega-installer`. `config show` was an unported command — fixed by porting the
+whole `config` group (`internal/autosvc/configcmd.go` →
+`crates/omega-autosvc/src/configcmd.rs`: path, show [--raw], validate, init
+[--force], get, set, unset, reset-defaults). The settings decoder's
+type-mismatch wording now matches Go's `encoding/json` `UnmarshalTypeError`
+text, verified byte-identical on 13 cases.
+
+Two named deviations remain, both deliberate and documented in the code:
+
+1. Go's `documentGet`/`unsetInNode` index a list without a bounds check and
+   panic (goroutine dump, exit 2) on an out-of-range index; the port answers
+   not-found / "is not set in the settings file" with exit 1 rather than
+   reproducing the panic.
+2. A hand-written settings file carrying an explicitly empty list
+   (`"mcp":{"models":[]}`) prints `[]` in Go and `null` in the port; the
+   nil-slice direction Go's generated files and the parity harness both use is
+   pinned, and closing the inverse would need `Option<Vec<String>>` through the
+   whole `MCP` section.
 
 ### Test results (`cargo test --workspace --offline`)
 
-**73 targets, 580 passed / 0 failed** (exit 0), measured ~12:00 WAT
-2026-12-11, `--no-fail-fast`. Formerly failing targets now green:
+**73 targets, 612 passed / 0 failed** (exit 0), re-measured ~17:45 WAT
+2026-12-11 (was 73 targets / 580 passed / 0 failed at ~12:00 WAT,
+`--no-fail-fast`; the +32 are the tests landed with the parity work — the config
+group, the installer mode rendering and the decoder messages). After that
+measure the porting campaign landed the probing service (omega-autosvc 124)
+and the per-(account, model) bridge bench (omega-bridge 64), with the client
+writers in flight. Formerly failing
+targets now green:
 
 omego-memory (`tests::test_redact_nvapi`, `test_redact_sk_key`,
 `test_redact_thk_live` — hand-rolled redact vs Go redaction) — **fixed by
@@ -921,9 +982,9 @@ bridge 63/63, media-mcp 1/1, other 38 targets ≈ 464 passed as of ~04:10–05:5
 
 | State | Crates |
 |---|---|
-| Done & green | omega-version (3t), omega-runtime (5), omega-fsx (6), omega-fslock (8+3), omega-logging (19), omega-settings (42), omega-config (3), omega-auth (27), omega-middleware (12), omega-health (7), omega-circuit (7), omega-jobs (8), omega-continuity (5), omega-database (14), omega-storage (2), omega-quality (14), omega-production (45), omega-mcp (48), omega-mcp-feedclient (6), omega-updater (42+10), omega-installer (9), omega-setup (3), omega-cmd-setup (3), omega-cmd-packager (0 tests, real), omega-cmd-release-manifest (4), omega-cmd-updater (0 tests, real), omega-cmd-verify-endpoints (0 tests, real), omega-metrics (real, 0 tests), omega-cmd-api / omega-cmd-worker (minimal, not full ports), omega-cmd-media-mcp (1 test; 6 unused declared deps), omega-provider-nvidia (adapter ported, 0 tests), omega-providers-adapters (interface ported, 0 tests), omega-autosvc (89 tests, real), omega-bridge (63/63 green, mid-rewrite) |
+| Done & green | omega-version (3t), omega-runtime (5), omega-fsx (6), omega-fslock (8+3), omega-logging (19), omega-settings (42), omega-config (3), omega-auth (27), omega-middleware (12), omega-health (7), omega-circuit (7), omega-jobs (8), omega-continuity (5), omega-database (14), omega-storage (2), omega-quality (14), omega-production (45), omega-mcp (48), omega-mcp-feedclient (6), omega-updater (42+10), omega-installer (10), omega-setup (3), omega-cmd-setup (3), omega-cmd-packager (0 tests, real), omega-cmd-release-manifest (4), omega-cmd-updater (0 tests, real), omega-cmd-verify-endpoints (0 tests, real), omega-metrics (real, 0 tests), omega-cmd-api / omega-cmd-worker (minimal, not full ports), omega-cmd-media-mcp (1 test; 6 unused declared deps), omega-provider-nvidia (adapter ported, 0 tests), omega-providers-adapters (interface ported, 0 tests), omega-autosvc (124 tests, real; the config group AND the probing service are ported; the client writers are in flight), omega-bridge (64 tests green; the rotation benches per (account, model), one family's limit never darkens the other models) |
 | In progress | **omega-bridge** (hot; 63/63 green, mid-rewrite), **omega-providers-registry** (partial: `types.rs` ported, `loader.go` not; 4 tests pass). omega-memory and omega-packaging: **green as of ~08:40** (cleo / madeline fixes) |
-| Stubs | **none remaining** — omega-feed and omega-cmd-auto-services are real ports as of ~12:00 (feed: keypool/proxy/server/middleware modules; auto-services: wired CLI with documented gaps) |
+| Stubs | **none remaining** — omega-feed and omega-cmd-auto-services are real ports as of ~12:00 (feed: keypool/proxy/server/middleware modules; auto-services: wired CLI whose documented gaps are now the probing service and the client writers — the config group landed ~17:45) |
 | Placeholder kept alongside real code | **none** — zero `pub fn placeholder` in the tree (verified ~12:00) |
 
 ### Deviations from the plan (carried forward + new)
@@ -955,11 +1016,16 @@ New / corrected:
 - omega-providers-adapters' `serde_json` no-`default-features` breakage is
   fixed (`serde_json = "1"`); it compiles and is no longer a blocker.
 
-### Dependency audit (2026-12-11)
+### Dependency audit (2026-12-15, re-measured)
 
 Direct non-path dependencies (9): anyhow, ed25519-dalek, flate2 (rust_backend/
-miniz_oxide), serde, serde_json, sha2, tar, tempfile (dev-only), ureq.
-Transitive lock: **96 third-party entries** (136 lock packages − 40 workspace).
+miniz_oxide), serde, serde_json, sha2, tar, tempfile (dev-only), ureq. Separately
+and conditionally, `omega-installer` declares `windows-sys = "0.52"` under
+`[target.'cfg(windows)'.dependencies]`, which is target-gated rather than a tenth
+unconditional dependency.
+Transitive lock (re-measured 2026-12-15): **143 packages** in `Cargo.lock`, of
+which **40 are workspace members** and **103 are third-party**. The previous
+row's "136 lock packages / 96 third-party" was measured on 2026-12-11 and is stale.
 
 C-compiling (flag, with decision needed):
 
@@ -984,3 +1050,97 @@ tar, tempfile, anyhow.
   client passes (no rustls test exists yet).
 - The parity gate's coverage of surfaces beyond the version string (in flight;
   tracked with athena).
+
+---
+
+## 2026-12-12 — Operator-driven rework (all three sessions, 939 prompts)
+
+The operator's full instruction history was recovered from three Crush sessions
+(`TOTAL-PROMPTS.MD`, 939 unique prompts) and re-driven against the Rust port
+only, with the Go tree explicitly ruled out as a reference: it carries
+implementations the operator recorded as wrong, so byte-parity with it is not
+a gate and the Go comparison is a divergence report that must be explained
+(`rust/verify-port.sh`, AGENTS.md rule 33).
+
+Requirement documents written as the single source of truth:
+`rust/BRIDGE-CONTRACT.md`, `rust/INSTALLER-CONTRACT.md`,
+`PROMPT-INSTRUCTION-MATRIX.md` (every instruction, its prompt numbers, and its
+state), `rust/PACKAGING-CONTRACT.md`, and AGENTS.md rules 34-50.
+
+### What closed
+
+| Area | Defect closed | Proof |
+|---|---|---|
+| Bridge surfaces | 404 lists all nine routes before auth; 405 + `Allow: POST` on every surface; 413 above 32 MiB on every surface; health carries `models`; `?key` only on Gemini; a stale `Authorization` no longer short-circuits the other credential sources | omega-bridge 104 tests |
+| Bridge transport | There was no upstream transport at all (every request 503). Real HTTPS through ureq + rustls, status/headers/body relayed, per-(account, model) bench scope, 15 s short stand-down that never doubles, the fully-benched message names the account and the until-time, parallel warmup, roster TTL aging, `omega_upstream_model` annotation | omega-bridge 104 tests |
+| Database | `panic!` on leaf overflow → returned error; `u8` cell count → `u16`; `flush()` only → fsync + parent-dir fsync + atomic rename commit; overflow decision documented with evidence | omega-database 20 tests |
+| Job pool | The lock was held across a blocking `recv` (a pool of N behaved like 1); workers died silently on a panic leaving the job stuck in Running. Lock released before processing, `catch_unwind` per job, panicking job marked Failed | omega-jobs 10 tests |
+| Settings watcher | A shared `static LAST_STAMP` made two watchers see each other's baseline (one never reloaded) and `.unwrap()`ed a poisonable mutex. Per-watcher state | omega-autosvc 149 tests |
+| Media crates | `set_asset_approved` was a no-op; `Asset` had no `approved` field | omega-production 50, quality 14, continuity 37, storage 3, feed 37 |
+| Config surface | 8 crates of missing Go functions ported; `omega-runtime`'s `apply_memory_limit` had an orphaned body with the real code duplicated outside any function; `omega-circuit` had real compile errors | 111 tests, clippy clean |
+| Registry | `load_from_file` was an error stub; no served-id resolution; no duplicate/name normalisation; `ModelEntry` did not implement `ServedEntry` so `Registry::resolve` could not compile | omega-providers-registry 24 tests |
+| Binaries | `api` had no server, `media-mcp` was "not ported", `worker`/`setup` incomplete | all seven compile and run |
+| Packaging | A real `.deb` parse-back test caught a genuine writer bug: a zero-length tar body was padded with 512 extra zeros, so an all-zero block followed the first directory entry and every real tar reader (dpkg included) stopped there — the package installed nothing | omega-packaging 16, updater 42 |
+
+### State
+
+`cargo build --workspace --offline` green. Test-function count re-measured
+2026-12-16 11:39 WAT by grep: **1234 `#[test]`** across `rust/crates` (the
+tree was under concurrent edit that morning — the count moved 1204 → 1234
+within twenty minutes — so re-measure before relying on it), plus four
+integration test files. The previous figures, kept in order: "754 passing"
+(measured 2026-12-12), "1163 `#[test]`" (2026-12-15), "1198" (DEPLOY-READINESS,
+2026-12-16 11:37). The distinction these rows keep deliberately: a test
+*count* is a grep, while "passing" is a *result*. The gate that produces
+results is `rust/verify-port.sh`, which runs each crate's suite and prints its
+counts; the per-crate table is in `rust/COVERAGE-REPORT.md`. The EDQUOT note
+below still applies and is why tests must be run with `TMPDIR` pointed at disk.
+
+The host's `/tmp` is a cgroup-capped tmpfs, so `std::env::temp_dir()` fails with
+EDQUOT — an environment limit, not a test.
+
+### Still open (closed since 2026-12-12, recorded rather than deleted)
+
+- ~~`omega-installer`: the elevation stub, the config-recovery unit, the atomic
+  install and the macOS/Windows plans are being redone.~~ **CLOSED** — elevation is
+  fully implemented (`is_elevated`, `elevated_probe`, `ensure_elevated` at
+  `omega-installer/src/lib.rs:1635`, `:1706`, `:1844`, 23 tests incl. the darwin and
+  windows plan invariants), and the last `TODO` in the tree is gone.
+- ~~`omega-mcp`: the sanitizer middleware, `sanitize_value`, and the PROGRESS.MD
+  context management.~~ **CLOSED** — the sanitizer is wired, and the ledger's four
+  tools are registered and proven over a live socket.
+- ~~`omega-cmd-verify-endpoints`: the probe transport is still a stub.~~ **CLOSED** —
+  the auth preflight and the YAML registry loader are implemented (22 tests).
+- ~~The bridge's runtime constants are hardcoded rather than settings-expressible.~~
+  **CLOSED** — all nine are `settings.bridge` values with clamps and env keys.
+
+### Stubs (2026-12-15, re-measured)
+
+**None remaining.** Verified by grep: zero `TODO` and zero `todo!`/`unimplemented!`
+in `rust/crates`, no `placeholder-job-id`, no `embedded() == None`, no
+`Generated: placeholder`. The four rule-33 placeholder bodies the second audit
+pass named — the NVIDIA adapter's HTTP half, `omega-setup`'s embed,
+`verify-endpoints`' auth preflight and stamp, and a dead crushrc writer — are all
+closed, each with its tests; the NVIDIA adapter went from 0 tests to 20.
+
+### Windows elevation (2026-12-12, with its verification gap)
+
+`omega-installer`'s `ensure_elevated` was a `TODO` returning `(false, None)`, so
+an unelevated Windows install silently did nothing. It is now the real path:
+`is_elevated` reads the process token's `TokenIsElevated` flag (not group
+membership, because a filtered-token Administrator is *not* elevated and would
+fail the service registration with access denied), and `elevated_probe` calls
+`ShellExecuteW` with the `runas` verb so Windows raises its UAC prompt, returning
+the shell handle. `quote_arguments` quotes per argument, not the joined string.
+The dependency is `windows-sys` 0.52, which is raw FFI declarations against the
+OS's own import libraries, so no C is compiled and the std-only claim holds.
+
+**Not compile-verified on this host, and that must be closed before release.**
+The installed `x86_64-pc-windows-gnu` target's `libcore`/`libstd` are stale
+artifacts (from 2026-12-10) that do not match the current rustc, so
+`cargo check --target x86_64-pc-windows-gnu` fails with "can't find crate for
+`core`" before it reaches this crate's code. `rustup target add` reports "up to
+date" and does not refresh them offline. The Linux build, tests and clippy are
+green and unaffected (the Windows code is `#[cfg(windows)]`). The gate
+`rust/verify-port.sh` now reports a missing or unbuildable target as a NOTE
+rather than silently passing it, precisely so this cannot be forgotten.

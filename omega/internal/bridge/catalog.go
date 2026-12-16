@@ -365,8 +365,17 @@ func (s *Server) fetchModels(ctx context.Context, account *accountState) ([]upst
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Authorization", "Bearer "+account.account.Key)
+	keyHeader := account.account.APIKeyHeader
+	if keyHeader == "" {
+		keyHeader = "Authorization"
+		request.Header.Set(keyHeader, "Bearer "+account.account.Key)
+	} else {
+		request.Header.Set(keyHeader, account.account.Key)
+	}
 	request.Header.Set("Accept", "application/json")
+	for k, v := range account.account.ExtraHeaders {
+		request.Header.Set(k, v)
+	}
 	resp, err := s.client.Do(request)
 	if err != nil {
 		return nil, err

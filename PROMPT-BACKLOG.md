@@ -1,5 +1,13 @@
 # Prompt Implementation Backlog
 
+> **SUPERSEDED (2026-12-16 doc-truth audit).** This is the 2026-12-10 snapshot
+> over the three Go-era coverage reports (482 prompts, `PROMPTS.MD`). Its
+> "still open" counts are **not** current state: the work was re-driven against
+> the Rust port from the recovered 939-prompt record, and the live per-prompt
+> tracker with re-checked verdicts is `PROMPT-INSTRUCTION-MATRIX.md`
+> (2026-12-15 second pass; see its re-check-currency note). Kept as history;
+> nothing here was deleted.
+
 **Generated: 2026-12-10**
 **Source Files Analyzed:** PROMPT-COVERAGE-1.md, PROMPT-COVERAGE-2.md, PROMPT-COVERAGE-3.md
 

@@ -494,6 +494,14 @@ type Family struct {
 	// FreeModelsField means the tier endpoint lists the free model ids the key
 	// may call right now (Token Harbor's allowance API).
 	FreeModelsField bool `json:"free_models_field,omitempty"`
+	// APIKeyHeader is the header name used to send the API key during model
+	// discovery. Defaults to "Authorization"; AgentRouter.org uses "x-api-key"
+	// instead and additionally requires wire-image headers.
+	APIKeyHeader string `json:"api_key_header,omitempty"`
+	// ExtraHeaders are additional headers sent with every request the prober
+	// makes. AgentRouter's /v1/models endpoint requires Claude Code wire-image
+	// headers (User-Agent, anthropic-version, anthropic-beta) to pass its WAF.
+	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
 }
 
 // Feed configures the model feed HTTP server and its key pool.

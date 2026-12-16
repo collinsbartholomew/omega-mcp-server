@@ -120,7 +120,7 @@ written for software that is not installed.
 ## 6. Configuration
 
 One file, `~/.config/omega/settings.json` (override with
-`OMEGA_SETTINGS_FILE`), 16 sections, every runtime knob:
+`OMEGA_SETTINGS_FILE`), 17 sections, every runtime knob:
 
 ```sh
 omega-auto-services config init                 # complete document with defaults
@@ -150,8 +150,12 @@ POST   /v1/responses            OpenAI Responses (Codex)
 POST   /v1/messages             Anthropic Messages (Claude Code)
 GET    /v1/models               catalog with modalities, free/pro, context
 POST   /v1beta/models/…:generateContent[:streamGenerateContent]   Gemini
-GET    /v1/limits               per-account tier and active limits
 ```
+
+*(The `GET /v1/limits` HTTP route this section used to list was removed from
+the bridge in commit d746a77 — "Remove the limits status surface" — and never
+existed in the Rust port. Per-account tier and active limits are read with
+`omega-auto-services bridge limits` and from `status.json`.)*
 
 * Auth is mandatory (`bridge.auth_token`; Bearer, `x-goog-api-key`, or `?key`).
 * Rotation is `least_used` (default) / `round_robin` / `sticky`, and an
@@ -191,8 +195,7 @@ written outside those paths.
 |---|---|
 | `docs/SETUP-GUIDE.md` | the operator guide (credentials, install, update, clients) |
 | `docs/user/01..09` | overview, quickstart, providers, clients, bridge, memory, configuration, install, troubleshooting |
-| `docs/INSTRUCTIONS-TRACKER.md` | every user instruction and its status, with evidence |
-| `docs/INSTRUCTIONS-FULL.md` | the verbatim instruction history |
+| `docs/INSTRUCTIONS-TRACKER.md` | every user instruction and its status, with evidence (Go-era record; its source file `INSTRUCTIONS-FULL.md` is no longer in the tree — the recovered record is `TOTAL-PROMPTS.MD` + `PROMPT-INSTRUCTION-MATRIX.md` at the repo root) |
 | `docs/CONTEXT-MANAGEMENT.md` | the memory/compaction design |
 | `docs/CLIENT-SUPPORT-RESEARCH.md` | provider/client research notes |
 | `docs/TRACEABILITY.md` | instruction → implementation map |

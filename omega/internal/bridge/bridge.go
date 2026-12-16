@@ -33,6 +33,13 @@ type Account struct {
 	BaseURL    string
 	Key        string
 	FreeSuffix bool // mixed free/paid provider (Token Harbor)
+	// APIKeyHeader is the header name used to send the API key during model
+	// discovery. Defaults to "Authorization"; AgentRouter.org uses "x-api-key".
+	APIKeyHeader string
+	// ExtraHeaders are additional headers sent with model discovery requests.
+	// AgentRouter's /v1/models endpoint requires Claude Code wire-image headers
+	// to pass its WAF.
+	ExtraHeaders map[string]string
 }
 
 // Config is the bridge runtime configuration.
@@ -1120,7 +1127,16 @@ func (s *Server) forward(ctx context.Context, family, model string, free bool, p
 				return nil, "", err
 			}
 			copyClientHeaders(request.Header, headers)
-			request.Header.Set("Authorization", "Bearer "+account.account.Key)
+			keyHeader := account.account.APIKeyHeader
+			if keyHeader == "" {
+				keyHeader = "Authorization"
+				request.Header.Set(keyHeader, "Bearer "+account.account.Key)
+			} else {
+				request.Header.Set(keyHeader, account.account.Key)
+			}
+			for k, v := range account.account.ExtraHeaders {
+				request.Header.Set(k, v)
+			}
 			request.Header.Set("Content-Type", "application/json")
 			resp, err := s.client.Do(request)
 			if err != nil {

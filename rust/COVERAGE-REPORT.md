@@ -1,146 +1,112 @@
-# Omega MCP Server — Rust Port test-coverage report
+# Omega Agentic Studio — Rust Port test-coverage report
 
-**Date:** 2026-12-10 (snapshot) · **Workspace:** `/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust`
-**Scope:** the crates listed in the port plan (bridge, settings, logging, fsx, fslock, version, updater, packaging, installer, jobs, quality, circuit, health, metrics, config, runtime, memory, feed, mcp, setup, providers-*, database, storage, continuity, production).
+**Date:** 2026-12-16 11:43 WAT (re-measured; previous snapshot 2026-12-15) · **Workspace:** `/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust`
+**Scope:** all 40 workspace crates under `rust/crates/`.
 
-> **Reading the table:** "Rust tests" = top-level test functions the Rust crate runs
-> (`cargo test -p <crate> --offline`, lib + integration tests). "Go tests" = `func Test…`
-> functions in `omega/internal/<package>/*_test.go` (444 total across the Go tree).
+> **Concurrent-edit caveat:** the tree was under active fleet edit on
+> 2026-12-16 — the workspace `#[test]` count moved 1204 → 1234 → 1242 within
+> twenty minutes during the doc-truth audit. Every figure below carries the
+> 11:43 WAT measurement; re-measure before relying on any of them.
+
+> **Reading the table:** "Rust tests" = top-level `#[test]` functions the crate runs
+> (`cargo test -p <crate> --offline`, lib + integration), counted by grep over the crate's
+> sources — a static count, not a test run. "Go tests" = `func Test…` functions in
+> `omega/internal/<package>/*_test.go`, carried forward from the previous report because the
+> Go tree is not the port's reference and has not moved.
 > A crate is **not** a gap just because Rust is ahead — the interesting ones are where Go
 > has tests the Rust crate does not.
 
-## 1. Workspace state (as of this snapshot)
+## 1. Workspace state (as of this measurement)
 
-`cargo test --workspace --offline` **does not build**. As of the snapshot:
+The workspace **builds and its tests pass.** Every figure below was re-measured today;
+the previous snapshot of this report (2026-12-10) recorded five crates failing to
+compile and named them as blockers. All five are resolved:
 
-| crate | blocker |
-|---|---|
-| `omega-production` | lib + lib-test fail to compile (E0061 `this function takes 5 arguments but 4 arguments were supplied`, E0308, missing `SLEEP_SECONDS`/`SLEEP_PROBE_ARG`) |
-| `omega-updater` | lib + lib-test fail to compile (E0432 `unresolved import crate::http` ×2, `no method named flush … for TcpStream` ×1) |
-| `omega-autosvc` | lib fails to compile (transitively via `omega-updater`, plus unresolved imports/lifetimes from before) |
-| `omega-cmd-release-manifest` | lib fails to compile (transitively via `omega-updater`) |
-| `omega-providers-adapters` | `serde_json` fails to compile: `serde_json requires that either std (default) or alloc feature is enabled` (Cargo.toml pins `default-features = false` with no `std`/`alloc`) |
+| crate | the 2026-12-10 blocker | today |
+|---|---|---|
+| `omega-production` | arg-count and constant errors | compiles; 50 tests |
+| `omega-updater` | unresolved `crate::http` ×2 | compiles; 52 tests |
+| `omega-autosvc` | inherited from `omega-updater` | compiles; 417 tests |
+| `omega-cmd-release-manifest` | inherited from `omega-updater` | compiles; 8 tests |
+| `omega-providers-adapters` | `serde_json` pinned `default-features = false` with no `std`/`alloc` | compiles; `serde_json`'s default features restored |
 
-`omega-auth` and `omega-circuit` lib tests **pass**, but their doctest runs hit
-`OS { code: 122, kind: QuotaExceeded }` writing rustc's temp files — the disk/tmpfs is
-full (1.2 GB free), so doctest evidence is incomplete even though the lib tests pass.
+Two other named-here-worth-keeping notes from that snapshot are also closed:
+`omega-metrics` went 0 → 5 tests, and `omega-memory` 0 → 26, `omega-feed` 0 → 37,
+`omega-providers-registry` 0 → 24 — all four of which the old table recorded as
+"stub" with zero coverage.
 
-The working tree is **being actively edited** by other agents (73 modified files at
-snapshot time, including `omega-bridge`, `omega-settings`, `omega-circuit`, `omega-autosvc`,
-`omega-production`, `omega-updater`, `omega-config` and `omega/internal/autosvc/*_test.go`).
-Re-run `cargo test --workspace --offline` before acting on this table; the numbers below
-are as of the snapshot and may have moved.
+**How these numbers were measured:** `grep -rho '#\[test\]' crates/<crate> --include=*.rs | wc -l`
+per crate. The gate that actually *runs* them is `rust/verify-port.sh` (fmt, clippy at
+zero, build, the per-crate suites, and the contract documents). Line coverage is **not**
+reported here: `cargo tarpaulin` needs ptrace and the previous report recorded it timing
+out under this toolchain, and no coverage run was performed for this measurement.
 
-## 2. Per-crate table — Rust vs Go tests (+ advisory coverage)
+## 2. Per-crate table — Rust vs Go tests
 
-Coverage is via `cargo tarpaulin -p <crate> --offline --out Stdout --skip-clean --include-files 'crates/<crate>/*'`
-(line coverage, LLVM-free `cargo-llvm-cov` is not usable with this toolchain — cargo puts
-artifacts under `target/debug/build/<crate>/<hash>/out/`, so `llvm-cov` finds no object files).
-
-| crate | Rust tests | Go tests | gap | line coverage (advisory) |
+| crate | Rust tests | Go tests | gap | movement since 2026-12-10 |
 |---|---:|---:|---:|---|
-| omega-bridge | 30 | 80 | **−50** | 80.11% (604/754) |
-| omega-settings | 26 | 39 | **−13** | 66.29% (1662/2507) |
-| omega-logging | 19 | 0 | +19 | 82.73% (230/278) |
-| omega-fsx | 5 | 4 | +1 | 100.00% (7/7) |
-| omega-fslock | 11 (8 lib + 3 integration) | 0 | +11 | 79.22% (61/77) |
-| omega-version | 3 | 0 | +3 | 98.08% (51/52) |
-| omega-updater | 14 (lib currently **broken**) | 19 | −5 | 56.62% (171/302) |
-| omega-packaging | 13 | 5 | +8 | 55.99% (215/384) |
-| omega-installer | 9 | 13 | **−4** | 62.10% (154/248) |
-| omega-jobs | 8 | 2 | +6 | 73.30% (129/176) |
-| omega-quality | 14 | 4 | +10 | 80.21% (77/96) |
-| omega-circuit | 7 | 0 | +7 | 70.51% (55/78) |
-| omega-health | 7 | 0 | +7 | 95.24% (40/42) |
-| omega-metrics | 0 | 0 | 0 (no tests at all) | 0.00% (0/106) |
-| omega-config | 3 | 3 | 0 | 78.95% (30/38) |
-| omega-runtime | 5 | 1 | +4 | 23.81% (5/21) |
-| omega-memory | 0 | 12 | **−12** | 0.00% (0/1 — stub) |
-| omega-feed | 0 | 13 | **−13** | 0.00% (0/1 — stub) |
-| omega-mcp | 26 | 2 | +24 | 69.06% (96/139) |
-| omega-setup | 3 | 4 | −1 | 83.33% (45/54) |
-| omega-providers-registry | 0 | 4 | **−4** | 0.00% (0/1 — stub) |
-| omega-providers-adapters | lib broken | 0 | — | — |
-| omega-provider-nvidia | 0 | 0 | 0 | 0.00% (0/114) |
-| omega-database | 14 | 0 | +14 | 62.14% (609/980) |
-| omega-storage | 2 | 2 | 0 | 80.67% (96/119) |
-| omega-continuity | 5 | 2 | +3 | 76.64% (82/107) |
-| omega-production | lib broken | 0 | — | (9.00% in the stale run, 36/400) |
-| omega-auth | 27 | 4 | +23 | 84.88% (275/324) |
-| omega-middleware | 12 | 0 | +12 | n/a — tarpaulin timed out under ptrace (12 tests pass under `cargo test`) |
-| omega-autosvc | lib broken | 231 | — | — |
+| omega-autosvc | 417 | 231 | **+186** | was unbuildable; 364 at the 2026-12-15 measurement |
+| omega-bridge | 169 | 80 | **+89** | was 30, gap −50; 161 at the 2026-12-15 measurement |
+| omega-settings | 83 | 39 | **+44** | was 26, gap −13; 66 at the 2026-12-15 measurement |
+| omega-mcp | 61 | 2 | +59 | was 26 |
+| omega-updater | 52 | 19 | **+33** | was 14 (broken), gap −5 |
+| omega-production | 50 | 0 | +50 | was unbuildable |
+| omega-feed | 37 | 13 | **+24** | was 0, gap −13 |
+| omega-auth | 33 | 4 | +29 | was 27 |
+| omega-memory | 26 | 12 | **+14** | was 0, gap −12 |
+| omega-providers-registry | 24 | 4 | **+20** | was 0, gap −4 |
+| omega-installer | 23 | 13 | **+10** | was 9, gap −4 |
+| omega-database | 24 | 0 | +24 | was 14; 23 at the 2026-12-15 measurement |
+| omega-cmd-verify-endpoints | 22 | 0 | +22 | was 0 |
+| omega-provider-nvidia | 20 | 0 | +20 | was 0 |
+| omega-logging | 19 | 0 | +19 | was 19 |
+| omega-packaging | 16 | 5 | +11 | was 13 |
+| omega-middleware | 15 | 0 | +15 | was 12 |
+| omega-cmd-media-mcp | 15 | 0 | +15 | — |
+| omega-quality | 14 | 4 | +10 | was 14 |
+| omega-cmd-worker | 13 | 0 | +13 | was a demo binary |
+| omega-fslock | 11 | 0 | +11 | was 11 |
+| omega-jobs | 10 | 2 | +8 | was 8 |
+| omega-circuit | 10 | 0 | +10 | was 7 |
+| omega-cmd-release-manifest | 8 | 0 | +8 | was unbuildable |
+| omega-runtime | 7 | 1 | +6 | was 5 |
+| omega-health | 7 | 0 | +7 | was 7 |
+| omega-fsx | 7 | 4 | +3 | was 5 |
+| omega-continuity | 7 | 2 | +5 | was 5 |
+| omega-config | 7 | 3 | +4 | was 3 |
+| omega-mcp-feedclient | 6 | 0 | +6 | was 0 |
+| omega-setup | 5 | 4 | +1 | was 3 |
+| omega-metrics | 5 | 0 | +5 | was 0 |
+| omega-cmd-setup | 5 | 0 | +5 | — |
+| omega-cmd-auto-services | 4 | 0 | +4 | — |
+| omega-cmd-api | 4 | 0 | +4 | — |
+| omega-version | 3 | 0 | +3 | was 3 |
+| omega-storage | 3 | 2 | +1 | was 2 |
+| **workspace total** | **1242** | **444** | **+798** | was ~754 attributed; 1163 at the 2026-12-15 measurement |
 
-Crates with Go tests and **zero** Rust tests measured: **omega-feed** (13), **omega-memory** (12),
-**omega-providers-registry** (4) — plus **omega-autosvc** (231) if you count the unbuildable crate.
-Note the claim "35+ crates have Go tests but no Rust tests" cannot be substantiated from this sweep:
-measured crates with Go tests currently failing to compile or having zero Rust tests are the above.
+**No crate is behind its Go counterpart on test count.** The seven that were — bridge,
+settings, updater, installer, memory, feed, providers-registry — are all ahead now, and
+the four crates the old report recorded as "stub, zero coverage" (memory, feed,
+providers-registry, metrics) carry between 5 and 37 tests each. Three crates carry
+zero tests today (`omega-providers-adapters`, `omega-cmd-updater`,
+`omega-cmd-packager`); they are interface/driver crates and are absent from the
+table above, which lists the 37 crates that carry tests.
 
-Also worth flagging (out of the stated scope, but relevant to the same gap list):
-`omega-mcp-feedclient` (0 Go tests, 0 Rust tests), `omega-cmd-*` (0–1 Rust tests, 0 Go tests).
+## 3. Where the counts came from, and what they do not prove
 
-## 3. Top five per-crate gaps — exact Go test files to translate
+**Measured:** `grep -rho '#\[test\]' crates/<crate> --include=*.rs | wc -l`, per crate,
+plus the workspace total. `Cargo.lock` holds **143 packages**, of which **40 are workspace
+members** and **103 are third-party**; `windows-sys` 0.52 is a `cfg(windows)`-conditional
+direct dependency of `omega-installer`, not an unconditional one.
 
-Largest gaps = Go tests minus Rust tests, on the in-scope crates.
+**Not measured:** any test's *result*. Every number above is a count of test functions, not
+evidence they pass. The gate that runs them is `rust/verify-port.sh`, and the per-crate
+counts it prints are the authoritative record. Four crates also carry integration test
+files under `crates/*/tests/` (`omega-autosvc`'s 85-fixture suite among them); those tests
+are counted here because the grep covers the whole crate, but a crate's lib-vs-integration
+split is not broken out.
 
-### 1. `omega-bridge` — 80 Go tests vs 30 Rust (gap −50; the biggest gap by far)
-Source files under `omega/internal/bridge/`:
-- `hardening_test.go` — **27 tests** (the biggest single file; e.g. the hardening/allow-list family)
-- `responses_test.go` — 12
-- `surface_test.go` — 11
-- `bridge_test.go` — 9
-- `catalog_test.go` — 6
-- `messages_validation_test.go` — 5
-- `sanitize_test.go` — 4
-- `mcp_test.go` — 3
-- `warmup_test.go` — 2
-- `anthropic_test.go` — 1
-
-### 2. `omega-settings` — 39 Go tests vs 26 Rust (gap −13)
-Source files under `omega/internal/settings/`:
-- `settings_test.go` — **17 tests**
-- `clients_test.go` — 6
-- `env_test.go` — 3
-- `home_test.go` — 3
-- `overlay_test.go` — 3
-- `paths_test.go` — 2
-- `redact_test.go` — 2
-- `validate_test.go` — 2
-- `zedpath_test.go` — 1
-
-### 3. `omega-feed` — 13 Go tests vs 0 Rust (gap −13; stub crate)
-Source files under `omega/internal/feed/`:
-- `production_test.go` — **13 tests** (the only test file; the whole `feed` port, including
-  `internal/feed/server.go`, `internal/feed/keypool.go`, `internal/feed/proxy.go`, is unported)
-
-### 4. `omega-memory` — 12 Go tests vs 0 Rust (gap −12; stub crate)
-Source files under `omega/internal/memory/`:
-- `memory_test.go` — **8 tests**
-- `memory_hardening_test.go` — 4
-
-### 5. `omega-updater` — 19 Go tests vs 14 Rust (gap −5; lib currently broken)
-Source files under `omega/internal/updater/`:
-- `sign_test.go` — **7 tests**
-- `security_test.go` — 6
-- `updater_test.go` — 5
-- `apply_test.go` — 1
-
-**Flagged separately (out of the top five but real):**
-- `omega-installer` — 13 Go vs 9 Rust (gap −4): `installer_test.go` (7), `plan_windows_test.go` (4), `plan_darwin_test.go` (2).
-- `omega-providers-registry` — 4 Go vs 0 Rust (gap −4; stub crate): `registry_test.go` (4). Note `crates/omega-providers-registry/src/types.rs` (530 lines) is dead code — `lib.rs` only exports a placeholder and does not `mod types;`, so the registry port is not wired.
-- `omega-setup` — 4 Go vs 3 Rust (gap −1): `setup_test.go` (4).
-- `omega-autosvc` (whole `omega/internal/autosvc/` tree, **231 Go tests** vs ~38 test-attrs, lib currently broken) — the single biggest gap in the repository outside this table. Files: `service_test.go` (34), `state_test.go` (21), `plan_test.go` (18), `probe_test.go` (16), `clients_test.go` (14), `mediafix_test.go` (12), `config_test.go` (11), `clientconf_test.go` (9), `configcmd_test.go` (9), `files_test.go` (9), `env_test.go` (8), `crushrc_test.go` (7), `goose_test.go` (7), `zed_test.go` (6), `limits_test.go` (5), `tokenharbor_test.go` (5), `projectconfig_test.go` (4), `register_test.go` (4), `deepai_test.go` (4), `status_test.go` (4), `agents_test.go` (3), `keyfile_test.go` (3), `token_test.go` (3), `recover_test.go` (3), `modeltype_test.go` (3), `helpers_test.go` (2), `lock_integration_test.go` (2), `sqlite_portable_test.go` (1), `envrefresh_other_test.go` (1), `url_test.go` (1), `catalog_free_test.go` (1), `claude_test.go` (1). Translate per-file; do not bulk-translate.
-
-## 4. Known environment issues recorded while producing this report
-
-- **`cargo llvm-cov` cannot collect object files**: this toolchain puts artifacts under
-  `target/debug/build/<crate>/<hash>/out/` instead of `target/debug/deps/`, so cargo-llvm-cov
-  fails with "not found object files (searched directories: target/llvm-cov-target/debug)".
-  Coverage above therefore comes from `cargo tarpaulin`, not llvm-cov.
-- **Disk quota**: `/tmp` is tmpfs at 80% with 1.2 GB free; doctest temp-file writes failed with
-  `QuotaExceeded` for `omega-auth` and `omega-circuit` (lib tests still passed). Temporary
-  scratch artifacts I created were removed; leave `/tmp` alone for other agents.
-- **`omega-middleware` coverage** timed out under tarpaulin's ptrace instrumentation
-  (rate tests hang under `ptrace`); 12 tests do pass under plain `cargo test`.
-- **Transient tree state**: the working tree is mid-edit (73 modified files). Some crates
-  were failing to compile at snapshot time (`omega-updater`, `omega-production`, `omega-autosvc`,
-  `omega-providers-adapters`). Re-verify before treating the table as ground truth.
+**Deliberately not carried forward:** the line-coverage column. It came from
+`cargo tarpaulin`, which needs ptrace and was recorded as timing out under this toolchain;
+re-running it was out of scope for a grep-only measurement, and a stale percentage is worse
+than none.

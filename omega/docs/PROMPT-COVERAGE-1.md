@@ -76,7 +76,7 @@ SUPERSEDED; flow-control/greeting prompts with no code task are NOT IMPLEMENTED.
 
 ### [14] "there should be more than 15 functional models"
 **Verdict: PARTIAL**
-**Evidence: omega/internal/autosvc/probe.go** (prober) and omega/configs/models.yaml (12 models loaded via omega/internal/providers/registry/loader.go:13-28). No 30-minute waiting window or discovered-model count evaluation.
+**Evidence: omega/internal/autosvc/probe.go** (prober) and omega/configs/models.yaml (11 models loaded via omega/internal/providers/registry/loader.go:13-28 — the count was corrected from 12 on 2026-12-16 by the doc-truth audit; the file carries 11 `  - id:` entries). No 30-minute waiting window or discovered-model count evaluation.
 **Remaining work: Waiting-window coverage not implemented.**
 
 ### [15] "continue"
@@ -131,7 +131,7 @@ SUPERSEDED; flow-control/greeting prompts with no code task are NOT IMPLEMENTED.
 
 ### [25] "check again if the tools are now available cuz they sould be"
 **Verdict: PARTIAL**
-**Evidence: omega/internal/mcp/tools.go:61-169** — 19 MCP tools registered, but 7 return notImplementedError: register_asset (:564), approve_asset (:578), get_character_reference (:591), get_scene_specification (:604), check_continuity (:620), assemble_timeline (:633), export_video (:648).
+**Evidence: omega/internal/mcp/tools.go:61-169** — 19 MCP tools registered, but 7 return `errUnavailable` (corrected 2026-12-16 by the doc-truth audit: the row cited `notImplementedError` and the wrong lines; `notImplementedError` is defined at tools.go:47-48 but no stub uses it): register_asset (:604), approve_asset (:652), get_character_reference (:674), get_scene_specification (:703), check_continuity (:736), assemble_timeline (:764, and again at :767), export_video (:820).
 **Remaining work: Implement the 7 stub tools.**
 
 ### [26] "Research FFmpeg integration with Go for media production"

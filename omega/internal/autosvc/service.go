@@ -416,6 +416,12 @@ func (s *Service) runProvider(parent, cycleCtx context.Context, provider Provide
 	prober := NewProber(s.client, provider.BaseURL, key)
 	prober.SetSlots(s.probeSlots)
 	prober.SetMediaTimeout(time.Duration(s.cfg.MediaProbeTimeout))
+	if provider.APIKeyHeader != "" {
+		prober.SetAPIKeyHeader(provider.APIKeyHeader)
+	}
+	if len(provider.ExtraHeaders) > 0 {
+		prober.SetExtraHeaders(provider.ExtraHeaders)
+	}
 
 	if until, paused := s.providerPaused(provider.ID); paused {
 		report.Reason = "provider paused after overload"

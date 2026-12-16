@@ -60,6 +60,14 @@ type Provider struct {
 	HasPricing bool
 	// WireAPI is the client API shape for this family (chat | responses).
 	WireAPI string
+	// APIKeyHeader is the header name used to send the API key during model
+	// discovery. Defaults to "Authorization"; AgentRouter.org uses
+	// "x-api-key" instead and additionally requires wire-image headers.
+	APIKeyHeader string
+	// ExtraHeaders are additional headers sent with every request the prober
+	// makes. AgentRouter's /v1/models endpoint requires Claude Code wire-image
+	// headers (User-Agent, anthropic-version, anthropic-beta) to pass its WAF.
+	ExtraHeaders map[string]string
 }
 
 type ModelFeedConfig struct {

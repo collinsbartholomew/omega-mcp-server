@@ -54,12 +54,14 @@ type probeLimit struct {
 }
 
 type Prober struct {
-	client    *http.Client
-	baseURL   string
-	apiKey    string
-	userAgent string
-	slots     chan struct{}
-	overloads atomic.Int64
+	client      *http.Client
+	baseURL     string
+	apiKey      string
+	apiKeyHeader string // header name used to send the key (default "Authorization")
+	userAgent   string
+	extraHeaders map[string]string
+	slots        chan struct{}
+	overloads    atomic.Int64
 	// limits records model-level rate/quota limits observed while probing
 	// (kind -> until) so the daemon can exclude the model and re-check it.
 	limitMu sync.Mutex
@@ -111,10 +113,29 @@ func newHTTPClient(concurrency int) *http.Client {
 
 func NewProber(client *http.Client, baseURL, apiKey string) *Prober {
 	return &Prober{
-		client:    client,
-		baseURL:   strings.TrimRight(baseURL, "/"),
-		apiKey:    apiKey,
-		userAgent: "omega-auto-services/" + version.Version,
+		client:      client,
+		baseURL:     strings.TrimRight(baseURL, "/"),
+		apiKey:      apiKey,
+		userAgent:   "omega-auto-services/" + version.Version,
+		extraHeaders: map[string]string{},
+	}
+}
+
+// SetAPIKeyHeader sets the header name used to send the API key. Defaults to
+// "Authorization"; providers like AgentRouter use "x-api-key" instead.
+func (p *Prober) SetAPIKeyHeader(header string) {
+	p.apiKeyHeader = header
+}
+
+// SetExtraHeaders adds extra headers to every request the prober makes.
+// AgentRouter's /v1/models endpoint requires Claude Code wire-image headers
+// to pass its WAF.
+func (p *Prober) SetExtraHeaders(headers map[string]string) {
+	if p.extraHeaders == nil {
+		p.extraHeaders = map[string]string{}
+	}
+	for k, v := range headers {
+		p.extraHeaders[k] = v
 	}
 }
 
@@ -217,9 +238,17 @@ func (e *statusError) Error() string {
 var errNoModels = errors.New("model list is empty")
 
 func (p *Prober) setHeaders(req *http.Request, contentType bool) {
-	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	if p.apiKeyHeader == "" {
+		p.apiKeyHeader = "Authorization"
+		req.Header.Set(p.apiKeyHeader, "Bearer "+p.apiKey)
+	} else {
+		req.Header.Set(p.apiKeyHeader, p.apiKey)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", p.userAgent)
+	for k, v := range p.extraHeaders {
+		req.Header.Set(k, v)
+	}
 	if contentType {
 		req.Header.Set("Content-Type", "application/json")
 	}

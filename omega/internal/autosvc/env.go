@@ -105,6 +105,8 @@ func discoverProviders(lookup func(string) string, families []settings.Family, m
 				HasPricing:       family.HasPricing,
 				WireAPI:          family.WireAPI,
 				FreeModelsField:  family.FreeModelsField,
+				APIKeyHeader:     family.APIKeyHeader,
+				ExtraHeaders:     family.ExtraHeaders,
 			})
 		}
 	}

@@ -1,4 +1,19 @@
-# Omega MCP Server Port Gap Analysis
+# Omega Agentic Studio Port Gap Analysis
+
+> **SUPERSEDED SNAPSHOT (banner added 2026-12-16 by the doc-truth audit).**
+> This is the early-port gap analysis: at the time it was written the workspace
+> held 39 crates and only 4 carried tests. **Every gap it names has since
+> closed** — re-verified individually on 2026-12-16: `acquire_lock_wait`
+> (`omega-autosvc/src/files.rs:146`), the roster TTL (`omega-bridge/src/server.rs:56-72`),
+> the tool-call sanitizer (`omega-bridge/src/sanitize.rs:19`), the MCP
+> `sanitize_value`/`strip_controls` (`omega-mcp/src/sanitize.rs:43,60`), all
+> eight client writers (`omega-autosvc/src/clients.rs:1563-1598`), a real
+> `cmd/api` server, a real `omega-cmd-worker` (1,555 lines, 13 tests), and 37
+> of 40 crates carrying tests (the three without are
+> `omega-providers-adapters`, `omega-cmd-updater`, `omega-cmd-packager`).
+> The current records are `RUST-PORT-PLAN.md` §12 ("Stubs: none remaining"),
+> `rust/COVERAGE-REPORT.md`, and `rust/verify/audit/DOC-TRUTH-AUDIT.md`.
+> The body below is kept as the historical snapshot; nothing in it was deleted.
 
 ## Summary Counts
 

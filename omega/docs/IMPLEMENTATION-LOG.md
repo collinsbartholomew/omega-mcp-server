@@ -718,3 +718,59 @@ Steps (each verified; the daemon redeployed atomically after the batch):
   carries and the sign-pin-verify order a release follows, the docs index
   reaches the release, parity and coverage records, and the root README points
   at them.
+
+## Phase — 2026-12-11: parity gate green, the lock crash-loop, and the Rust-default campaign
+
+Instructions: "is the rust port ready, if so make it default", then "complete the
+porting but first i want you to manually set step-5-preview as default in codex",
+then "the limit of nvidia is per model not per key, the entire 5 nvidia providers
+are blocked even though only a few different models are running which shouldnt
+be. the routing should be more smarter for all the provider at the same time not
+just the nvida providers... find the issue and fix it... i want the fixes to
+hapen there [the Rust port]", and "be doing the things you can while they work".
+
+Steps:
+
+- **The Go↔Rust parity gate went green end to end** (rust/parity-check.sh): the
+  version stamp (omega-version/build.rs stamps the release tag, 1.4.0), the
+  installer's Go FileMode.String() mode rendering, and the fully ported `config`
+  command group (path/show/--raw/validate/init/get/set/unset/reset-defaults in
+  omega-autosvc/src/configcmd.rs) all match the deployed Go binary byte for
+  byte. The settings decoder now emits Go's encoding/json UnmarshalTypeError
+  wording (verified across 13 cases). Workspace: 73 targets, 612 passed,
+  0 failed; build/clippy zero warnings; fmt clean. §12 of RUST-PORT-PLAN.md
+  records the green state and the two named deviations (Go's out-of-bounds
+  panic not reproduced; explicitly-empty list vs nil slice).
+- **Deployed the Go daemon** (1.4.0, commit 4d8b559) atomically: build, stage
+  `.omega-auto-services.new` beside /usr/bin, mv, one systemctl restart (~1 s),
+  bridge polled ready after 4 s. The Makefile deploy target's readiness poll
+  was itself a defect — it polled with no pause, so twenty connection-refused
+  probes burned the budget in milliseconds and every successful deploy
+  reported failure; it now sleeps one second between probes.
+- **Live incident: the daemon crash-looped on cycle-lock contention.** The
+  `run` loop used the fail-fast lock acquisition while the periodic sync
+  (`once`) holds the lock for its whole probe sweep, so a restart landing
+  mid-sweep exited 1, systemd restarted it every five seconds, and each
+  window took the bridge down — which is the connection route every agent
+  dispatch uses (one subagent turn died on exactly that). Fixed in the Go
+  tree: the bridge binds before the lock, and the lock waits (five minutes,
+  the same bound the sync uses); a second daemon still fails fast on the
+  bridge's port. AGENTS.md rule 3 now carries the invariant; the full
+  internal/autosvc suite passes and the fix was deployed atomically.
+- **The routing defect is being fixed in the Rust port**, as instructed: the
+  bridge's bench is scoped per account today, so one model's limit darkens
+  the account for every model (hms runs one model family across six
+  accounts). AGENTS.md rule 14 now requires the bench to be scoped per
+  (account, model), capped at 15 s honouring a shorter Retry-After, with
+  rotation continuing; the port's omega-bridge rotation surface (server.rs,
+  gemini.rs, responses_surface.rs) implements it.
+- **Codex default** set by hand to nvidia/stepfun-ai/step-5-preview in
+  ~/.codex/config.toml; the managed app-server daemon had kept rewriting the
+  file with its in-memory model, so it was stopped once to let the edit
+  stick (it respawns on the next launch).
+- **The Rust-default campaign is dispatched on the fast models** (nemotron
+  3.5 super/lightning, laguna-xs-2.1, per the operator's speed instruction):
+  the probing service (service.go → omega-autosvc/src/service.rs) and the
+  bridge routing fix are in flight; the client writers, the bridge-runtime
+  wiring and the port's lock-wait semantics follow, then the live acceptance
+  proofs and the atomic Rust deploy.
