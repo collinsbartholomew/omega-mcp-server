@@ -735,7 +735,7 @@ Steps:
   version stamp (omega-version/build.rs stamps the release tag, 1.4.0), the
   installer's Go FileMode.String() mode rendering, and the fully ported `config`
   command group (path/show/--raw/validate/init/get/set/unset/reset-defaults in
-  omega-autosvc/src/configcmd.rs) all match the deployed Go binary byte for
+  omega-agent-studio/src/configcmd.rs) all match the deployed Go binary byte for
   byte. The settings decoder now emits Go's encoding/json UnmarshalTypeError
   wording (verified across 13 cases). Workspace: 73 targets, 612 passed,
   0 failed; build/clippy zero warnings; fmt clean. §12 of RUST-PORT-PLAN.md
@@ -770,7 +770,7 @@ Steps:
   stick (it respawns on the next launch).
 - **The Rust-default campaign is dispatched on the fast models** (nemotron
   3.5 super/lightning, laguna-xs-2.1, per the operator's speed instruction):
-  the probing service (service.go → omega-autosvc/src/service.rs) and the
+  the probing service (service.go → omega-agent-studio/src/service.rs) and the
   bridge routing fix are in flight; the client writers, the bridge-runtime
   wiring and the port's lock-wait semantics follow, then the live acceptance
   proofs and the atomic Rust deploy.

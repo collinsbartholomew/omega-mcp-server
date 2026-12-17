@@ -1,4 +1,4 @@
-# Omega Agentic Studio — Release Playbook
+# Omega Agent Studio — Release Playbook
 
 This is the runbook for cutting an Omega release: version bump, dist artifacts,
 signatures, OS packages, GitHub release, pinned update key, and post-release

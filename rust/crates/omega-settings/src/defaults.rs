@@ -144,23 +144,6 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         read_timeout: crate::duration::Duration(30 * 1_000_000_000),
         write_timeout: crate::duration::Duration(30 * 1_000_000_000),
     };
-    settings.database = crate::settings::Database {
-        host: "localhost".to_string(),
-        port: 5432,
-        user: "omega".to_string(),
-        name: "omega_production".to_string(),
-        ssl_mode: "require".to_string(),
-        max_conns: 25,
-        max_idle_conns: 5,
-        ..Default::default()
-    };
-    settings.storage = crate::settings::Storage {
-        endpoint: "localhost:9000".to_string(),
-        bucket: "omega-assets".to_string(),
-        region: "us-east-1".to_string(),
-        use_ssl: true,
-        ..Default::default()
-    };
     settings.nvidia = crate::settings::NVIDIA {
         base_url: "https://ai.api.nvidia.com".to_string(),
         timeout: crate::duration::Duration(120 * 1_000_000_000),
@@ -2202,7 +2185,6 @@ mod tests {
         assert_eq!(settings.providers.max_accounts, 99);
         assert_eq!(settings.feed.port, 8090);
         assert_eq!(settings.server.port, 8080);
-        assert_eq!(settings.database.port, 5432);
         assert_eq!(settings.job.worker_count, 4);
         assert_eq!(settings.mcp.tool_output_cap, 30000);
         assert_eq!(settings.memory.compaction.tool_output_cap_bytes, 8192);

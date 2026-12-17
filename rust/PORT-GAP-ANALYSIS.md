@@ -1,13 +1,13 @@
-# Omega Agentic Studio Port Gap Analysis
+# Omega Agent Studio Port Gap Analysis
 
 > **SUPERSEDED SNAPSHOT (banner added 2026-12-16 by the doc-truth audit).**
 > This is the early-port gap analysis: at the time it was written the workspace
 > held 39 crates and only 4 carried tests. **Every gap it names has since
 > closed** — re-verified individually on 2026-12-16: `acquire_lock_wait`
-> (`omega-autosvc/src/files.rs:146`), the roster TTL (`omega-bridge/src/server.rs:56-72`),
+> (`omega-agent-studio/src/files.rs:146`), the roster TTL (`omega-bridge/src/server.rs:56-72`),
 > the tool-call sanitizer (`omega-bridge/src/sanitize.rs:19`), the MCP
 > `sanitize_value`/`strip_controls` (`omega-mcp/src/sanitize.rs:43,60`), all
-> eight client writers (`omega-autosvc/src/clients.rs:1563-1598`), a real
+> eight client writers (`omega-agent-studio/src/clients.rs:1563-1598`), a real
 > `cmd/api` server, a real `omega-cmd-worker` (1,555 lines, 13 tests), and 37
 > of 40 crates carrying tests (the three without are
 > `omega-providers-adapters`, `omega-cmd-updater`, `omega-cmd-packager`).
@@ -33,7 +33,7 @@
 | Rust Crate | Go Files Ported | Go Functions Missing Rust Counterparts |
 |------------|-----------------|----------------------------------------|
 | **omega-auth** | internal/auth/auth.go | `NewMemoryStore`, `NewMiddleware`, `APIKeyFromContext`, `RequireScope` (auth.go) |
-| **omega-autosvc** | cli.go, config.go, files.go, keyfile.go, lock_*.go, replace_*.go, mediafix.go, updatecmd.go | `agentCatalog`, `WriteCrushrc`, `WriteZedSettings`, `WriteCodexConfig`, `WriteHermesConfig`, `WriteAntigravityConfig`, `WriteDeepAICodeConfig`, `WriteGooseConfig`, `WriteClaudeConfig`, `WriteProviderJSONConfig`, `writeClientConfigs`, `startBridge`, `bridgeConfig`, `registerBridgeClient`, `bridgecmd.go` functions, `agents.go`, `token.go`, `register.go`, `recover.go`, `projectcli.go`, `clients.go`, `claude.go`, `zed.go`, `deepai.go`, `providerjson.go`, `goose.go`, `projectconfig.go`, `configcmd.go`, `bridgeroute.go`, `env.go` (only lookup), `tier.go`, `probe.go`, `modeltype.go`, `plan.go`, `state.go`, `status.go`, `token.go`, `recover.go`, `sqlite_portable_test.go` |
+| **omega-agent-studio** | cli.go, config.go, files.go, keyfile.go, lock_*.go, replace_*.go, mediafix.go, updatecmd.go | `agentCatalog`, `WriteCrushrc`, `WriteZedSettings`, `WriteCodexConfig`, `WriteHermesConfig`, `WriteAntigravityConfig`, `WriteDeepAICodeConfig`, `WriteGooseConfig`, `WriteClaudeConfig`, `WriteProviderJSONConfig`, `writeClientConfigs`, `startBridge`, `bridgeConfig`, `registerBridgeClient`, `bridgecmd.go` functions, `agents.go`, `token.go`, `register.go`, `recover.go`, `projectcli.go`, `clients.go`, `claude.go`, `zed.go`, `deepai.go`, `providerjson.go`, `goose.go`, `projectconfig.go`, `configcmd.go`, `bridgeroute.go`, `env.go` (only lookup), `tier.go`, `probe.go`, `modeltype.go`, `plan.go`, `state.go`, `status.go`, `token.go`, `recover.go`, `sqlite_portable_test.go` |
 | **omega-bridge** | bridge.go, catalog.go, responses.go, anthropic.go, gemini.go, mcp.go, warmup.go | `Server.rosterEntry` (Go returns 3 values, Rust returns 2), `mergeRoster` (Go implementation), `catalog.go:341` (`rosterTTL` constant), `bridgecmd.go` functions, `messages_validation.go` functions |
 | **omega-circuit** | circuit/breaker.go | `NewBreaker`, `DefaultConfig`, `GetOrCreateBreaker`, `GetAllStats` |
 | **omega-config** | internal/config/config.go | `Load`, `FromSettings` |
@@ -69,7 +69,7 @@
 | Go Command | Status |
 |------------|--------|
 | cmd/api/main.go | NOT PORTED |
-| cmd/auto-services/main.go | Partial (omega-autosvc exists, main.rs not implemented) |
+| cmd/auto-services/main.go | Partial (omega-agent-studio exists, main.rs not implemented) |
 | cmd/media-mcp/main.go | NOT PORTED |
 | cmd/packager/main.go | Partial (omega-cmd-packager exists, main.rs incomplete) |
 | cmd/release-manifest/main.go | Partial (omega-cmd-release-manifest exists) |
@@ -96,7 +96,7 @@ daemonPass := func(what string, fn func()) {
 }
 ```
 
-**Rust Implementation** (`omega-autosvc/src/cli.rs:daemon_pass`):
+**Rust Implementation** (`omega-agent-studio/src/cli.rs:daemon_pass`):
 - Lock is acquired per-pass via `files::Lock` type
 - **Drift**: Go's lock has timeout semantics and error logging; Rust implementation uses `try_lock` with different semantics
 - **Missing**: `acquireLockWait` function that retries with timeout; Go's specific error messages
@@ -157,7 +157,7 @@ func mergeRoster(previous map[string]CatalogEntry, catalog []CatalogEntry) map[s
 | Go Package | Go Test Files | Rust Crate Tests |
 |------------|---------------|------------------|
 | internal/auth | auth_test.go (4 tests) | No tests |
-| internal/autosvc | 32 test files | No tests (only omega-autosvc integration test for lock) |
+| internal/autosvc | 32 test files | No tests (only omega-agent-studio integration test for lock) |
 | internal/bridge | 10 test files | No tests |
 | internal/continuity | manager_test.go | No tests |
 | internal/feed | production_test.go | No tests |
@@ -181,7 +181,7 @@ func mergeRoster(previous map[string]CatalogEntry, catalog []CatalogEntry) map[s
 
 ## Part 4: Dependencies Declared But Unused
 
-### omega-autosvc/Cargo.toml
+### omega-agent-studio/Cargo.toml
 ```toml
 tempfile = "3.0"
 ```
@@ -249,14 +249,14 @@ tempfile = "3.0"
 
 ### Priority 1: Critical Missing Functionality
 
-1. **omega-autosvc**: Missing `service.go` (probing engine) - all 200+ test functions missing
+1. **omega-agent-studio**: Missing `service.go` (probing engine) - all 200+ test functions missing
 2. **Go cmd/auto-services**: Missing main.rs entry point
 3. **omega-bridge**: Missing `bridge.go:Server` test coverage and roster TTL implementation
 4. **Tool-output sanitizer**: Missing MCP SDK middleware integration
 
 ### Priority 2: Missing Client Writers
 
-5. **omega-autosvc**: Missing client writers - `clients.go`, `zed.go`, `goose.go`, `claude.go`, `crushrc.go`, `providerjson.go`, `deepai.go`, `hermes.go`, `antigravity.go` with all 50+ writer tests
+5. **omega-agent-studio**: Missing client writers - `clients.go`, `zed.go`, `goose.go`, `claude.go`, `crushrc.go`, `providerjson.go`, `deepai.go`, `hermes.go`, `antigravity.go` with all 50+ writer tests
 
 ### Priority 3: Testing Gaps
 

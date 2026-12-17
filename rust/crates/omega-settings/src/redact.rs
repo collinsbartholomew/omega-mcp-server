@@ -3,8 +3,8 @@
 //! Ported from `omega/internal/settings/redact.go` (`RedactedValue`,
 //! `Settings.Redacted`, `Settings.HasSecret`).
 //!
-//! The secrets are the feed and bridge bearer tokens, the database password,
-//! the storage access and secret keys, the NVIDIA API key and every value of
+//! The secrets are the feed and bridge bearer tokens, the NVIDIA API key and
+//! every value of
 //! the providers account map. A redacted copy is what `config show` and
 //! `config get` print, so a screenshot or a pasted terminal transcript
 //! cannot leak a credential. The receiver is never modified: the accounts
@@ -30,15 +30,11 @@ impl Settings {
         if !out.bridge.auth_token.is_empty() {
             out.bridge.auth_token = REDACTED_VALUE.to_string();
         }
-        if !out.database.password.is_empty() {
-            out.database.password = REDACTED_VALUE.to_string();
-        }
-        if !out.storage.access_key.is_empty() {
-            out.storage.access_key = REDACTED_VALUE.to_string();
-        }
-        if !out.storage.secret_key.is_empty() {
-            out.storage.secret_key = REDACTED_VALUE.to_string();
-        }
+        // The database and storage sections were removed with the capability
+        // they described: the port has no PostgreSQL and `omega-storage` has
+        // zero dependents. Redacting a field that no longer exists is worse
+        // than not redacting it — it reads as though the secret is still
+        // carried somewhere.
         if !out.nvidia.api_key.is_empty() {
             out.nvidia.api_key = REDACTED_VALUE.to_string();
         }
@@ -64,9 +60,6 @@ impl Settings {
     pub fn has_secret(&self) -> bool {
         !self.feed.auth_token.is_empty()
             || !self.bridge.auth_token.is_empty()
-            || !self.database.password.is_empty()
-            || !self.storage.access_key.is_empty()
-            || !self.storage.secret_key.is_empty()
             || !self.nvidia.api_key.is_empty()
             || !self.providers.accounts.is_empty()
     }
@@ -81,9 +74,9 @@ mod tests {
         let mut settings = default_settings().expect("default settings");
         settings.feed.auth_token = "feed-token".to_string();
         settings.bridge.auth_token = "bridge-token".to_string();
-        settings.database.password = "db-password".to_string();
-        settings.storage.access_key = "access-key".to_string();
-        settings.storage.secret_key = "secret-key".to_string();
+        // The database and storage sections were removed with the capability
+        // they described; a file still carrying them must load and redact
+        // without them, which the decode-side test covers.
         settings.nvidia.api_key = "nvidia-key".to_string();
         settings
             .providers
@@ -102,9 +95,7 @@ mod tests {
         let redacted = original.redacted();
         assert_eq!(redacted.feed.auth_token, REDACTED_VALUE);
         assert_eq!(redacted.bridge.auth_token, REDACTED_VALUE);
-        assert_eq!(redacted.database.password, REDACTED_VALUE);
-        assert_eq!(redacted.storage.access_key, REDACTED_VALUE);
-        assert_eq!(redacted.storage.secret_key, REDACTED_VALUE);
+
         assert_eq!(redacted.nvidia.api_key, REDACTED_VALUE);
         for (name, value) in &redacted.providers.accounts {
             assert_eq!(value, REDACTED_VALUE, "account {name}");

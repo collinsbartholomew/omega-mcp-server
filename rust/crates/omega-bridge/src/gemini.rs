@@ -15,12 +15,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 
 use crate::catalog::{CatalogEntry, JsonValue, object_get, parse_json_value};
-use crate::http::{MAX_REQUEST_BODY, Request, Response};
+use crate::http::{Request, Response};
 use crate::server::{
-    ChatCall, ChatChunk, ChatUsage, ForwardError, Server, limit_message, reader_of,
-    retry_after_header, take_body,
+    ChatCall, ChatChunk, ChatUsage, ForwardError, Server, blocked_message, limit_message_with_reason,
+    measure_payload, reader_of, retry_after_header, take_body,
 };
 use crate::upstream::{relayable_body, upstream_error_message};
+use crate::verdict::StreamTap;
 
 /// responses_error renders the Responses error envelope. Retry-After is kept
 /// for the 429s so a client backs off through the rotation instead of
@@ -873,6 +874,26 @@ impl Server {
             method = "streamGenerateContent".to_string();
         }
         let Some((entry, bare)) = self.resolve(&model) else {
+            // Rule 12: a model the bridge has served before is "known but not
+            // served right now" — a retryable 503 — and only a never-served
+            // model is a 404. The chat and responses surfaces consult the
+            // roster here before answering unknown; this surface did not, so a
+            // rostered model temporarily dropped from the catalog (a provider
+            // de-listing, a tier or limit gate at refresh) answered 404 on
+            // generateContent and streamed an agent's in-flight request into a
+            // hard "unknown" instead of the retryable "not right now". The
+            // roster is the same one prepare_chat uses, so the two surfaces now
+            // agree on what "known" means.
+            if self.roster_entry(&model).is_some() {
+                return gemini_error(
+                    503,
+                    &format!(
+                        "model {model} is known but not being served right now; \
+                         it has been served before and may return shortly"
+                    ),
+                    "UNAVAILABLE",
+                );
+            }
             return gemini_error(404, &format!("unknown model {model}"), "NOT_FOUND");
         };
         if request.method == "GET" {
@@ -881,9 +902,14 @@ impl Server {
         if request.method != "POST" {
             return gemini_error(405, "method not allowed", "FAILED_PRECONDITION");
         }
-        // The same 32 MiB cap every surface applies: an oversized body answers
-        // 413 rather than being decoded, and never reaches a provider.
-        if request.body.len() as u64 > MAX_REQUEST_BODY {
+        // The same cap the read layer enforced: the corpus documents
+        // Anthropic's Messages API at 128 MB
+        // (rust/docs/providers/ANTHROPIC/status-codes.md), so the number is
+        // DATA — [Server::max_request_body] — rather than the compiled mirror
+        // of the Go constant. This is the belt to that braces: the reader has
+        // already refused anything over the cap.
+        let cap = self.max_request_body();
+        if request.body.len() as u64 > cap {
             return gemini_error(413, "request too large", "RESOURCE_EXHAUSTED");
         }
         let Some(gemini) = parse_gemini(&request.body) else {
@@ -899,23 +925,42 @@ impl Server {
             Err(message) => return gemini_error(400, &message, "INVALID_ARGUMENT"),
         };
         let call = ChatCall {
-            body: chat_body.into_bytes(),
+            body: chat_body.clone().into_bytes(),
             model: entry.id.clone(),
             bare: bare.clone(),
             family: entry.family.clone(),
             stream,
+            payload: measure_payload(
+                &parse_json_value(chat_body.as_bytes()).unwrap_or(JsonValue::Object(Vec::new())),
+            ),
         };
         let (account, upstream) = match self.forward_chat(&call, &request.headers) {
             Ok(forwarded) => forwarded,
-            Err(ForwardError::Limited { retry_after }) => {
-                let mut response =
-                    gemini_error(429, &limit_message(retry_after), "RESOURCE_EXHAUSTED");
+            Err(ForwardError::Limited { retry_after, reason }) => {
+                let mut response = gemini_error(
+                    429,
+                    &limit_message_with_reason(retry_after, &reason),
+                    "RESOURCE_EXHAUSTED",
+                );
                 if let Some(seconds) = retry_after_header(retry_after) {
                     response
                         .headers
                         .push(("Retry-After".to_string(), seconds.to_string()));
                 }
                 return response;
+            }
+            Err(ForwardError::Blocked {
+                account,
+                reason,
+                action,
+                ..
+            }) => {
+                // No Retry-After: there is nothing to wait for, and the status
+                // is the surface's own "known but not served" answer.
+                return gemini_error(503, &blocked_message(&call.model, &account, &reason, action.as_deref(), None), "RESOURCE_EXHAUSTED");
+            }
+            Err(ForwardError::Caller(reason)) => {
+                return gemini_error(400, &reason, "INVALID_ARGUMENT");
             }
             Err(ForwardError::Unavailable(message)) => {
                 return gemini_error(503, &message, "INTERNAL");
@@ -942,16 +987,19 @@ impl Server {
             self.note_success(&account, &entry.id);
         }
         if stream {
+            // The record-only tap rides UNDER the translator: it reads the
+            // provider's own frames as they pass (never rewriting them) so a
+            // mid-stream error frame — NanoGPT's `finish_reason: "error"`,
+            // which keeps its 200 — reaches the record and the bench decision
+            // instead of being invisible to every defence.
+            let tapped = StreamTap::new(reader_of(upstream.body), self.stream_outcome_watch(&account, &entry.id));
             return Response::streaming(
                 200,
                 vec![
                     ("Content-Type".to_string(), "text/event-stream".to_string()),
                     ("X-Accel-Buffering".to_string(), "no".to_string()),
                 ],
-                Box::new(StreamGemini::new(
-                    reader_of(upstream.body),
-                    entry.id.clone(),
-                )),
+                Box::new(StreamGemini::new(Box::new(tapped), entry.id.clone())),
             );
         }
         Response::json(200, &openai_to_gemini(&take_body(upstream.body), &entry.id))
@@ -1307,10 +1355,17 @@ mod tests {
     #[test]
     fn an_oversized_gemini_body_is_too_large() {
         let upstream = Loopback::json(r#"{"candidates":[]}"#);
-        let response = bridge(vec![account("1", upstream.url())]).route(&request(
+        // The cap is DATA, not the compiled constant: the corpus documents
+        // Anthropic's Messages API at 128 MB
+        // (rust/docs/providers/ANTHROPIC/status-codes.md), so the default cap
+        // is wider than the old Go mirror and this test lowers it rather than
+        // spending 33 MiB to prove the same refusal.
+        let server = bridge(vec![account("1", upstream.url())]);
+        server.set_max_request_body(1024);
+        let response = server.route(&request(
             "POST",
             "/v1beta/models/nvidia/g:free:generateContent",
-            &"x".repeat(MAX_REQUEST_BODY as usize + 1),
+            &"x".repeat(2048),
         ));
         assert_eq!(response.status, 413);
         assert!(

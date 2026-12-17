@@ -9,6 +9,13 @@ license.workspace = true
 [dependencies]
 omega-settings = { path = "../omega-settings" }
 
+[dev-dependencies]
+# The removed-sections tests build a legacy settings document in a temp dir;
+# `tempfile::tempdir()` gives it a unique path and automatic cleanup (rule 26
+# hermeticity). A test referenced it but the crate never declared it, so the
+# test target did not compile (E0433: cannot find `tempfile`).
+tempfile = { workspace = true }
+
 [lib]
 name = "omega_config"
 path = "src/lib.rs"

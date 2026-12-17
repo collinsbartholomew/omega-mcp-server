@@ -255,35 +255,13 @@ pub fn apply_env(settings: &mut Settings, lookup: &dyn Fn(&str) -> String) -> Re
         "SERVER_WRITE_TIMEOUT",
     );
 
-    // --- database ---
-    set_str(&mut settings.database.host, lookup, "DB_HOST");
-    loose_int(&mut settings.database.port, lookup, "DB_PORT");
-    set_str(&mut settings.database.user, lookup, "DB_USER");
-    set_str(&mut settings.database.password, lookup, "DB_PASSWORD");
-    set_str(&mut settings.database.name, lookup, "DB_NAME");
-    set_str(&mut settings.database.ssl_mode, lookup, "DB_SSL_MODE");
-    loose_int32(&mut settings.database.max_conns, lookup, "DB_MAX_CONNS");
-    loose_int32(
-        &mut settings.database.max_idle_conns,
-        lookup,
-        "DB_MAX_IDLE_CONNS",
-    );
-
-    // --- storage ---
-    set_str(&mut settings.storage.endpoint, lookup, "STORAGE_ENDPOINT");
-    set_str(
-        &mut settings.storage.access_key,
-        lookup,
-        "STORAGE_ACCESS_KEY",
-    );
-    set_str(
-        &mut settings.storage.secret_key,
-        lookup,
-        "STORAGE_SECRET_KEY",
-    );
-    set_str(&mut settings.storage.bucket, lookup, "STORAGE_BUCKET");
-    set_str(&mut settings.storage.region, lookup, "STORAGE_REGION");
-    loose_bool(&mut settings.storage.use_ssl, lookup, "STORAGE_USE_SSL");
+    // The database and storage env overrides were removed with the sections
+    // they fed: the port has no PostgreSQL and `omega-storage` has zero
+    // dependents. An operator who still exports `DB_HOST` or `STORAGE_SECRET_KEY`
+    // gets no error and no effect — the keys are simply not read, which is the
+    // honest answer for a capability the port does not have. Keeping the reads
+    // would mean keeping the fields, and keeping the fields would put an S3
+    // secret key back on the `Debug` surface of `Settings`.
 
     // --- nvidia ---
     set_str(&mut settings.nvidia.api_key, lookup, "NVIDIA_API_KEY");

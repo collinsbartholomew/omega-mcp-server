@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document defines the release engineering requirements for the Omega Agentic Studio Rust port. All artifacts must be cryptographically verifiable, atomically updatable, and consistently named.
+This document defines the release engineering requirements for the Omega Agent Studio Rust port. All artifacts must be cryptographically verifiable, atomically updatable, and consistently named.
 
 ## Artifact Naming Convention
 

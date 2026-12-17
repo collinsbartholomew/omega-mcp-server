@@ -1,4 +1,4 @@
-# Rust Port Risk Analysis — Omega Agentic Studio daemon
+# Rust Port Risk Analysis — Omega Agent Studio daemon
 
 > **Re-verified 2026-12-16 (doc-truth audit), read-only.** Status of each
 > finding against the current tree:
@@ -25,7 +25,7 @@ Method: read-only review of the ported sources against the Go behaviours they re
 (select loop, goroutines, `context` deadlines, ffmpeg kill-on-deadline, atomic writes with
 fsync, real SQLite via pgx/modernc). Compiler-caught defects are out of scope; the crates
 under review (`omega-production`, `omega-bridge`, `omega-database`, `omega-jobs`,
-`omega-fsx`, `omega-autosvc`) compile clean. Ranking is by likely production impact
+`omega-fsx`, `omega-agent-studio`) compile clean. Ranking is by likely production impact
 (availability / data loss / silent wrong results).
 
 ## Risk-ranked list
@@ -36,12 +36,12 @@ under review (`omega-production`, `omega-bridge`, `omega-database`, `omega-jobs`
 | 2 | Bridge accept loop handles connections serially; blocking unbounded reads with no timeouts; lock `.unwrap()` poison panics; accept errors silently kill the listener | `crates/omega-bridge/src/server.rs` (`run`, 419-435; `handle`, 214-221); `crates/omega-bridge/src/http.rs` (`read_request`, 42-87; `write_to`, 175-187) | Critical |
 | 3 | SQLite subset panics on leaf-page overflow, has no overflow pages / b-tree splits / interior-page writes, truncates cell count to u8, and `sync()` only `flush()`es — no fsync, no WAL/journal, no atomic commit, in-place page rewrite | `crates/omega-database/src/pager.rs` (`encode_leaf_table_page`, 186-222; `sync`, 124-144); `crates/omega-database/src/store.rs` (`write_root` callers, 362-451) | High |
 | 4 | Job worker pool holds one mutex across a blocking channel recv (de facto single worker); no `catch_unwind` around the processor (thread death silently drains the pool and loses the job); unbounded queue; discarded `submit` errors | `crates/omega-jobs/src/lib.rs` (`WorkerPool::new`, 428-518; `submit`, 502-509) | High |
-| 5 | `fsx::replace` is a raw `rename` with no fsync of the source file and no directory fsync — renamed settings/client-config/updater files can be lost or zeroed after a crash. The correct fsync+rename+dir-fsync pattern (`atomic_write`) lives only in `omega-autosvc` and is not reproduced by `fsx::replace` callers | `crates/omega-fsx/src/replace_unix.rs` (`replace_impl`, 15-17); `crates/omega-fsx/src/lib.rs`; reference: `crates/omega-autosvc/src/files.rs` (`atomic_write`, 287-335) | High |
-| 6 | Settings-reload watcher shares one static `Mutex<Option<String>>` stamp (`LAST_STAMP`) across all watcher instances, so instances collide and suppress reload notifications | `crates/omega-autosvc/src/cli.rs` (`poll_settings_reload`, 1107-1131) | Medium |
+| 5 | `fsx::replace` is a raw `rename` with no fsync of the source file and no directory fsync — renamed settings/client-config/updater files can be lost or zeroed after a crash. The correct fsync+rename+dir-fsync pattern (`atomic_write`) lives only in `omega-agent-studio` and is not reproduced by `fsx::replace` callers | `crates/omega-fsx/src/replace_unix.rs` (`replace_impl`, 15-17); `crates/omega-fsx/src/lib.rs`; reference: `crates/omega-agent-studio/src/files.rs` (`atomic_write`, 287-335) | High |
+| 6 | Settings-reload watcher shares one static `Mutex<Option<String>>` stamp (`LAST_STAMP`) across all watcher instances, so instances collide and suppress reload notifications | `crates/omega-agent-studio/src/cli.rs` (`poll_settings_reload`, 1107-1131) | Medium |
 | 7 | `run_capture` captures nothing: `cmd.status()` inherits stdio and returns `String::new()`, so ffprobe always parses empty JSON (silently falls back to 30 fps) and loudnorm measurement always fails (silently skipped); deadlines remain unused either way | `crates/omega-production/src/ffprobe.rs` (`run_capture`, 167-202; `probe_clip_with_ffprobe`, 205-222); `crates/omega-production/src/assembly.rs` (`measure_loudness`, 271-276) | Medium |
 | 8 | Lock-poison landmines: `.unwrap()` on `Mutex`/`RwLock` in the request path (auth store, metrics, health, bridge catalog) — one panic while holding a lock poisons it and the next `.unwrap()` crashes the process | `crates/omega-auth/src/store.rs` (60, 67); `crates/omega-metrics/src/lib.rs` (99); `crates/omega-health/src/lib.rs` (69); `crates/omega-bridge/src/server.rs` (catalog reads) | Medium |
-| 9 | `Context::done()` is poll-only; there is no blocking wait primitive for cancellation, so any ported goroutine-equivalent that sleeps on context cancellation must busy-poll or piggyback on the 250 ms daemon-loop poll | `crates/omega-production/src/ffprobe.rs` (`Context`, 38-86); `crates/omega-autosvc/src/cli.rs` (`SHUTDOWN_POLL_INTERVAL`, 65; `SHUTDOWN_REQUESTED`, 1169) | Medium |
-| 10 | Media fix / worker threads spawned with `thread::spawn` have no shutdown coordination beyond a polled flag; a thread blocked in a long ffmpeg call cannot be interrupted by daemon shutdown | `crates/omega-autosvc/src/cli.rs` (`spawn_media_fix`, 1136-1149); `crates/omega-jobs/src/lib.rs` (worker loop) | Medium |
+| 9 | `Context::done()` is poll-only; there is no blocking wait primitive for cancellation, so any ported goroutine-equivalent that sleeps on context cancellation must busy-poll or piggyback on the 250 ms daemon-loop poll | `crates/omega-production/src/ffprobe.rs` (`Context`, 38-86); `crates/omega-agent-studio/src/cli.rs` (`SHUTDOWN_POLL_INTERVAL`, 65; `SHUTDOWN_REQUESTED`, 1169) | Medium |
+| 10 | Media fix / worker threads spawned with `thread::spawn` have no shutdown coordination beyond a polled flag; a thread blocked in a long ffmpeg call cannot be interrupted by daemon shutdown | `crates/omega-agent-studio/src/cli.rs` (`spawn_media_fix`, 1136-1149); `crates/omega-jobs/src/lib.rs` (worker loop) | Medium |
 
 ---
 
@@ -85,7 +85,7 @@ under review (`omega-production`, `omega-bridge`, `omega-database`, `omega-jobs`
 
 ### 5. `fsx::replace` has no fsync — durability hole for settings/updater/client-config writes (High)
 
-`replace` (replace_unix.rs:15-17) is `std::fs::rename` with **no fsync of the source file before rename and no fsync of the parent directory after**. On crash, the renamed file may be lost or zero-length even though the write was acknowledged. `replace_windows.rs` has the same issue (retry loop but no fsync). The correct pattern exists in the tree — `omega-autosvc/src/files.rs::atomic_write` (287-335: create temp, chmod, write_all, `sync_all`, close, `replace`, then directory `sync_all`) — but it is local to autosvc. `omega-fsx::replace` is documented as shared by the settings writer, self-updater and client writers.
+`replace` (replace_unix.rs:15-17) is `std::fs::rename` with **no fsync of the source file before rename and no fsync of the parent directory after**. On crash, the renamed file may be lost or zero-length even though the write was acknowledged. `replace_windows.rs` has the same issue (retry loop but no fsync). The correct pattern exists in the tree — `omega-agent-studio/src/files.rs::atomic_write` (287-335: create temp, chmod, write_all, `sync_all`, close, `replace`, then directory `sync_all`) — but it is local to omega-agent-studio. `omega-fsx::replace` is documented as shared by the settings writer, self-updater and client writers.
 
 **Scenario.** A settings edit or client-config rewrite reports success; after a crash, the config file is missing or zero bytes, and the daemon restarts with stale or empty configuration.
 

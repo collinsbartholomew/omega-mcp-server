@@ -11,7 +11,7 @@ name = "auto-services"
 path = "src/main.rs"
 
 [dependencies]
-omega-autosvc = { path = "../omega-autosvc" }
+omega-agent-studio = { path = "../omega-agent-studio" }
 omega-bridge = { path = "../omega-bridge" }
 omega-logging = { path = "../omega-logging" }
 omega-runtime = { path = "../omega-runtime" }

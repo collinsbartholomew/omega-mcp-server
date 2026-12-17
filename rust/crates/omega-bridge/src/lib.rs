@@ -13,6 +13,14 @@ pub mod responses_surface;
 pub mod sanitize;
 pub mod server;
 pub mod upstream;
+pub mod verdict;
+
+/// Production-scenario tests and known-defect gap assertions
+/// (`rust/verify/research/PRODUCTION-SCENARIOS.md`). A `#[cfg(test)]` module so
+/// it can reach the crate's `pub(crate)` classification functions and the
+/// `Loopback` harness; it is compiled only by `cargo test`, never by a build.
+#[cfg(test)]
+mod scenario_tests;
 
 pub use catalog::{
     CatalogEntry, PersistedAccount, PersistedModel, PersistedProvider, PriceValue, StateFileCache,

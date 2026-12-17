@@ -75,7 +75,7 @@ echo "PASS  contract documents present (BRIDGE-CONTRACT.md INSTALLER-CONTRACT.md
 #    rustup shims is the distro compiler (host-only sysroot). Without the pin
 #    every cross check fails with E0463 "can't find crate for std" even though
 #    `rustup target list --installed` shows the target.
-CROSS_CRATES="omega-installer omega-fslock omega-fsx omega-cmd-setup omega-autosvc"
+CROSS_CRATES="omega-installer omega-fslock omega-fsx omega-cmd-setup omega-agent-studio"
 if command -v rustup >/dev/null 2>&1; then
     cross_toolchain=$(rustup show active-toolchain 2>/dev/null | awk '{print $1}')
     [ -n "$cross_toolchain" ] || cross_toolchain=stable

@@ -17,38 +17,6 @@ pub fn load() -> Result<Config, String> {
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
         },
-        // Database
-        database: DatabaseConfig {
-            host: std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".into()),
-            port: std::env::var("DB_PORT")
-                .unwrap_or_else(|_| "5432".into())
-                .parse()
-                .unwrap_or(5432) as u16,
-            user: std::env::var("DB_USER").unwrap_or_else(|_| "omega".into()),
-            password: std::env::var("DB_PASSWORD").unwrap_or_default(),
-            db_name: std::env::var("DB_NAME").unwrap_or_else(|_| "omega_production".into()),
-            ssl_mode: std::env::var("DB_SSL_MODE").unwrap_or_else(|_| "disable".into()),
-            max_conns: std::env::var("DB_MAX_CONNS")
-                .unwrap_or_else(|_| "25".into())
-                .parse()
-                .unwrap_or(25),
-            max_idle_conns: std::env::var("DB_MAX_IDLE_CONNS")
-                .unwrap_or_else(|_| "5".into())
-                .parse()
-                .unwrap_or(5),
-        },
-        // Storage
-        storage: StorageConfig {
-            endpoint: std::env::var("STORAGE_ENDPOINT").unwrap_or_else(|_| "localhost:9000".into()),
-            access_key_id: std::env::var("STORAGE_ACCESS_KEY").unwrap_or_default(),
-            secret_access_key: std::env::var("STORAGE_SECRET_KEY").unwrap_or_default(),
-            bucket: std::env::var("STORAGE_BUCKET").unwrap_or_else(|_| "omega-assets".into()),
-            region: std::env::var("STORAGE_REGION").unwrap_or_else(|_| "us-east-1".into()),
-            use_ssl: std::env::var("STORAGE_USE_SSL")
-                .unwrap_or_else(|_| "false".into())
-                .parse()
-                .unwrap_or(false),
-        },
         // NVIDIA
         nvidia: NVIDIAConfig {
             api_key: std::env::var("NVIDIA_API_KEY").unwrap_or_default(),
@@ -67,7 +35,6 @@ pub fn load() -> Result<Config, String> {
                 .unwrap_or_else(|_| "true".into())
                 .parse()
                 .unwrap_or(true),
-            models: parse_str_slice("OMEGA_MCP_MODELS", vec![]),
             name: std::env::var("MCP_SERVER_NAME").unwrap_or_else(|_| "omega-media-mcp".into()),
             version: std::env::var("MCP_SERVER_VERSION").unwrap_or_else(|_| "1.0.0".into()),
             transport: std::env::var("MCP_TRANSPORT").unwrap_or_else(|_| "stdio".into()),
@@ -135,14 +102,6 @@ pub fn load() -> Result<Config, String> {
     Ok(cfg)
 }
 
-// Helper: parse comma-separated string slice
-fn parse_str_slice(name: &str, default: Vec<String>) -> Vec<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
-        .unwrap_or(default)
-}
-
 // Helper: load NVIDIA key pool from env vars NVIDIA_API_KEY_1, NVIDIA_API_KEY_2, NVIDIA_API_KEY_3.
 fn load_nvidia_key_pool() -> Vec<String> {
     let mut keys = Vec::new();
@@ -167,11 +126,30 @@ fn load_nvidia_key_pool() -> Vec<String> {
 
 // Config structs
 
+/// The runtime configuration of the production binaries (`omega-cmd-api`,
+/// `omega-cmd-media-mcp`, `omega-cmd-worker`).
+///
+/// Ported from `omega/internal/config/config.go` (`Config`) minus the two
+/// sections the port never built:
+///
+/// - **`database` is gone.** The Go tree pointed at PostgreSQL
+///   (`internal/database`, `dbConn.Pool`). This port's `omega-database` is a
+///   file-backed store opened from its own paths and takes no host, port,
+///   user, password, database name, SSL mode or pool size, so a
+///   `DatabaseConfig` here described a server nothing in the workspace could
+///   reach. Worse than inert: [`Config::validate`] used to *fail* on an empty
+///   `database.host`, so an install that never set `DB_HOST` could be refused
+///   by a binary that never opens a database.
+/// - **`storage` is gone.** The Go tree pointed at S3. `omega-storage` has
+///   zero dependents in this workspace — no binary imports it — so an
+///   endpoint, bucket, region, access key and secret key here were a
+///   credential-shaped advertisement for a capability that does not exist.
+///
+/// Both sections still load: a settings file carrying `database` or `storage`
+/// is accepted and simply not mapped, so an existing file does not break.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     pub server: ServerConfig,
-    pub database: DatabaseConfig,
-    pub storage: StorageConfig,
     pub nvidia: NVIDIAConfig,
     pub mcp: MCPConfig,
     pub job: JobConfig,
@@ -180,32 +158,27 @@ pub struct Config {
 
 #[derive(Clone, Debug, Default)]
 pub struct ServerConfig {
+    /// The address the server binds.
+    ///
+    /// **Unread by the port, deliberately.** Every binary that serves binds
+    /// `127.0.0.1` by name: the production API carries provider credentials and
+    /// the MCP server carries the operator's media, and neither should become
+    /// reachable off-host because an environment variable said so. The Go tree
+    /// bound `cfg.Server.Host`, whose default is `0.0.0.0`; the port narrowed
+    /// that on purpose rather than honouring it. Setting `SERVER_HOST` changes
+    /// nothing — only [`ServerConfig::port`] is read.
     pub host: String,
     pub port: u16,
+    /// How long a request may take to arrive.
+    ///
+    /// Read by `omega-cmd-api`, which puts it on every accepted connection as a
+    /// socket read deadline; zero means "no deadline", the pre-wiring behaviour.
+    /// `omega-cmd-media-mcp`'s HTTP transport is built inside `omega-mcp`,
+    /// which takes no timeout argument, so that binary does not read it yet.
     pub read_timeout: Duration,
+    /// How long a response may take to be written. Same reader and same
+    /// zero-means-no-deadline rule as [`ServerConfig::read_timeout`].
     pub write_timeout: Duration,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct DatabaseConfig {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub password: String,
-    pub db_name: String,
-    pub ssl_mode: String,
-    pub max_conns: i32,
-    pub max_idle_conns: i32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct StorageConfig {
-    pub endpoint: String,
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub bucket: String,
-    pub region: String,
-    pub use_ssl: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -220,13 +193,33 @@ pub struct NVIDIAConfig {
 #[derive(Clone, Debug, Default)]
 pub struct MCPConfig {
     pub enabled: bool,
-    pub models: Vec<String>,
     pub name: String,
     pub version: String,
     pub transport: String,
     pub tool_output_cap: i32,
 }
 
+/// The job orchestrator's configuration.
+///
+/// Only [`JobConfig::worker_count`] is read: `omega-cmd-worker` sizes its pool
+/// with it and nothing else in the workspace reads this section. The other four
+/// fields are recorded here because the settings tree carries them and
+/// `config show` renders them, and each names the mechanism the port does not
+/// have, so a reader can see why setting one changes nothing:
+///
+/// - `queue_size` — the pool's queue is an unbounded `mpsc::channel`
+///   (`omega_jobs::WorkerPool`); there is no bound to set, and no back-pressure
+///   to configure.
+/// - `max_retries` — `omega_jobs::Job` does carry a `max_retries`, but the only
+///   reader is `InMemoryOrchestrator::retry`, which no production path calls:
+///   a failed job is requeued by the caller, not by a scheduler. Wiring the
+///   setting would move the dead read, not remove it.
+/// - `retry_delay` — there is no retry scheduler to space a retry out.
+/// - `job_timeout` — no job is ever timed out; a running job runs until its
+///   processor returns.
+/// - `concurrency_limit` — `WorkerPool::start(workers)` is the only
+///   concurrency control, and it is `worker_count`. A second, independent limit
+///   would need a semaphore the pool does not have.
 #[derive(Clone, Debug, Default)]
 pub struct JobConfig {
     pub worker_count: i32,
@@ -258,12 +251,6 @@ impl Config {
         }
         if self.server.port == 0 {
             return Err("server.port must be positive".into());
-        }
-        if self.database.host.is_empty() {
-            return Err("database.host must not be empty".into());
-        }
-        if self.database.port == 0 {
-            return Err("database.port must be positive".into());
         }
         if self.nvidia.base_url.is_empty() {
             return Err("nvidia.base_url must not be empty".into());
@@ -298,24 +285,6 @@ pub fn from_settings(settings: &omega_settings::Settings) -> Config {
             read_timeout: nanos(&settings.server.read_timeout),
             write_timeout: nanos(&settings.server.write_timeout),
         },
-        database: DatabaseConfig {
-            host: settings.database.host.clone(),
-            port: settings.database.port as u16,
-            user: settings.database.user.clone(),
-            password: settings.database.password.clone(),
-            db_name: settings.database.name.clone(),
-            ssl_mode: settings.database.ssl_mode.clone(),
-            max_conns: settings.database.max_conns as i32,
-            max_idle_conns: settings.database.max_idle_conns as i32,
-        },
-        storage: StorageConfig {
-            endpoint: settings.storage.endpoint.clone(),
-            access_key_id: settings.storage.access_key.clone(),
-            secret_access_key: settings.storage.secret_key.clone(),
-            bucket: settings.storage.bucket.clone(),
-            region: settings.storage.region.clone(),
-            use_ssl: settings.storage.use_ssl,
-        },
         nvidia: NVIDIAConfig {
             api_key: settings.nvidia.api_key.clone(),
             api_keys: api_keys(&settings.nvidia.api_key),
@@ -325,7 +294,6 @@ pub fn from_settings(settings: &omega_settings::Settings) -> Config {
         },
         mcp: MCPConfig {
             enabled: settings.mcp.enabled,
-            models: Vec::new(),
             name: settings.mcp.name.clone(),
             version: settings.mcp.version.clone(),
             transport: settings.mcp.transport.clone(),
@@ -385,20 +353,6 @@ mod tests {
     const KNOWN_ENV: &[&str] = &[
         "SERVER_HOST",
         "SERVER_PORT",
-        "DB_HOST",
-        "DB_PORT",
-        "DB_USER",
-        "DB_PASSWORD",
-        "DB_NAME",
-        "DB_SSL_MODE",
-        "DB_MAX_CONNS",
-        "DB_MAX_IDLE_CONNS",
-        "STORAGE_ENDPOINT",
-        "STORAGE_ACCESS_KEY",
-        "STORAGE_SECRET_KEY",
-        "STORAGE_BUCKET",
-        "STORAGE_REGION",
-        "STORAGE_USE_SSL",
         "NVIDIA_API_KEY",
         "NVIDIA_API_KEY_1",
         "NVIDIA_API_KEY_2",
@@ -488,8 +442,6 @@ mod tests {
     fn test_load_defaults() {
         let _guard = EnvGuard::clear();
         let cfg = load().expect("Load() should not fail");
-        assert_eq!(cfg.database.host, "localhost");
-        assert_eq!(cfg.database.port, 5432);
         assert_eq!(cfg.nvidia.timeout, Duration::from_secs(120));
         assert_eq!(cfg.job.worker_count, 4);
     }
@@ -508,7 +460,6 @@ mod tests {
     fn test_load_alias_calls_load() {
         let _guard = EnvGuard::clear();
         let cfg = Load().expect("Load() should not fail");
-        assert_eq!(cfg.database.host, "localhost");
         assert_eq!(cfg.server.port, 8080);
     }
 
@@ -518,8 +469,6 @@ mod tests {
         let mut settings = omega_settings::defaults("/home/test");
         settings.server.host = "10.0.0.1".to_string();
         settings.server.port = 9123;
-        settings.database.host = "db.example".to_string();
-        settings.database.port = 5433;
         settings.nvidia.api_key = "nvapi-secret".to_string();
         settings.nvidia.base_url = "https://nvidia.example/v1".to_string();
         settings.mcp.enabled = false;
@@ -531,8 +480,6 @@ mod tests {
         let cfg = from_settings(&settings);
         assert_eq!(cfg.server.host, "10.0.0.1");
         assert_eq!(cfg.server.port, 9123);
-        assert_eq!(cfg.database.host, "db.example");
-        assert_eq!(cfg.database.port, 5433);
         assert_eq!(cfg.nvidia.api_key, "nvapi-secret");
         assert_eq!(cfg.nvidia.api_keys, vec!["nvapi-secret"]);
         assert_eq!(cfg.nvidia.base_url, "https://nvidia.example/v1");
@@ -565,5 +512,139 @@ mod tests {
         assert_eq!(actual.server.port, expected.server.port);
         assert_eq!(actual.nvidia.api_key, expected.nvidia.api_key);
         assert_eq!(actual.nvidia.api_keys, expected.nvidia.api_keys);
+    }
+
+    /// The removed `database` section no longer carries a password into the
+    /// runtime config. `Config` derives `Debug`, so before the removal every
+    /// `dbg!`/error log of a config printed the database password and the S3
+    /// secret key; after it, neither string appears anywhere in the value.
+    /// Restoring `Config::database`/`Config::storage` (and their `from_settings`
+    /// mapping) makes this test fail.
+    #[test]
+    fn the_removed_sections_carry_no_credentials_into_the_runtime_config() {
+        let _guard = EnvGuard::clear();
+        // The legacy sections are built as a DOCUMENT, not as struct fields:
+        // the fields are gone, so a test that sets them cannot compile — and the
+        // case worth proving is the one an operator actually has, a file from
+        // before the removal. `omega-settings` recognises both keys and ignores
+        // them, so the document loads and carries nothing.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"database":{"host":"db.example","password":"OMEGA-DB-PASSWORD-MUST-NOT-TRAVEL","user":"OMEGA-DB-USER-MUST-NOT-TRAVEL"},"storage":{"endpoint":"s3.example","access_key":"OMEGA-S3-ACCESS-MUST-NOT-TRAVEL","secret_key":"OMEGA-S3-SECRET-MUST-NOT-TRAVEL"}}"#,
+        )
+        .expect("write the legacy document");
+        let lookup = |key: &str| -> String {
+            if key == "HOME" {
+                return "/home/test".to_string();
+            }
+            std::env::var(key).unwrap_or_default()
+        };
+        // `omega_settings::load` takes the path as `&str` (load.rs); the temp
+        // path is always UTF-8, and the sibling test below converts the same
+        // way. Passing `&PathBuf` here was a type error the missing `tempfile`
+        // dev-dependency had been masking (E0433 stopped type-checking here).
+        let settings = omega_settings::load(
+            path.to_str().expect("the temp path is UTF-8"),
+            &lookup,
+        )
+        .expect("a file carrying the removed sections must still load");
+        let cfg = from_settings(&settings);
+        let rendered = format!("{cfg:?}");
+        for secret in [
+            "OMEGA-DB-PASSWORD-MUST-NOT-TRAVEL",
+            "OMEGA-DB-USER-MUST-NOT-TRAVEL",
+            "OMEGA-S3-ACCESS-MUST-NOT-TRAVEL",
+            "OMEGA-S3-SECRET-MUST-NOT-TRAVEL",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "the runtime config still carries {secret}"
+            );
+        }
+    }
+
+    /// The false fatal is gone: `validate` used to refuse a config whose
+    /// `database.host` was empty, so a binary that never opens a database could
+    /// be killed at startup over a variable nobody set. With the `database`
+    /// section removed there is no `database.host` for `validate` to refuse, so
+    /// a config that opens no database validates — and the port's own
+    /// requirements (a bind host, a positive port, a provider base URL) still
+    /// fire.
+    ///
+    /// The config is built with those requirements satisfied rather than using
+    /// `Config::default()`: the derived default leaves `server.host` and
+    /// `nvidia.base_url` empty and `server.port` zero, which the server and
+    /// nvidia checks still refuse, so the default is not a config that can pass
+    /// `validate()` — asserting `is_ok()` on it tested the wrong thing.
+    #[test]
+    fn validate_no_longer_refuses_a_database_this_port_does_not_open() {
+        let mut cfg = Config::default();
+        cfg.server.host = "127.0.0.1".to_string();
+        cfg.server.port = 8080;
+        cfg.nvidia.base_url = "https://ai.api.nvidia.com".to_string();
+        assert!(
+            cfg.validate().is_ok(),
+            "a config that opens no database must validate: {:?}",
+            cfg.validate()
+        );
+
+        // The port's own requirements still fire: a zero port is refused.
+        cfg.server.port = 0;
+        assert_eq!(
+            cfg.validate(),
+            Err("server.port must be positive".to_string()),
+            "the checks that remain must still fire"
+        );
+    }
+
+    /// A settings file that still carries `database` and `storage` loads without
+    /// error: a removed knob must not break an existing file. The sections are
+    /// decoded by `omega-settings` and simply not mapped into [`Config`].
+    #[test]
+    fn a_file_still_carrying_the_removed_sections_loads_without_error() {
+        let _guard = EnvGuard::clear();
+        let dir = std::env::temp_dir().join(format!(
+            "omega-config-removed-sections-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("the temp dir must be creatable");
+        let path = dir.join("settings.json");
+        let path = path.to_string_lossy().into_owned();
+
+        // Write the legacy document by hand, the way an operator's file from
+        // before the removal would look. The sections are recognised and
+        // ignored rather than decoded, so there is nothing to assert they
+        // carry — the assertion is that the file LOADS and the runtime view
+        // built from it validates.
+        std::fs::write(
+            &path,
+            r#"{"database":{"host":"db.example","password":"legacy-password"},"storage":{"bucket":"legacy-bucket"}}"#,
+        )
+        .expect("the legacy document must be written");
+
+        let lookup = |key: &str| -> String {
+            if key == "HOME" {
+                return "/home/test".to_string();
+            }
+            std::env::var(key).unwrap_or_default()
+        };
+        let loaded = omega_settings::load(&path, &lookup)
+            .expect("a file carrying database and storage must still load");
+        // The shipped defaults survived the removal untouched: recognising and
+        // ignoring two sections must not disturb the other sixteen.
+        assert!(
+            loaded.validate().is_none(),
+            "the shipped defaults must still validate after ignoring two sections"
+        );
+
+        // And the config layer built from it validates: the sections are gone
+        // from the runtime view, not turned into a refusal.
+        let cfg = from_settings(&loaded);
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

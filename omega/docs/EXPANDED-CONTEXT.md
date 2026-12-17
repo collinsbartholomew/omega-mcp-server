@@ -4,7 +4,7 @@ Status: research complete; **implemented since** (status line corrected 2026-12-
 by the doc-truth audit — it said "no implementation started"). The Codex,
 Antigravity and Hermes writers exist in both trees: Go
 (`internal/autosvc/clients.go`, TRACEABILITY.md rows 11 and 23-24) and Rust
-(`rust/crates/omega-autosvc/src/clients.rs`: `write_codex` :2223,
+(`rust/crates/omega-agent-studio/src/clients.rs`: `write_codex` :2223,
 `write_antigravity` :2028, `write_hermes` :3255).
 
 ## The request restated

@@ -2,7 +2,7 @@
 //!
 //! Go's entry point is two lines: apply the memory limit, then exit with
 //! `autosvc.Main(os.Args)`. This port does the same, with `install`,
-//! `uninstall` and `config` dispatched here because `omega_autosvc::cli::main`
+//! `uninstall` and `config` dispatched here because `omega_agent_studio::cli::main`
 //! does not wire them (`providers` is wired in both, and dispatched here too
 //! so it runs before any config load), and the rest delegated to it.
 //!
@@ -10,24 +10,24 @@
 //!
 //! Wired and working:
 //! - `version`, `status`, `update`, `env refresh`, `token`, `media-fix`,
-//!   `run`, `once`, `help` — via [`omega_autosvc::cli::main`].
-//! - `install` / `uninstall` — via [`omega_autosvc::installcmd::run_installer_command`],
+//!   `run`, `once`, `help` — via [`omega_agent_studio::cli::main`].
+//! - `install` / `uninstall` — via [`omega_agent_studio::installcmd::run_installer_command`],
 //!   mirroring Go's dispatch order (before the config load).
-//! - `config` — via [`omega_autosvc::configcmd::run_config_command`], the whole
+//! - `config` — via [`omega_agent_studio::configcmd::run_config_command`], the whole
 //!   `configcmd.go` group (`path`, `show`, `get`, `set`, `unset`, `validate`,
 //!   `init`, `reset-defaults`).
-//! - `providers` — via [`omega_autosvc::configcmd::run_providers_command`], the
+//! - `providers` — via [`omega_agent_studio::configcmd::run_providers_command`], the
 //!   command-driven way to add a provider family (`providers add`), in the same
 //!   position before the config load so a settings file that does not load yet
 //!   cannot block adding the family that fixes it.
 //! - **All eight client writers** — `write_crushrc`, `write-zed`,
 //!   `write-codex`, `write-hermes`, `write-antigravity`, `write-goose`,
 //!   `write-deepai` and `write-claude` are ported and registered by
-//!   [`omega_autosvc::clients::client_writers`]. Crush RC is one of the eight,
+//!   [`omega_agent_studio::clients::client_writers`]. Crush RC is one of the eight,
 //!   not the only one.
 //!
 //! `feed`, `project`, `register`, `recover`, `agents` and `repair` are wired
-//! inside [`omega_autosvc::cli::main`], which loads the configuration those
+//! inside [`omega_agent_studio::cli::main`], which loads the configuration those
 //! commands need themselves. The bridge runtime is wired below: when the
 //! settings enable it, `omega_bridge::Server` is wrapped in the
 //! [`BridgeRuntime`] impl and passed to [`DaemonSurfaces`]; otherwise
@@ -36,9 +36,9 @@
 
 use std::sync::Arc;
 
-use omega_autosvc::cli::{BridgeRuntime, DaemonSurfaces};
-use omega_autosvc::config::{Config, Provider};
-use omega_autosvc::service::Service;
+use omega_agent_studio::cli::{BridgeRuntime, DaemonSurfaces};
+use omega_agent_studio::config::{Config, Provider};
+use omega_agent_studio::service::Service;
 use omega_logging::Logger;
 use omega_runtime::apply_memory_limit;
 
@@ -53,7 +53,7 @@ fn main() {
     // not wire them, so they are handled here, in the same position.
     if let Some(command) = args.get(1).map(String::as_str) {
         if command == "install" || command == "uninstall" {
-            std::process::exit(omega_autosvc::installcmd::run_installer_command(
+            std::process::exit(omega_agent_studio::installcmd::run_installer_command(
                 command,
                 &args[2..],
                 &logger,
@@ -63,7 +63,7 @@ fn main() {
         // validate|init|reset-defaults`, dispatched here because
         // cli::main does not wire it, exactly like install/uninstall.
         if command == "config" {
-            std::process::exit(omega_autosvc::configcmd::run_config_command(
+            std::process::exit(omega_agent_studio::configcmd::run_config_command(
                 &args[2..],
                 &logger,
             ));
@@ -73,7 +73,7 @@ fn main() {
         // add a provider family. Same position and same reason as config: the
         // command edits the settings file and needs nothing else loaded.
         if command == "providers" {
-            std::process::exit(omega_autosvc::configcmd::run_providers_command(
+            std::process::exit(omega_agent_studio::configcmd::run_providers_command(
                 &args[2..],
                 &logger,
             ));
@@ -102,7 +102,7 @@ fn main() {
                 | "write-claude"
         )
     ) {
-        if let Err(error) = omega_autosvc::config::ensure_bridge_token() {
+        if let Err(error) = omega_agent_studio::config::ensure_bridge_token() {
             eprintln!("omega-auto-services: {error}");
             std::process::exit(2);
         }
@@ -130,10 +130,10 @@ fn main() {
 
     let surfaces = DaemonSurfaces {
         service,
-        writers: omega_autosvc::clients::client_writers(),
+        writers: omega_agent_studio::clients::client_writers(),
         bridge,
     };
-    std::process::exit(omega_autosvc::cli::main(&args, surfaces));
+    std::process::exit(omega_agent_studio::cli::main(&args, surfaces));
 }
 
 /// The ported bridge as the daemon's `BridgeRuntime`.
@@ -141,7 +141,7 @@ fn main() {
 /// Go: `bridgecmd.go` (`startBridge`, `bridge.New`). The catalog is built
 /// from the daemon's persisted state files before the listener binds, and
 /// the listener serves until the stop guard returned by
-/// [`omega_autosvc::cli::start_bridge`] drops.
+/// [`omega_agent_studio::cli::start_bridge`] drops.
 struct BridgeServer(omega_bridge::Server);
 
 impl BridgeRuntime for BridgeServer {
@@ -359,7 +359,7 @@ mod tests {
                 .map(|(_, value)| value.to_string())
                 .unwrap_or_default()
         };
-        let cfg = omega_autosvc::config::load_config(&lookup).expect("the operator's file loads");
+        let cfg = omega_agent_studio::config::load_config(&lookup).expect("the operator's file loads");
 
         let agentrouter = cfg
             .providers

@@ -390,15 +390,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "omega-auth"
-version = "0.1.0"
-dependencies = [
- "omega-middleware",
- "omega-settings",
-]
-
-[[package]]
-name = "omega-autosvc"
+name = "omega-agent-studio"
 version = "0.1.0"
 dependencies = [
  "flate2",
@@ -420,6 +412,14 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "omega-auth"
+version = "0.1.0"
+dependencies = [
+ "omega-middleware",
+ "omega-settings",
 ]
 
 [[package]]
@@ -447,7 +447,7 @@ dependencies = [
 name = "omega-cmd-auto-services"
 version = "0.1.0"
 dependencies = [
- "omega-autosvc",
+ "omega-agent-studio",
  "omega-bridge",
  "omega-logging",
  "omega-runtime",
@@ -495,7 +495,7 @@ dependencies = [
 name = "omega-cmd-updater"
 version = "0.1.0"
 dependencies = [
- "omega-autosvc",
+ "omega-agent-studio",
  "omega-logging",
 ]
 
@@ -526,6 +526,7 @@ name = "omega-config"
 version = "0.1.0"
 dependencies = [
  "omega-settings",
+ "tempfile",
 ]
 
 [[package]]

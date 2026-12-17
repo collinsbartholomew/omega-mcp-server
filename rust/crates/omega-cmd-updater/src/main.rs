@@ -4,7 +4,7 @@
 //! Go keeps the self-update commands as a subcommand of the daemon binary.
 //! This binary exposes the same surface on its own so an operator (or CI) can
 //! check for, verify and install releases without starting the daemon. The
-//! implementation is the same code the daemon uses: [`omega_autosvc::updatecmd`].
+//! implementation is the same code the daemon uses: [`omega_agent_studio::updatecmd`].
 //!
 //! Configuration comes from the same settings file the daemon reads
 //! (`update.enabled`, `update.manifest_url`, `update.public_key`, …). `verify`
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let logger = omega_logging::Logger::default_logger();
 
-    let config = match omega_autosvc::Config::load() {
+    let config = match omega_agent_studio::Config::load() {
         Ok(config) => config,
         // `verify` is deliberately usable on a host with no settings at all:
         // it proves a signature against a key the operator hands it. Other
@@ -25,9 +25,9 @@ fn main() -> ExitCode {
         // which is the honest answer when no settings file exists.
         Err(err) => {
             eprintln!("warning: settings not loaded ({err}); using defaults");
-            omega_autosvc::Config::default()
+            omega_agent_studio::Config::default()
         }
     };
 
-    ExitCode::from(omega_autosvc::updatecmd::run_update_command(&args, &config, &logger) as u8)
+    ExitCode::from(omega_agent_studio::updatecmd::run_update_command(&args, &config, &logger) as u8)
 }

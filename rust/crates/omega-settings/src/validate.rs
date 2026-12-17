@@ -455,23 +455,6 @@ impl Settings {
         if self.server.port < 1 || self.server.port > 65535 {
             add(&mut problems, "server.port", "must be between 1 and 65535");
         }
-        if self.database.host.is_empty() {
-            add(&mut problems, "database.host", "must not be empty");
-        }
-        if self.database.user.is_empty() {
-            add(&mut problems, "database.user", "must not be empty");
-        }
-        if self.database.name.is_empty() {
-            add(&mut problems, "database.name", "must not be empty");
-        }
-        match self.database.ssl_mode.as_str() {
-            "disable" | "require" | "verify-ca" | "verify-full" => {}
-            _ => add(
-                &mut problems,
-                "database.ssl_mode",
-                "must be one of disable, require, verify-ca, verify-full",
-            ),
-        }
         if self.nvidia.timeout <= crate::duration::Duration(0) {
             add(&mut problems, "nvidia.timeout", "must be positive");
         }
@@ -959,6 +942,43 @@ mod tests {
                 "validation error missing {want:?}: {error}"
             );
         }
+    }
+
+    /// A validation that guards a knob the port does not use is worse than
+    /// no validation: the `database.*` rules went with the section, so a
+    /// binary that never opens a database is not killed at startup over a
+    /// variable nobody set. A zero settings value — the shape
+    /// `Config::default()` in `omega-config` builds from — must produce no
+    /// problem that names the removed section. Restoring the rules fails
+    /// this test, because a zero value carries an empty `database.host`,
+    /// an empty `database.user` and an empty `database.name`.
+    #[test]
+    fn no_rule_refuses_a_database_this_port_does_not_open() {
+        let problems = Settings::default().validate().unwrap_or_default();
+        assert!(
+            !problems.contains("database"),
+            "a removed section must not be validated: {problems}"
+        );
+    }
+
+    /// The rules that remain still fire: the removal took the dead knobs,
+    /// not the validator.
+    #[test]
+    fn the_rules_that_remain_still_fire() {
+        let mut settings = defaults("/home/test");
+        settings.server.port = 0;
+        let error = settings
+            .validate()
+            .expect("a zero server port must still be refused");
+        assert!(error.contains("server.port"), "{error}");
+    }
+
+    /// The shipped defaults validate: the shipped file is the standard, so
+    /// a rule re-added for any section the port dropped would surface here
+    /// as a false fatal.
+    #[test]
+    fn the_shipped_defaults_validate() {
+        assert_eq!(defaults("/home/test").validate(), None);
     }
 
     /// An overload stand-down that outlasts the cooldown is advice, not a

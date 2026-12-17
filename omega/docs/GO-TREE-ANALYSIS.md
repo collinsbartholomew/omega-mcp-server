@@ -113,7 +113,7 @@ no output
 | `parseRCEntries` | `autosvc/providerjson.go:93` | ~35 | RC file model parsing with flag application | **MEDIUM RISK** - Complex flag handling |
 | `stripMatchingQuotes` | `autosvc/env.go:139` | ~8 | Quote stripping | **LOW RISK** - Simple utility |
 
-**Observation**: The Rust port (`/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust/crates/omega-autosvc/src/env.rs:468`) has a duplicate `parse_env_assignments` function in both `omega-auth` and `omega-autosvc` crates, suggesting this logic should be shared.
+**Observation**: The Rust port (`/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust/crates/omega-agent-studio/src/env.rs:468`) has a duplicate `parse_env_assignments` function in both `omega-auth` and `omega-agent-studio` crates, suggesting this logic should be shared.
 
 ---
 

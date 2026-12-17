@@ -16,8 +16,11 @@ use crate::gemini::{anthropic_error, responses_error};
 use crate::http::{self, Request, Response};
 use crate::sanitize::sanitize_tool_call_arguments;
 use crate::upstream::{
-    self, LimitScope, UpstreamBody, UpstreamResponse, copy_client_headers, limit_scope,
-    limit_scope_with_body, relayable_body,
+    self, LimitScope, UpstreamBody, UpstreamResponse, copy_client_headers, relayable_body,
+};
+use crate::verdict::{
+    self, Clearer, FamilyStatusRule, Observation, ProviderRecord, Provenance, RecordKind,
+    StreamOutcome, StreamTap, Verdict, body_shape, truncated_answer,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -210,6 +213,25 @@ pub(crate) struct ChatCall {
     pub family: String,
     /// Whether the client asked for a stream.
     pub stream: bool,
+    /// What the request PAYLOAD carries, measured once at preflight so the
+    /// rotation can apply each account's own caps without re-walking the
+    /// conversation.
+    pub payload: PayloadFacts,
+}
+
+/// What one request's payload carries, as the bridge measured it. The numbers
+/// are what the corpus's documented payload caps are stated in: image count,
+/// image bytes, and a text estimate for the context window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PayloadFacts {
+    pub images: usize,
+    pub image_bytes: u64,
+    /// Text characters across every message, divided by four: the rough token
+    /// estimate a context-window check needs. Images are excluded on purpose —
+    /// their token cost is per-provider tile arithmetic the bridge cannot know,
+    /// and refusing a request the provider would have served is the same defect
+    /// as relaying one the bridge could have refused.
+    pub text_estimate: i64,
 }
 
 /// A request the bridge refused or could not route, before any upstream call.
@@ -236,11 +258,37 @@ impl ChatFailure {
 }
 
 /// Why a call could not be routed: every eligible account refused it (with the
-/// earliest retry hint), or the family has no account for the model at all.
+/// earliest retry hint), every account is hard-blocked, or the family has no
+/// account for the model at all.
+///
+/// The two limit arms are separated because WHO CLEARS the condition differs,
+/// and a client must be able to tell them apart without reading prose:
+/// [`ForwardError::Limited`] is retryable — wait the stated span — while
+/// [`ForwardError::Blocked`] is not: retrying cannot help and the operator's
+/// action is named in the answer itself (rule 43).
 #[derive(Clone, Debug)]
 pub(crate) enum ForwardError {
-    /// Every eligible account answered a limit; the widest Retry-After travels.
-    Limited { retry_after: Duration },
+    /// Every eligible account answered an account-wide limit that TIME clears
+    /// (a quota window the provider stated); the widest Retry-After travels and
+    /// the reason names the condition.
+    Limited {
+        retry_after: Duration,
+        reason: String,
+    },
+    /// Every eligible account answered a hard block: the operator must act
+    /// outside the tool. No `Retry-After` — there is nothing to wait for.
+    Blocked {
+        /// The account the block was written against, for the message that
+        /// names what stopped serving.
+        account: String,
+        reason: String,
+        action: Option<String>,
+        destination: Option<String>,
+    },
+    /// Every account's plan caps refuse this payload (too many images, an
+    /// image over the cap): the caller's to fix, and no account is benched for
+    /// it — the condition the caller would clear.
+    Caller(String),
     /// The family has no account able to serve the model right now.
     Unavailable(String),
 }
@@ -352,6 +400,31 @@ impl ChatChunk {
     }
 }
 
+/// A bench written straight onto one account's state, for a caller that holds
+/// the state rather than the `Server`: the record-only stream tap learns its
+/// outcome on the connection thread, after the answer has been handed to the
+/// relay, so it cannot take the `Server` handle the rotation has.
+fn bench_state(state: Option<&Arc<AccountState>>, key: &str, until: u64) {
+    if let Some(state) = state {
+        let mut benches = write_guard(&state.model_benches);
+        benches.entry(key.to_string()).or_insert(until);
+    }
+}
+
+/// How long a hard block stands the pair or the account down. It is FAR longer
+/// than a cooldown on purpose: a bench that expires in 30 seconds is a claim
+/// that the condition clears itself in 30 seconds, and a spend cap, an
+/// exhausted credit balance or a revoked key does not. The block lifts when it
+/// is proven clear — a 2xx completion on the pair goes through `note_success`,
+/// which removes the entry — or when the operator acts outside the tool. The
+/// long expiry is the safety net that keeps a stale block from darkening an
+/// account forever if neither happens.
+pub(crate) const HARD_BLOCK_STAND_DOWN: Duration = Duration::from_secs(6 * 3600);
+
+/// The file standing hard blocks are persisted to, under the daemon's provider
+/// state directory.
+const BLOCKED_RECORDS_FILE: &str = "omega-blocked.json";
+
 /// list_at reads one array out of an object, tolerating a field that is not one.
 fn list_at<'a>(value: &'a JsonValue, key: &str) -> Vec<&'a JsonValue> {
     value
@@ -372,6 +445,32 @@ pub struct WarmupOutcome {
     /// reason it did not when it did not.
     pub detail: String,
     pub elapsed: Duration,
+}
+
+/// The payload caps one KEY is on, as the operator set them.
+///
+/// The plan is a fact about this key, not about the family: CEREBRAS'
+/// Free Trial allows 2 images per request and 10 MiB total while Developer
+/// allows 10 per request (`rust/docs/providers/CEREBRAS/status-codes.md`), so
+/// a family row cannot carry the number. Every cap is optional; `None` means
+/// the bridge has no documented number for this key and preflight stays out of
+/// the way rather than guessing — a bridge that refuses a request the provider
+/// would have served is the same defect as one that relays a request it could
+/// have refused.
+///
+/// This is the shape the channel for those numbers takes in the bridge. The
+/// cmd crates build `Account` as a complete struct literal, so the caps cannot
+/// ride on `Account` without a change in their lane; they arrive here through
+/// [`Server::set_payload_policy`], exactly as the family rows arrive through
+/// [`Server::set_family_rules`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayloadPolicy {
+    /// The largest request body this key's provider accepts, in bytes.
+    pub max_request_bytes: Option<u64>,
+    /// The largest number of image parts one message may carry.
+    pub max_images: Option<usize>,
+    /// The largest single decoded image, in bytes.
+    pub max_image_bytes: Option<u64>,
 }
 
 /// One header written over a header list with Go's `http.Header.Set` semantics:
@@ -512,6 +611,26 @@ pub struct Server {
     /// nothing else: it is released before the upstream call, so a provider
     /// that answers slowly never parks another request.
     rotation: Mutex<()>,
+    /// Everything the rotation learned, newest last, bounded. This is the
+    /// operator-truth channel the `eprintln!` journal could never be: a
+    /// structured record a tool can read (design §4.4), carrying KEYS and
+    /// CODES and never a body value.
+    records: Arc<Mutex<Vec<ProviderRecord>>>,
+    /// The status-rule rows the operator set, replacing the shipped defaults
+    /// when present. `None` means the shipped corpus transcriptions govern.
+    family_rules: RwLock<Option<Vec<FamilyStatusRule>>>,
+    /// The request-body cap the read layer enforces. It is DATA, not the
+    /// compiled constant: the corpus documents Anthropic's Messages API at
+    /// 128 MB (`rust/docs/providers/ANTHROPIC/status-codes.md`), and a
+    /// compiled 32 MiB refuses, with a bridge-owned 413 indistinguishable
+    /// from the provider's own, requests the provider would have served.
+    max_request_body: AtomicU64,
+    /// Per-account payload caps the operator set. The plan a key is on is a
+    /// fact about THAT key (Cerebras' Free Trial allows 2 images per request
+    /// and Developer 10 — `rust/docs/providers/CEREBRAS/status-codes.md`), so
+    /// the caps cannot live on the family row; this is the channel that
+    /// already carries per-key behaviour the way `extra_headers` does.
+    payload_policies: RwLock<HashMap<String, PayloadPolicy>>,
 }
 
 /// Drops the in-flight count when one connection finishes, however it
@@ -633,7 +752,7 @@ impl Server {
                 .or_default()
                 .push(state);
         }
-        Server {
+        let server = Server {
             config,
             inner: RwLock::new(Inner::default()),
             state: Mutex::new(StateFileCache::default()),
@@ -642,7 +761,17 @@ impl Server {
             stopped: AtomicBool::new(false),
             in_flight: Arc::new(AtomicUsize::new(0)),
             rotation: Mutex::new(()),
-        }
+            records: Arc::new(Mutex::new(Vec::new())),
+            family_rules: RwLock::new(None),
+            // The cap the corpus's widest chat endpoint documents, not the
+            // compiled mirror of the Go constant: Anthropic's Messages API
+            // accepts 128 MB per its own doc
+            // (rust/docs/providers/ANTHROPIC/status-codes.md).
+            max_request_body: AtomicU64::new(http::MAX_PROVIDER_REQUEST_BODY),
+            payload_policies: RwLock::new(HashMap::new()),
+        };
+        server.load_blocked();
+        server
     }
 
     /// How many models are served right now, without materialising the catalog.
@@ -651,6 +780,177 @@ impl Server {
     /// with the provider count the port is aiming at.
     pub fn served_count(&self) -> usize {
         read_guard(&self.inner).catalog.len()
+    }
+
+    /// The status-rule rows the rotation classifies with. They are the same
+    /// channel the operator's `settings.bridge` will feed through the cmd
+    /// crates (`bridge_account`'s `extra_headers` precedent), seeded with the
+    /// corpus transcriptions [`verdict::shipped_family_rules`] carries. An
+    /// operator's rows REPLACE the shipped defaults, the way
+    /// `ProbeShapes::override_with_settings` replaces probe rows: the operator
+    /// owns the table or the binary does, and never a merge nobody can read.
+    pub fn set_family_rules(&self, rows: Vec<FamilyStatusRule>) {
+        *write_guard(&self.family_rules) = Some(rows);
+    }
+
+    /// The payload caps one key is on. See [`PayloadPolicy`] for why they are
+    /// per-key data and not per-family rows.
+    pub fn set_payload_policy(&self, account_id: &str, policy: PayloadPolicy) {
+        write_guard(&self.payload_policies).insert(account_id.to_string(), policy);
+    }
+
+    fn payload_policy(&self, account_id: &str) -> PayloadPolicy {
+        read_guard(&self.payload_policies)
+            .get(account_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The request-body cap the read layer enforces. Anthropic's Messages API
+    /// accepts 128 MB per its own documentation
+    /// (`rust/docs/providers/ANTHROPIC/status-codes.md`), so the compiled Go
+    /// mirror (32 MiB) refuses requests the provider would have served — and
+    /// the 413 it answers with is indistinguishable from the provider's own.
+    /// The cap is data now: this is its read.
+    pub fn max_request_body(&self) -> u64 {
+        self.max_request_body.load(Ordering::Relaxed)
+    }
+
+    /// The same cap, written. An operator whose provider documents a smaller
+    /// endpoint limit (Cerebras' 10 MiB per request) lowers it here.
+    pub fn set_max_request_body(&self, bytes: u64) {
+        self.max_request_body
+            .store(bytes.max(1), Ordering::Relaxed);
+    }
+
+    /// Everything the rotation learned, oldest first: benches, hard blocks,
+    /// degraded 200s, failed streams, bridge refusals and the discovery
+    /// backlog. It is the read side of the operator-truth channel — the shape
+    /// the ninth MCP tool (`provider_status`, design §4.4) will serve, so the
+    /// surface and the router can never disagree about what happened.
+    pub fn provider_records(&self) -> Vec<ProviderRecord> {
+        mutex_guard(&self.records).clone()
+    }
+
+    /// The hard blocks standing right now, for the same surface.
+    pub fn blocked_records(&self) -> Vec<ProviderRecord> {
+        mutex_guard(&self.records)
+            .iter()
+            .filter(|record| record.kind == RecordKind::Blocked)
+            .cloned()
+            .collect()
+    }
+
+    /// Record what the rotation learned. Bounded, because a long-lived daemon
+    /// must not grow a journal without limit; the newest `RECORD_KEEP` entries
+    /// are what the surface answers from.
+    fn record(&self, record: ProviderRecord) {
+        // A hard block is the one record that must outlive the process: the
+        // daemon restarts the bridge on every config acceptance, and a block
+        // that evaporates on restart puts the bench→rotate→wall cycle straight
+        // back (design §4.4 — "the persisted form is what makes the record
+        // survive the restart").
+        let blocked = record.kind == RecordKind::Blocked;
+        self.push_record(record);
+        if blocked {
+            self.persist_blocked();
+        }
+    }
+
+    /// The bounded in-memory log, newest last.
+    fn push_record(&self, record: ProviderRecord) {
+        const RECORD_KEEP: usize = 512;
+        let mut records = mutex_guard(&self.records);
+        records.push(record);
+        if records.len() > RECORD_KEEP {
+            let excess = records.len() - RECORD_KEEP;
+            records.drain(..excess);
+        }
+    }
+
+    /// The file a standing hard block is written to, under the daemon's
+    /// provider state directory beside `PersistedAccount`/`PersistedModel`.
+    fn blocked_path(&self) -> Option<std::path::PathBuf> {
+        let dir = self.config.state_dir.trim();
+        if dir.is_empty() {
+            return None;
+        }
+        Some(Path::new(dir).join(BLOCKED_RECORDS_FILE))
+    }
+
+    /// Write the standing hard blocks. A failure is not the request's problem:
+    /// the in-memory record still stands and the rotation still routes around
+    /// the account, so a read-only directory costs durability, not correctness.
+    fn persist_blocked(&self) {
+        let Some(path) = self.blocked_path() else {
+            return;
+        };
+        let json = {
+            let records = mutex_guard(&self.records);
+            let blocks: Vec<&ProviderRecord> = records
+                .iter()
+                .filter(|record| record.kind == RecordKind::Blocked)
+                .collect();
+            let mut out = String::from("[\n");
+            for (index, record) in blocks.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&record.to_json());
+            }
+            out.push_str("\n]\n");
+            out
+        };
+        let _ = std::fs::write(path, json);
+    }
+
+    /// Re-seat the hard blocks a previous process wrote: the account stays out
+    /// of rotation until it is proven clear, across the restart that would
+    /// otherwise have lost it. A file that cannot be read is ignored — the
+    /// bridge serves, and the block is re-learned on the next refusal.
+    fn load_blocked(&self) {
+        let Some(path) = self.blocked_path() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Some(value) = crate::catalog::parse_json_value(text.as_bytes()) else {
+            return;
+        };
+        let Some(items) = value.as_array() else {
+            return;
+        };
+        let now = now_secs();
+        let mut carried = 0usize;
+        for item in items {
+            let Some(record) = ProviderRecord::from_json(item) else {
+                continue;
+            };
+            // A block whose long expiry has already lapsed is stale: the
+            // account gets a fresh chance rather than being dark forever.
+            if record.at + HARD_BLOCK_STAND_DOWN.as_secs() <= now {
+                continue;
+            }
+            let state = read_guard(&self.account_index)
+                .get(&record.account)
+                .cloned();
+            if let Some(state) = state {
+                bench_state(
+                    Some(&state),
+                    &record.model,
+                    record.at + HARD_BLOCK_STAND_DOWN.as_secs(),
+                );
+            }
+            self.push_record(record);
+            carried += 1;
+        }
+        if carried > 0 {
+            eprintln!(
+                "bridge: carried {carried} hard block(s) across the restart from {}",
+                path.display()
+            );
+        }
     }
 
     /// The catalog as it is right now.
@@ -1073,15 +1373,48 @@ impl Server {
         // again on every turn. The per-answer write deadline, and the streaming
         // exemption from it, are applied inside the loop from the same tunables
         // the old body applied by hand.
-        let _ = http::serve_keep_alive(
+        let _ = http::serve_keep_alive_with_cap(
             stream,
             self.config.tunables.read_timeout,
             self.config.tunables.write_timeout,
             &self.stopped,
+            // The routing cap is DATA: the corpus documents Anthropic's
+            // Messages API at 128 MB per its own documentation, and a compiled
+            // 32 MiB refuses, with a bridge-owned 413 indistinguishable from
+            // the provider's or Cloudflare's, requests the provider would have
+            // served.
+            self.max_request_body(),
             |request| self.route(request),
             |error| match error {
-                http::ReadError::TooLarge => {
-                    Some(Response::json(413, r#"{"error":"request body too large"}"#))
+                http::ReadError::TooLarge(cap) => {
+                    // A 413 the BRIDGE answered itself: provenance `bridge` by
+                    // construction (design §9.2). It names the cap it enforced
+                    // and the record says who answered, so an operator reading
+                    // the surface is never told "the provider refused it".
+                    self.record(ProviderRecord {
+                        at: now_secs(),
+                        family: String::new(),
+                        account: String::new(),
+                        model: String::new(),
+                        status: 413,
+                        provenance: Provenance::Bridge,
+                        clearer: Clearer::Caller,
+                        kind: RecordKind::BridgeRefusal,
+                        reason: "request_too_large".to_string(),
+                        action: Some(format!(
+                            "shrink the request below this bridge's {cap} byte cap"
+                        )),
+                        destination: None,
+                        scope: "pair".to_string(),
+                        shape: Vec::new(),
+                    });
+                    Some(Response::json(
+                        413,
+                        &format!(
+                            r#"{{"error":"request body exceeds this bridge's {} byte cap"}}"#,
+                            cap
+                        ),
+                    ))
                 }
                 http::ReadError::BadRequest(reason) => Some(Response::json(
                     400,
@@ -1195,14 +1528,25 @@ impl Server {
         };
         let (account, upstream) = match self.forward_chat(&call, &request.headers) {
             Ok(forwarded) => forwarded,
-            // Every eligible account answered a limit: the widest Retry-After
-            // travels with a 429 so the client backs off for the right span.
-            Err(ForwardError::Limited { retry_after }) => {
+            // Every eligible account answered an account-wide limit that
+            // time clears (a quota window the provider stated): the bridge's
+            // own 429, naming the condition and carrying the widest
+            // Retry-After. A raw relayed 429 from the last account would say
+            // neither — and one that a client hammers on a 30-second timer is
+            // a thousand wasted calls against a window that rolls hours from
+            // now. The reachability fix: this arm is what the relay branch
+            // used to make unreachable.
+            Err(ForwardError::Limited {
+                retry_after,
+                reason,
+            }) => {
                 let mut response = Response::json(
                     429,
-                    &format!(
-                        "{{\"error\":\"{}\"}}",
-                        json_escape(&limit_message(retry_after))
+                    &limit_envelope(
+                        &call.model,
+                        &limit_message_with_reason(retry_after, &reason),
+                        "limit",
+                        &reason,
                     ),
                 );
                 if let Some(seconds) = retry_after_header(retry_after) {
@@ -1212,9 +1556,47 @@ impl Server {
                 }
                 return response;
             }
+            // A hard block: 503 (contract §2's known-but-not-served), NO
+            // Retry-After, the operator's action and destination in the message
+            // and in structured fields a well-behaved client runtime can read
+            // so it stops retrying and pages a human (design §4.3).
+            Err(ForwardError::Blocked {
+                account,
+                reason,
+                action,
+                destination,
+            }) => {
+                return Response::json(
+                    503,
+                    &blocked_envelope(
+                        &call.model,
+                        &blocked_message(
+                            &call.model,
+                            &account,
+                            &reason,
+                            action.as_deref(),
+                            destination.as_deref(),
+                        ),
+                        &reason,
+                        action.as_deref(),
+                        destination.as_deref(),
+                    ),
+                );
+            }
             // No account of the family can serve the model right now: a
             // bridge-owned 503, never a provider status the bridge does not
             // own.
+            Err(ForwardError::Caller(reason)) => {
+                // A payload the bridge (or the account's own plan cap) refuses:
+                // 400, nothing benched, the violated constraint named.
+                return Response::json(
+                    400,
+                    &format!(
+                        r#"{{"error":"{}","omega_kind":"caller_error","omega_reason":"payload_rejected"}}"#,
+                        json_escape(&reason)
+                    ),
+                );
+            }
             Err(ForwardError::Unavailable(message)) => {
                 return Response::json(
                     503,
@@ -1238,6 +1620,13 @@ impl Server {
         // relay their upstream streams.
         let streaming = call.stream || upstream.is_event_stream();
         if streaming {
+            // The record-only tap: the frames are parsed as they pass — never
+            // rewritten, never delayed, never cut — so a mid-stream error frame
+            // (NanoGPT's `finish_reason: "error"`, which keeps its 200) or a
+            // stream that produced no frame at all reaches the record and the
+            // bench decision instead of being invisible to every defence.
+            let watch = self.stream_outcome_watch(&account, &call.model);
+            let tapped = StreamTap::new(reader_of(upstream.body), watch);
             return Response::streaming(
                 upstream.status,
                 vec![
@@ -1250,7 +1639,7 @@ impl Server {
                     // stream.
                     ("X-Accel-Buffering".to_string(), "no".to_string()),
                 ],
-                Box::new(reader_of(upstream.body)),
+                Box::new(tapped),
             );
         }
         upstream_response(
@@ -1310,6 +1699,69 @@ impl Server {
         self.config.auth_token.is_empty() && self.config.allow_anonymous
     }
 
+    /// The callback a relayed stream's tap runs with what the stream turned out
+    /// to be: the pair stands down, the record carries the failure, and not one
+    /// byte the client receives changes (PROVIDER-STATUS-ARCHITECTURE.md §9.3 —
+    /// depth 3 is knowledge, not intervention).
+    ///
+    /// It is built here, once, because all three wire surfaces relay an
+    /// upstream stream and each of them must learn the same way: a 200 that
+    /// failed mid-flight (NanoGPT's `finish_reason: "error"`) was invisible to
+    /// every defence the bridge had.
+    pub(crate) fn stream_outcome_watch(
+        &self,
+        account_id: &str,
+        model: &str,
+    ) -> impl FnOnce(&StreamOutcome) + Send + 'static {
+        let state = read_guard(&self.account_index).get(account_id).cloned();
+        let records = Arc::clone(&self.records);
+        let family = {
+            let index = read_guard(&self.account_index);
+            index
+                .get(account_id)
+                .map(|state| state.account.family.clone())
+                .unwrap_or_default()
+        };
+        let account = account_id.to_string();
+        let served = self.bench_key(model);
+        // The operator's stand-down for a busy queue, not a module constant,
+        // and not a hard block either: a stream that failed is the provider's
+        // trouble, and it may recover in seconds.
+        let bench = self.config.tunables.overload_bench.as_secs();
+        move |outcome: &StreamOutcome| {
+            let reason = match outcome {
+                StreamOutcome::Healthy => return,
+                StreamOutcome::Failed(reason) => *reason,
+                StreamOutcome::NoFrames => "stream_no_frames",
+            };
+            eprintln!(
+                "bridge rotation: the stream for {served} failed mid-flight ({reason}); the pair stands down and the bytes already reached the client untouched"
+            );
+            bench_state(state.as_ref(), &served, now_secs() + bench);
+            let mut log = mutex_guard(&records);
+            log.push(ProviderRecord {
+                at: now_secs(),
+                family,
+                account,
+                model: served.clone(),
+                status: 200,
+                provenance: Provenance::Provider,
+                clearer: Clearer::Time,
+                kind: RecordKind::StreamFailure,
+                reason: reason.to_string(),
+                action: None,
+                destination: None,
+                scope: "pair".to_string(),
+                shape: Vec::new(),
+            });
+            const RECORD_KEEP: usize = 512;
+            if log.len() > RECORD_KEEP {
+                let excess = log.len() - RECORD_KEEP;
+                log.drain(..excess);
+            }
+        }
+    }
+
     /// note_success and note_failure are index lookups, not scans: the Go code
     /// walked every account on every request, unsynchronised against the mutex
     /// the rest of the type used.
@@ -1326,8 +1778,12 @@ impl Server {
         let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
         if let Some(state) = account_state {
             // Clear the per-model bench for the model that just succeeded.
+            // The key is the served id every spelling of the model resolves
+            // to: a success noted under one spelling must lift the bench
+            // written under the other (see [`Server::bench_key`]).
+            let key = self.bench_key(model);
             let mut benches = write_guard(&state.model_benches);
-            benches.remove(model);
+            benches.remove(&key);
         }
     }
 
@@ -1336,8 +1792,12 @@ impl Server {
         // Get the account state first, then drop read lock on account_index
         let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
         if let Some(state) = account_state {
+            // Keyed on the served id, not on whichever spelling the caller
+            // happened to use: one model, one bench (see
+            // [`Server::bench_key`]).
+            let key = self.bench_key(model);
             let mut benches = write_guard(&state.model_benches);
-            benches.entry(model.to_string()).or_insert(until);
+            benches.entry(key).or_insert(until);
         }
     }
 
@@ -1433,6 +1893,16 @@ impl Server {
                 code: "model_not_found".to_string(),
             });
         };
+        // The PAYLOAD is measured and checked here, before any upstream call:
+        // rule 16 forbids burning a provider call the bridge can refuse itself,
+        // and the operator's own payload examples ("more images than allowed",
+        // an image over the size cap, malformed base64, a non-multimodal
+        // model, a context overflow) are all request-shaped facts the corpus
+        // documents as the provider's 400 and 413.
+        let facts = measure_payload(&payload);
+        if let Some(reason) = payload_violation(&payload, &entry, &facts) {
+            return Err(ChatFailure::invalid(reason));
+        }
         Ok(ChatCall {
             body: body.into_bytes(),
             model,
@@ -1442,6 +1912,7 @@ impl Server {
                 .get("stream")
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false),
+            payload: facts,
         })
     }
 
@@ -1493,6 +1964,15 @@ impl Server {
         // The client's credentials must not travel upstream: the bridge
         // replaces them with the account's.
         let mut forwarded = copy_client_headers(headers);
+        // The rows this rotation classifies with, BORROWED: an operator's rows
+        // when they set them, the shipped corpus transcriptions otherwise. The
+        // read guard is held for the request rather than cloning the table per
+        // answer — a rotation is a hot path and the table does not change under
+        // one (the operator's rows land between config acceptances).
+        let rules_guard = read_guard(&self.family_rules);
+        let family_rules: &[FamilyStatusRule] = rules_guard
+            .as_deref()
+            .unwrap_or_else(|| verdict::shipped_family_rules());
         // The bridge owns the upstream request's wire format, so a client's
         // Content-Type is REPLACED, never appended to: a duplicated header is
         // refused by the provider ("Duplicate 'Content-Type' header found")
@@ -1500,14 +1980,92 @@ impl Server {
         forwarded.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
         let mut last: Option<UpstreamResponse> = None;
         let mut limited = false;
+        // The machine reason of the account-wide limit that ended the rotation,
+        // so the bridge's own 429 names the condition instead of a bare span.
+        let mut limited_reason = String::new();
+        // A hard block the rotation met. When it is set, the bridge owns the
+        // answer (see the scope arm): the operator's action and destination are
+        // named, and no bench→rotate→wall cycle is offered to a client that
+        // cannot clear it.
+        let mut blocked: Option<Verdict> = None;
+        // The account the block was written against, for the message that
+        // names what stopped serving.
+        let mut blocked_account = String::new();
+        // The cap this payload broke on the accounts that would have carried
+        // it, when every one of them breaks it: a caller-shaped refusal, named.
+        let mut cap_reason: Option<String> = None;
         let mut widest = Duration::ZERO;
-        for (position, account) in order.iter().enumerate() {
-            // Every account the rotation falls through to is claimed before its
-            // call, the way the first one was: a burst that has just been
-            // answered with a limit must not concentrate on the next account
-            // either.
-            if position > 0 {
-                claims.push(UsageClaim::new(account));
+        // The served id every spelling of the model resolves to: the key the
+        // fall-through re-check below reads, the one key every bench this
+        // rotation wrote is under (see [`Server::bench_key`]).
+        let served_model = self.bench_key(&call.model);
+        // Accounts this request has already asked: the fall-through re-check
+        // must not hand the request back to an account it already called.
+        let mut called: Vec<String> = Vec::new();
+        // The rotation walks the family's accounts. The first is the account
+        // the selection lock claimed; every fall-through re-checks the
+        // remaining accounts and claims one under that same lock, because
+        // `order` is a snapshot: a concurrent request can bench an account
+        // between the snapshot and the fall-through, and calling it anyway
+        // spends a provider call on an account the family just stood down.
+        // The claim taken here is the selection-time claim's fall-through
+        // shape: under the same mutex, so two requests that both fell through
+        // cannot walk to the same position and land on the one account — the
+        // claim-time defect the selection lock already closed, in the shape
+        // it was left in here.
+        let pending: Vec<Arc<AccountState>> = order;
+        let mut cursor = 0usize;
+        while cursor < pending.len() {
+            let account = if cursor == 0 {
+                // Claimed at selection time, inside the sort's lock.
+                pending[0].clone()
+            } else {
+                let picked = {
+                    let _selection = mutex_guard(&self.rotation);
+                    let now = now_secs();
+                    let mut remaining: Vec<Arc<AccountState>> = pending
+                        .iter()
+                        .filter(|state| {
+                            !called.contains(&state.account.id)
+                                && state.eligible_for(now, &served_model)
+                        })
+                        .cloned()
+                        .collect();
+                    // A stable sort by the CURRENT usage: the fall-through
+                    // must claim the account that is least busy *now*, not the
+                    // one the selection-time snapshot remembered as least busy,
+                    // or two requests that both fell through land on the one
+                    // account. Equal usage keeps the selection-time order, which
+                    // already breaks ties by the account's config position.
+                    remaining.sort_by_key(|state| state.usage.load(Ordering::Relaxed));
+                    let first = remaining.first().cloned();
+                    // The claim lands inside this lock, with the re-check:
+                    // the bump is visible to the next request's sort before
+                    // the next request can read it.
+                    if let Some(state) = &first {
+                        claims.push(UsageClaim::new(state));
+                    }
+                    first
+                };
+                let Some(state) = picked else {
+                    // Every account left is benched or already asked.
+                    break;
+                };
+                state
+            };
+            called.push(account.account.id.clone());
+            cursor += 1;
+            // This key's own plan caps, before the call is spent: the caps are
+            // per-account facts (Cerebras' Free Trial allows 2 images per
+            // request and Developer 10 — rust/docs/providers/CEREBRAS/status-codes.md),
+            // so they cannot be decided at preflight. A payload this account
+            // would refuse is not benched for (the condition is the caller's to
+            // clear) and the rotation tries the next account; if EVERY account
+            // is over its cap the request is refused with the cap named.
+            if let Some(reason) = payload_cap_violation(&call.payload, &self.payload_policy(&account.account.id)) {
+                claims.pop();
+                cap_reason = Some(reason);
+                continue;
             }
             let url = format!(
                 "{}/chat/completions",
@@ -1532,26 +2090,52 @@ impl Server {
                 self.config.tunables.call_timeout,
             ) {
                 Ok(response) => response,
-                // A transport failure is the host not answering at all, which
-                // is an account-level bench, not the caller's error. Its claim
-                // is released: no provider answered on this account, so the
-                // request must not leave it looking busy.
+                // A transport failure is the host not answering at all. Its
+                // claim is released: no provider answered on this account, so
+                // the request must not leave it looking busy.
+                //
+                // The bench is scoped to the (account, model) PAIR, not the
+                // whole account: BRIDGE-CONTRACT.md §4 says a bench is
+                // "scoped to the (account, model) pair, never the whole
+                // account", and one bad address must not take every model on
+                // the account out of rotation for the full cooldown. The pair
+                // stands down for the short stand-down — the same convergence
+                // a provider answering `OK` on every route gets: every pair is
+                // benched in turn, which reaches the same answer without one
+                // unreachable host taking the family's other models dark.
                 Err(_) => {
                     claims.pop();
-                    self.bench_account(&account.account.id, &call.model, 0, self.config.cooldown);
+                    self.bench_scope(
+                        &account.account.id,
+                        &call.model,
+                        LimitScope::Model,
+                        self.config.tunables.overload_bench,
+                    );
                     continue;
                 }
             };
-            // A status the bare table cannot decide is decided by the body.
-            // AI21 publishes no error documentation and its missing credential
-            // arrives as a 400, which the table files as the caller's — so the
-            // rotation would relay a dead key's refusal and offer the same key
-            // again. The body is the only thing that tells a rejected credential
-            // apart from a malformed request.
-            let scope = match &response.body {
-                UpstreamBody::Buffered(bytes) => limit_scope_with_body(response.status, bytes),
-                UpstreamBody::Stream(_) => limit_scope(response.status),
-            };
+            // The answer goes through the classification layer, which reads
+            // the family rows and the generic rows BEFORE the bare status table
+            // and carries the who-clears-it axis the table cannot. A stream's
+            // frames have not been read yet (the relay owns them now), so its
+            // observation is the status and the headers alone; the depth-3 tap
+            // on the relay path is what learns from the frames.
+            let scope;
+            let verdict;
+            {
+                let observation = Observation {
+                    family: &account.account.family,
+                    status: response.status,
+                    headers: &response.headers,
+                    body: match &response.body {
+                        UpstreamBody::Buffered(bytes) => bytes.as_slice(),
+                        UpstreamBody::Stream(_) => &[],
+                    },
+                    route: "/chat/completions",
+                };
+                verdict = verdict::classify(&observation, family_rules);
+                scope = verdict.scope;
+            }
             // A 2xx that carries no completion is the provider answering `200 OK`
             // while serving nothing — GitHub Models answers a plain-text `OK` on
             // every route, credential or not. Relaying it hands an agent a 200 it
@@ -1600,8 +2184,105 @@ impl Server {
                 });
                 continue;
             }
+            // A 2xx the rows or the depth-2 predicate flagged as degraded: an
+            // `error` key, a choice-level error, a `finish_reason: "error"`. It
+            // is RELAYED untouched (rule 17 — the provider's bytes are the
+            // truth) but it is never counted as a success: returning an EMPTY
+            // account id is exactly the "no account earned a success for it"
+            // signal handle_chat already reads, so a provider answering
+            // `200 {"error": …}` can no longer clear the bench that was
+            // protecting the account.
+            if (200..300).contains(&response.status)
+                && verdict.clearer == Clearer::Time
+                && verdict.reason.is_some()
+            {
+                let bench = self.config.tunables.overload_bench;
+                self.bench_scope(&account.account.id, &call.model, LimitScope::Model, bench);
+                self.record(ProviderRecord {
+                    at: now_secs(),
+                    family: account.account.family.clone(),
+                    account: account.account.id.clone(),
+                    model: self.bench_key(&call.model),
+                    status: response.status,
+                    provenance: verdict.provenance,
+                    clearer: verdict.clearer,
+                    kind: RecordKind::Degraded200,
+                    reason: verdict.reason.clone().unwrap_or_default(),
+                    action: None,
+                    destination: None,
+                    scope: "pair".to_string(),
+                    shape: body_shape(match &response.body {
+                        UpstreamBody::Buffered(bytes) => bytes.as_slice(),
+                        UpstreamBody::Stream(_) => &[],
+                    }),
+                });
+                eprintln!(
+                    "bridge rotation: {} answered HTTP {} for {} with a degraded body ({}); the pair stands down until {} and the answer relays untouched",
+                    account.account.id,
+                    response.status,
+                    call.model,
+                    verdict.reason.as_deref().unwrap_or("degraded"),
+                    clock_time(now_secs() + bench.as_secs()),
+                );
+                claims_keep(&mut claims);
+                return Ok((String::new(), response));
+            }
             match scope {
                 upstream::LimitScope::None => {
+                    // A TRUNCATED answer is complete and successful as far as
+                    // the provider is concerned (BEDROCK's output cutoff), so
+                    // it is neither benched nor failed — but the relay records
+                    // it, because "the answer is incomplete" is a fact the agent
+                    // needs and no surface could see it.
+                    if (200..300).contains(&response.status)
+                        && let UpstreamBody::Buffered(bytes) = &response.body
+                        && truncated_answer(bytes)
+                    {
+                        self.record(ProviderRecord {
+                            at: now_secs(),
+                            family: account.account.family.clone(),
+                            account: account.account.id.clone(),
+                            model: self.bench_key(&call.model),
+                            status: response.status,
+                            provenance: verdict.provenance,
+                            clearer: Clearer::Time,
+                            kind: RecordKind::Truncated,
+                            reason: "truncated_answer".to_string(),
+                            action: None,
+                            destination: None,
+                            scope: "pair".to_string(),
+                            shape: body_shape(bytes),
+                        });
+                    }
+                    // A non-2xx the rows left to the table and the table called
+                    // the caller's: relay untouched, bench nothing
+                    // (rule 14/41 — never bench an account for a condition the
+                    // caller would clear) — and record its SHAPE so a family
+                    // whose facts nobody has transcribed yet surfaces as data.
+                    if !(200..300).contains(&response.status) {
+                        self.record(ProviderRecord {
+                            at: now_secs(),
+                            family: account.account.family.clone(),
+                            account: account.account.id.clone(),
+                            model: self.bench_key(&call.model),
+                            status: response.status,
+                            provenance: verdict.provenance,
+                            clearer: verdict.clearer,
+                            kind: if verdict.clearer == Clearer::Caller {
+                                RecordKind::Caller
+                            } else {
+                                RecordKind::Unclassified
+                            },
+                            reason: verdict.reason.clone().unwrap_or_default(),
+                            action: None,
+                            destination: None,
+                            scope: "pair".to_string(),
+                            shape: body_shape(match &response.body {
+                                UpstreamBody::Buffered(bytes) => bytes.as_slice(),
+                                UpstreamBody::Stream(_) => &[],
+                            }),
+                        });
+                    }
                     claims_keep(&mut claims);
                     return Ok((account.account.id.clone(), response));
                 }
@@ -1610,45 +2291,150 @@ impl Server {
                     if after > widest {
                         widest = after;
                     }
-                    // The provider's own trouble is not a limit on the key: it
-                    // stands down for seconds, not for the whole cooldown, so
-                    // the account returns to the rotation almost immediately.
-                    // A real limit benches for its Retry-After or the
-                    // configured cooldown.
-                    let bench = if upstream::is_provider_trouble(response.status) {
-                        // The operator's stand-down for a busy queue, not a
-                        // module constant: the daemon's pause is what
-                        // Config::tunables::overload_bench says it is.
-                        upstream::short_stand_down(after, self.config.tunables.overload_bench)
-                    } else {
-                        self.config.cooldown
-                    };
-                    self.bench_scope(&account.account.id, &call.model, scope, bench);
-                    // Rotation continues past this account, and every switch
-                    // is logged: a silent switch is invisible when something
-                    // goes wrong, and the operator has to be able to see which
-                    // account handed which model to which key (BRIDGE-CONTRACT.md §4).
-                    eprintln!(
-                        "bridge rotation: {} benched for {} until {} (upstream HTTP {}, {}); the rotation continues",
-                        account.account.id,
-                        call.model,
-                        clock_time(now_secs() + bench.as_secs()),
-                        response.status,
-                        if matches!(scope, upstream::LimitScope::Account) {
-                            "the whole account"
-                        } else {
-                            "this model only"
+                    // WHO CLEARS IT decides the bench and the answer, not the
+                    // status.
+                    match verdict.clearer {
+                        // A hard block: the operator must act outside the tool,
+                        // so a short bench-retry cycle is a lie about
+                        // recoverability. The pair/account stands down until it
+                        // is proven clear (a 2xx completion lifts the bench
+                        // through `note_success`, or the operator acts), the
+                        // reason and the operator's action are recorded, and the
+                        // rotation's answer is the bridge's own — never a
+                        // bench→rotate→wall cycle that burns a provider call the
+                        // bridge can predict will be refused.
+                        Clearer::Operator => {
+                            let bench = HARD_BLOCK_STAND_DOWN;
+                            blocked_account = account.account.id.clone();
+                            self.bench_scope(&account.account.id, &call.model, scope, bench);
+                            self.record(ProviderRecord {
+                                at: now_secs(),
+                                family: account.account.family.clone(),
+                                account: account.account.id.clone(),
+                                model: self.bench_key(&call.model),
+                                status: response.status,
+                                provenance: verdict.provenance,
+                                clearer: Clearer::Operator,
+                                kind: RecordKind::Blocked,
+                                reason: verdict.reason.clone().unwrap_or_default(),
+                                action: verdict.action.clone(),
+                                destination: verdict.destination.clone(),
+                                scope: if scope == LimitScope::Account {
+                                    "account".to_string()
+                                } else {
+                                    "pair".to_string()
+                                },
+                                shape: body_shape(match &response.body {
+                                    UpstreamBody::Buffered(bytes) => bytes.as_slice(),
+                                    UpstreamBody::Stream(_) => &[],
+                                }),
+                            });
+                            eprintln!(
+                                "bridge rotation: {} is hard-blocked for {} until {} (upstream HTTP {}, {}): {}{}",
+                                account.account.id,
+                                call.model,
+                                clock_time(now_secs() + bench.as_secs()),
+                                response.status,
+                                if matches!(scope, upstream::LimitScope::Account) {
+                                    "the whole account"
+                                } else {
+                                    "this model only"
+                                },
+                                verdict.reason.as_deref().unwrap_or("hard block"),
+                                verdict
+                                    .action
+                                    .as_deref()
+                                    .map(|action| format!(" — {action}"))
+                                    .unwrap_or_default(),
+                            );
+                            blocked = Some(verdict.clone());
+                            if matches!(scope, upstream::LimitScope::Account) {
+                                limited = true;
+                            }
                         }
-                    );
-                    if matches!(scope, upstream::LimitScope::Account) {
-                        limited = true;
+                        // Time clears it. A per-model limit relays the
+                        // provider's own answer (rule 17), with the widest
+                        // Retry-After riding along. An ACCOUNT-wide limit cannot
+                        // be relayed honestly: a raw 401/402 from the last
+                        // account is indistinguishable from the caller's own
+                        // auth problem, and a quota window the provider stated
+                        // (HMS's 8.5 hours) is wasted on a 30-second bench — so
+                        // the bridge answers with its own envelope, naming the
+                        // condition and carrying the provider's own hint.
+                        Clearer::Time | Clearer::Caller => {
+                            let bench = if upstream::is_provider_trouble(response.status) {
+                                // The operator's stand-down for a busy queue, not a
+                                // module constant: the daemon's pause is what
+                                // Config::tunables::overload_bench says it is.
+                                upstream::short_stand_down(after, self.config.tunables.overload_bench)
+                            } else {
+                                upstream::limit_stand_down(after, self.config.cooldown)
+                            };
+                            // The account stands down in BOTH scopes: an
+                            // account-wide limit still takes the account out of
+                            // rotation while the request is answered elsewhere.
+                            // What the scope changes is the ANSWER, not the bench.
+                            self.bench_scope(&account.account.id, &call.model, scope, bench);
+                            if scope == LimitScope::Account {
+                                limited = true;
+                                limited_reason = verdict.reason.clone().unwrap_or_default();
+                                self.record(ProviderRecord {
+                                    at: now_secs(),
+                                    family: account.account.family.clone(),
+                                    account: account.account.id.clone(),
+                                    model: self.bench_key(&call.model),
+                                    status: response.status,
+                                    provenance: verdict.provenance,
+                                    clearer: Clearer::Time,
+                                    kind: RecordKind::Bench,
+                                    reason: verdict.reason.clone().unwrap_or_default(),
+                                    action: None,
+                                    destination: None,
+                                    scope: "account".to_string(),
+                                    shape: body_shape(match &response.body {
+                                        UpstreamBody::Buffered(bytes) => bytes.as_slice(),
+                                        UpstreamBody::Stream(_) => &[],
+                                    }),
+                                });
+                            }
+                            eprintln!(
+                                "bridge rotation: {} benched for {} until {} (upstream HTTP {}, {}{}); the rotation continues",
+                                account.account.id,
+                                call.model,
+                                clock_time(now_secs() + bench.as_secs()),
+                                response.status,
+                                if matches!(scope, upstream::LimitScope::Account) {
+                                    "the whole account"
+                                } else {
+                                    "this model only"
+                                },
+                                verdict
+                                    .reason
+                                    .as_deref()
+                                    .map(|reason| format!(", {reason}"))
+                                    .unwrap_or_default(),
+                            );
+                            if scope != LimitScope::Account {
+                                last = Some(response);
+                            }
+                        }
                     }
-                    // The provider's own answer survives so a caller that must
-                    // see the truth (every account busy) is answered with the
-                    // truth.
-                    last = Some(response);
                 }
             }
+        }
+        if let Some(block) = blocked {
+            // A hard block outranks the relayed answer: the client is told what
+            // the operator must do, with no Retry-After to wait out, and the
+            // provider's own words stay in the record where the operator reads
+            // them. The relay branch below cannot swallow it, which is what
+            // made this envelope unreachable before.
+            claims_keep(&mut claims);
+            return Err(ForwardError::Blocked {
+                account: blocked_account.clone(),
+                reason: block.reason.unwrap_or_default(),
+                action: block.action,
+                destination: block.destination,
+            });
         }
         if let Some(mut response) = last {
             // Every account this request reached answered, so every claim it
@@ -1671,7 +2457,14 @@ impl Server {
             claims_keep(&mut claims);
             return Err(ForwardError::Limited {
                 retry_after: widest,
+                reason: limited_reason,
             });
+        }
+        if let Some(reason) = cap_reason {
+            // No provider call was spent and nothing is benched: the request is
+            // refused with the constraint it violated named (rule 43), because
+            // an overflowed payload can never succeed as it stands.
+            return Err(ForwardError::Caller(reason));
         }
         // No provider ever answered — every account refused the connection or
         // its body was unreadable — so every claim this request took is
@@ -1689,6 +2482,12 @@ impl Server {
     /// eligible account" alone cannot tell a provider limit from a broken key.
     fn ineligible_reasons(&self, family: &str, model: &str) -> Vec<String> {
         let now = now_secs();
+        // The bench is looked up under the served id every spelling of the
+        // model resolves to, so a reason is found for a client that spelled
+        // the model the provider's way just as it is for one that spelled it
+        // the served way (see [`Server::bench_key`]). The message itself keeps
+        // the spelling the client sent: it has to name what the caller sent.
+        let key = self.bench_key(model);
         let index = read_guard(&self.account_index);
         let mut reasons = Vec::new();
         let mut accounts = 0;
@@ -1713,7 +2512,7 @@ impl Server {
                 ));
                 continue;
             }
-            if let Some(&until) = benches.get(model).filter(|&&until| until > now) {
+            if let Some(&until) = benches.get(&key).filter(|&&until| until > now) {
                 // A per-model limit names the same shape with the model tier:
                 // the account, the until-time, and what actually limited it.
                 reasons.push(format!(
@@ -1745,6 +2544,11 @@ impl Server {
     /// the config can predict the rotation.
     fn eligible_accounts(&self, family: &str, model: &str) -> Vec<Arc<AccountState>> {
         let now = now_secs();
+        // The bench lookup is keyed on the served id every spelling of the
+        // model resolves to, so the eligibility filter reads the same bench
+        // entry the rotation writes, whichever spelling the client used (see
+        // [`Server::bench_key`]).
+        let key = self.bench_key(model);
         let index = read_guard(&self.account_index);
         let mut accounts: Vec<(usize, Arc<AccountState>)> = self
             .config
@@ -1757,23 +2561,48 @@ impl Server {
                     .get(&account.id)
                     .map(|state| (position, state.clone()))
             })
-            .filter(|(_, state)| state.eligible_for(now, model))
+            .filter(|(_, state)| state.eligible_for(now, &key))
             .collect();
         accounts.sort_by_key(|(position, state)| (state.usage.load(Ordering::Relaxed), *position));
         accounts.into_iter().map(|(_, state)| state).collect()
+    }
+
+    /// bench_key is the id a bench entry is keyed on: the model's served id,
+    /// the one id every spelling of it resolves to.
+    ///
+    /// A client may name a model by its served id (`nvidia/moonshotai/kimi-k3.1-pro`)
+    /// or by the provider's own id (`moonshotai/kimi-k3.1-pro`) — contract §5
+    /// accepts both, and `resolve` serves both. Keying the bench on the string
+    /// the client typed splits one model's bench in two: a 429 against one
+    /// spelling does not protect the other, and a success noted under one
+    /// spelling does not lift the bench written under the other — AGENTS.md
+    /// rule 41's per-model bench defeated by a spelling difference. Resolving
+    /// before keying makes every spelling write and read the same entry; an id
+    /// that resolves to nothing keys on itself, which is inert, because no
+    /// request can route a model the catalog does not know.
+    fn bench_key(&self, model: &str) -> String {
+        self.resolve(model)
+            .map(|(entry, _)| entry.id)
+            .unwrap_or_else(|| model.to_string())
     }
 
     /// bench_account stands an account down after a provider-side limit.
     /// When the limit scope is Model, only the (account, model) pair is benched;
     /// when it is Account, the account-wide cooldown is set.
     /// A client error must not punish the account: it is the caller's to fix.
+    ///
+    /// Test-only: the rotation scopes its own benches where it has the answer
+    /// in hand — a transport failure benches the pair, not the account
+    /// (BRIDGE-CONTRACT.md §4), and a limit's scope is decided from the body —
+    /// so the one caller that only had a status is the test suite.
+    #[cfg(test)]
     fn bench_account(&self, account_id: &str, model: &str, status: u16, bench: Duration) {
-        let scope = limit_scope(status);
+        let scope = upstream::limit_scope(status);
         self.bench_scope(account_id, model, scope, bench);
     }
 
     /// The same stand-down, for a caller that has already decided the scope from
-    /// the answer's body. [`Server::bench_account`] can only read the status, and
+    /// the answer's body. `Server::bench_account` can only read the status, and
     /// a status is not always the whole story: AI21's missing credential arrives
     /// as a 400, which the status table files as the caller's error and would
     /// therefore bench nothing at all.
@@ -1782,15 +2611,21 @@ impl Server {
             return;
         }
         let until = now_secs() + bench.as_secs();
+        // The key is resolved BEFORE the bench lock is taken: bench_key reads
+        // the catalog (the `inner` lock), and holding the model-bench write lock
+        // across that would nest two locks for no reason.
+        let key = if scope == LimitScope::Account {
+            ACCOUNT_WIDE_BENCH.to_string()
+        } else {
+            // The served id every spelling of the model resolves to, so the
+            // entry the rotation reads for every spelling is the one written
+            // here (see [`Server::bench_key`]).
+            self.bench_key(model)
+        };
         let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
         if let Some(state) = account_state {
             let mut benches = write_guard(&state.model_benches);
-            let key = if scope == LimitScope::Account {
-                ACCOUNT_WIDE_BENCH
-            } else {
-                model
-            };
-            benches.entry(key.to_string()).or_insert(until);
+            benches.entry(key).or_insert(until);
         }
     }
 
@@ -2192,14 +3027,80 @@ pub(crate) fn reader_of(body: UpstreamBody) -> Box<dyn Read + Send> {
     }
 }
 
-/// limit_message is what an exhausted rotation answers with: the earliest
-/// retry hint travels with it so a client that backs off waits the right time.
-pub(crate) fn limit_message(retry_after: Duration) -> String {
-    if retry_after.is_zero() {
-        "no eligible account".to_string()
+/// The 429 body for an exhausted rotation, naming the condition that stopped
+/// every account (rule 43: the answer says what happened, not a bare span).
+/// The widest Retry-After travels with it, so a client that honours the hint
+/// waits the window the provider stated instead of hammering a quota that
+/// rolls at 00:00 UTC.
+pub(crate) fn limit_message_with_reason(retry_after: Duration, reason: &str) -> String {
+    let span = if retry_after.is_zero() {
+        String::new()
     } else {
-        format!("no eligible account for {}s", retry_after.as_secs())
+        format!(" for {}s", retry_after.as_secs())
+    };
+    if reason.is_empty() {
+        format!("no eligible account{span}")
+    } else {
+        format!("no eligible account{span}: {reason}")
     }
+}
+
+/// The 503 body for a hard block: the §4 shape extended with the operator's
+/// action and destination, in the design's own wording — `model <id>: <account>
+/// is hard-blocked (<reason>): <action> — <destination>`. It carries NO
+/// Retry-After, because there is nothing to wait for: Anthropic's spend cap
+/// answers with none, and OpenRouter's docs say a 402 without the header "is
+/// not a wait-and-retry case".
+pub(crate) fn blocked_message(
+    model: &str,
+    account: &str,
+    reason: &str,
+    action: Option<&str>,
+    destination: Option<&str>,
+) -> String {
+    let mut out = format!("model {model}: {account} is hard-blocked ({reason})");
+    if let Some(action) = action {
+        out.push_str(": ");
+        out.push_str(action);
+    }
+    if let Some(destination) = destination {
+        out.push_str(" — ");
+        out.push_str(destination);
+    }
+    out
+}
+
+/// The bridge's own 429 envelope: the message names the condition, and the
+/// structured fields (`omega_kind`, `omega_reason`) let a well-behaved client
+/// runtime read what happened instead of parsing prose (design §4.3).
+fn limit_envelope(model: &str, message: &str, kind: &str, reason: &str) -> String {
+    format!(
+        r#"{{"error":"{}","omega_kind":"{}","omega_reason":"{}","omega_model":"{}"}}"#,
+        json_escape(message),
+        json_escape(kind),
+        json_escape(reason),
+        json_escape(model),
+    )
+}
+
+/// The bridge's own 503 envelope for a hard block: the same structured shape,
+/// plus the operator's action and destination so a client runtime can stop
+/// retrying and page a human.
+fn blocked_envelope(
+    model: &str,
+    message: &str,
+    reason: &str,
+    action: Option<&str>,
+    destination: Option<&str>,
+) -> String {
+    format!(
+        r#"{{"error":"{}","omega_kind":"hard_block","omega_reason":"{}","omega_action":"{}","omega_destination":"{}","omega_model":"{}"}}"#,
+        json_escape(message),
+        json_escape(reason),
+        json_escape(action.unwrap_or_default()),
+        json_escape(destination.unwrap_or_default()),
+        json_escape(model),
+    )
 }
 
 /// retry_after_header is the Retry-After header value for a hint: nothing at
@@ -2331,9 +3232,22 @@ fn unknown_model_message(asked: &str, catalog: &[CatalogEntry]) -> String {
     out
 }
 
+/// The roles a conversation may carry, in the order the message names them in.
+/// `developer` is one of them — the surface accepts it — so the refusal that
+/// lists them must list it too: rule 43 says every error message names the real
+/// cause, and a message that omits an accepted role sends the caller hunting
+/// for a bug the bridge does not have.
+const ACCEPTED_ROLES: [&str; 5] = ["system", "user", "assistant", "tool", "developer"];
+
 /// invalid_conversation reports why a conversation is unusable, before any
 /// upstream call: a provider would burn a quota slot before refusing it with
 /// its own wording, and the caller learns the wrong thing from that.
+///
+/// The shape of the conversation is all this reads — roles and the presence of
+/// `content`. The PAYLOAD checks (image count, image bytes, base64 validity,
+/// content types, context window, modality support) live in
+/// [`payload_violation`], because they need the resolved model and the
+/// account's caps, which are only known after the conversation is shaped right.
 pub(crate) fn invalid_conversation(payload: &JsonValue) -> Option<String> {
     let messages = match payload.get("messages") {
         Some(JsonValue::Array(items)) => items,
@@ -2352,15 +3266,242 @@ pub(crate) fn invalid_conversation(payload: &JsonValue) -> Option<String> {
     for message in messages {
         let role = message.get("role").and_then(|value| value.as_string());
         match role {
-            Some("system") | Some("user") | Some("assistant") | Some("tool")
-            | Some("developer") => {}
+            Some(role) if ACCEPTED_ROLES.contains(&role) => {}
             Some(other) => {
                 return Some(format!(
-                    "message role {other} is not one of system, user, assistant, tool"
+                    "message role {other} is not one of {}",
+                    ACCEPTED_ROLES.join(", ")
                 ));
             }
             None => return Some("message role is missing".to_string()),
         }
+    }
+    None
+}
+
+/// The payload checks the bridge can make BEFORE a provider call (rule 16:
+/// never burn a provider call the bridge can refuse itself). They are the
+/// operator's own examples made code: "more images than allowed", "an image
+/// over the size cap", "malformed base64 or wrong content type"
+/// (`rust/docs/providers/CEREBRAS/status-codes.md`: 413 `ContentTooLarge`
+/// numbers three messages and per-plan caps; 400 `BadRequestError` names
+/// "`image_url.url` not a valid `data:` URI", "corrupt base64/image", "image
+/// sent to a model without multimodal support", each with "Do not retry the
+/// same body").
+///
+/// What is checked here is what the bridge KNOWS for certain: base64 that
+/// decodes, a `data:` URI whose media type is an image media type, a model
+/// whose advertised modalities include images, and a context window the
+/// estimated prompt actually fits. What it cannot know — this key's plan cap —
+/// is applied per account in the rotation from [`PayloadPolicy`], and a fact
+/// neither the catalog nor a policy states is left to the provider rather than
+/// guessed at.
+///
+/// The verdict is the caller's to fix, so nothing here benches an account
+/// (rules 14/41 extended: never bench an account for a condition the caller
+/// would clear), and the refusal names the constraint it is enforcing.
+pub(crate) fn payload_violation(
+    payload: &JsonValue,
+    entry: &CatalogEntry,
+    facts: &PayloadFacts,
+) -> Option<String> {
+    // Structural facts every provider refuses: a `data:` URI that is not one,
+    // base64 that does not decode, a media type that is not an image.
+    if let Some(reason) = structural_payload_violation(payload) {
+        return Some(reason);
+    }
+    // A model that advertises no image modality does not accept images:
+    // "image sent to a model without multimodal support" is a documented 400
+    // on every family that carries the check.
+    if facts.images > 0
+        && !entry.modalities.is_empty()
+        && !entry
+            .modalities
+            .iter()
+            .any(|modality| modality.eq_ignore_ascii_case("image"))
+    {
+        return Some(format!(
+            "this request carries {} image part(s) but model {} accepts {}; send text only",
+            facts.images,
+            entry.id,
+            entry.modalities.join(", ")
+        ));
+    }
+    // A context window the bridge has learned, and a request that does not fit
+    // it: an overflowed session can never succeed as-is, so saying so costs
+    // nothing while the provider's own refusal costs a call and the caller's
+    // session.
+    if entry.context > 0 && facts.text_estimate > entry.context {
+        return Some(format!(
+            "this request carries about {} tokens and model {} has a {} token context window; trim the conversation",
+            facts.text_estimate, entry.id, entry.context
+        ));
+    }
+    None
+}
+
+/// The structural payload checks, family-agnostic: what is malformed is
+/// malformed for every provider.
+fn structural_payload_violation(payload: &JsonValue) -> Option<String> {
+    let Some(JsonValue::Array(messages)) = payload.get("messages") else {
+        return None;
+    };
+    for message in messages {
+        let Some(JsonValue::Array(parts)) = message.get("content") else {
+            continue;
+        };
+        for part in parts {
+            let Some(kind) = part.get("type").and_then(|value| value.as_string()) else {
+                return Some("a content part carries no type".to_string());
+            };
+            if kind != "image_url" {
+                continue;
+            }
+            let Some(url) = part
+                .get("image_url")
+                .and_then(|image| image.get("url"))
+                .and_then(|value| value.as_string())
+            else {
+                return Some("an image_url part carries no url".to_string());
+            };
+            // A URL that is not a `data:` URI is the provider's business: some
+            // families accept HTTPS image URLs and some refuse them outright,
+            // and the bridge cannot tell which without a family row.
+            let Some(rest) = url.strip_prefix("data:") else {
+                continue;
+            };
+            let Some((meta, data)) = rest.split_once(',') else {
+                return Some(
+                    "an image_url data: URI carries no comma between its media type and its data"
+                        .to_string(),
+                );
+            };
+            let media = meta.split(';').next().unwrap_or("").trim();
+            if !media.to_ascii_lowercase().starts_with("image/") {
+                return Some(format!(
+                    "an image_url data: URI declares media type {media}, which is not an image media type"
+                ));
+            }
+            if !meta.to_ascii_lowercase().contains("base64") {
+                return Some(format!(
+                    "an image_url data: URI for {media} is not base64-encoded"
+                ));
+            }
+            if base64_decoded_len(data) .is_none() {
+                return Some(format!(
+                    "an image_url data: URI for {media} carries base64 that does not decode"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The byte length of a base64 payload, or `None` when it is not base64: the
+/// standard alphabet and no length ≡ 1 (mod 4). A decoder is written out rather
+/// than pulled in because the bridge is std + ureq, and the decoded bytes are
+/// never needed — only whether they would exist.
+///
+/// The check is deliberately the CORRUPT case, not the STRICT one: padding may
+/// be absent (a payload of `AA` is legal base64 with two implied-padded
+/// characters), and only a length of 1 mod 4 or a character outside the
+/// alphabet is undecodable. Refusing a payload a provider would have accepted
+/// is the same defect as relaying one it would have refused.
+fn base64_decoded_len(payload: &str) -> Option<u64> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = trimmed.trim_end_matches('=');
+    let padding = trimmed.len() - body.len();
+    if padding > 2 {
+        return None;
+    }
+    if body.len() % 4 == 1 {
+        return None;
+    }
+    if !body
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+    {
+        return None;
+    }
+    Some((body.len() as u64) * 3 / 4 + padding as u64)
+}
+
+/// Measure what a request's payload carries: image count, image bytes and the
+/// text estimate. Measured once at preflight, before any provider call.
+pub(crate) fn measure_payload(payload: &JsonValue) -> PayloadFacts {
+    let mut facts = PayloadFacts::default();
+    let Some(JsonValue::Array(messages)) = payload.get("messages") else {
+        return facts;
+    };
+    for message in messages {
+        match message.get("content") {
+            Some(JsonValue::String(text)) => {
+                facts.text_estimate += text.chars().count() as i64 / 4;
+            }
+            Some(JsonValue::Array(parts)) => {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(|value| value.as_string()) {
+                        facts.text_estimate += text.chars().count() as i64 / 4;
+                    }
+                    let is_image = part
+                        .get("type")
+                        .and_then(|value| value.as_string())
+                        .is_some_and(|kind| kind == "image_url");
+                    if !is_image {
+                        continue;
+                    }
+                    facts.images += 1;
+                    if let Some(url) = part
+                        .get("image_url")
+                        .and_then(|image| image.get("url"))
+                        .and_then(|value| value.as_string())
+                        && let Some(rest) = url.strip_prefix("data:")
+                        && let Some((_, data)) = rest.split_once(',')
+                        && let Some(len) = base64_decoded_len(data)
+                    {
+                        facts.image_bytes += len;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    facts
+}
+
+/// What one account's plan caps say about a request measured by
+/// [`measure_payload`]. A cap the operator has not set is not enforced: the
+/// bridge refusing a request the provider would have served is the same defect
+/// as relaying one it could have refused.
+fn payload_cap_violation(facts: &PayloadFacts, policy: &PayloadPolicy) -> Option<String> {
+    if let Some(max_bytes) = policy.max_request_bytes
+        && facts.image_bytes > 0
+        && facts.image_bytes > max_bytes
+    {
+        return Some(format!(
+            "this request carries {} bytes of image and this account's plan allows {max_bytes}",
+            facts.image_bytes
+        ));
+    }
+    if let Some(max_images) = policy.max_images
+        && facts.images > max_images
+    {
+        return Some(format!(
+            "this request carries {} image part(s) and this account's plan allows {max_images}",
+            facts.images
+        ));
+    }
+    if let Some(max_image_bytes) = policy.max_image_bytes
+        && facts.image_bytes > 0
+        && facts.image_bytes > max_image_bytes
+    {
+        return Some(format!(
+            "this request carries {} bytes of image and a single image on this account's plan may be {max_image_bytes}",
+            facts.image_bytes
+        ));
     }
     None
 }
@@ -2465,6 +3606,36 @@ impl Loopback {
         Self::spawn(200, "text/event-stream", body)
     }
 
+    /// retry_after answers one request with the given status, body and a
+    /// `Retry-After` header — the shape a provider answers a quota window
+    /// with (HMS's `daily_quota_exceeded` carries the window in the body AND
+    /// on the wire, `rust/docs/providers/HMS/status-codes.md`).
+    pub(crate) fn retry_after(status: u16, body: &'static str, seconds: u64) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if let Ok(request) = http::read_request(&mut stream) {
+                    let _ = sender.send(request);
+                }
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nRetry-After: {seconds}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    http::reason_phrase(status),
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        Loopback {
+            url: format!("http://{address}"),
+            captured: receiver,
+        }
+    }
+
     /// url is the base URL a test account points at.
     pub(crate) fn url(&self) -> &str {
         &self.url
@@ -2493,10 +3664,14 @@ impl Server {
     /// model) pair, not the account as a whole.
     pub(crate) fn account_cooling(&self, account_id: &str, model: &str) -> bool {
         let now = now_secs();
+        // Canonicalise the same way the bench is keyed, so a test that asks
+        // about either spelling of one model reads the entry the rotation
+        // wrote (see [`Server::bench_key`]).
+        let key = self.bench_key(model);
         let index = read_guard(&self.account_index);
         index
             .get(account_id)
-            .map(|state| !state.eligible_for(now, model))
+            .map(|state| !state.eligible_for(now, &key))
             .unwrap_or(false)
     }
 }
@@ -2504,6 +3679,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verdict;
     use std::io::Write;
 
     /// An account that accepts a connection and never speaks to it.
@@ -3385,6 +4561,182 @@ mod tests {
         }
     }
 
+    /// A held upstream: it accepts one connection, reads the request, reports
+    /// that it was contacted, then holds the answer until the test releases it.
+    /// This is the only way to bench an account *while* the rotation is
+    /// mid-flight, which is what the fall-through's re-check has to survive: the
+    /// bench has to land between the selection sort and the fall-through, and a
+    /// provider that answers at once leaves no window to put it in.
+    struct Held {
+        url: String,
+        contacted: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Held {
+        fn url(&self) -> &str {
+            &self.url
+        }
+    }
+
+    fn held_upstream(status: u16, body: &'static str) -> Held {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (contacted_sender, contacted_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Read the request the bridge sent, then report it arrived. The
+            // read is what tells the test the rotation reached this account.
+            if http::read_request(&mut stream).is_ok() {
+                let _ = contacted_sender.send(());
+            }
+            // Hold the answer until the test lets go.
+            let _ = release_receiver.recv();
+            let head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status,
+                http::reason_phrase(status),
+                body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+            let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+            let _ = std::io::Write::flush(&mut stream);
+        });
+        Held {
+            url: format!("http://{address}"),
+            contacted: contacted_receiver,
+            release: release_sender,
+        }
+    }
+
+    /// R1: the bench is keyed on the model, not on the spelling. Two clients
+    /// that name one model two ways — the served id and the provider's own id,
+    /// both accepted by contract §5 — must share the one bench, or a 429 drawn
+    /// against one spelling leaves the other free to walk onto the benched
+    /// pair and rule 41's per-model bench is defeated by a spelling difference.
+    #[test]
+    fn two_clients_spelling_one_model_differently_share_one_bench() {
+        // One account that answers a limit; the catalog serves the model both
+        // ways (`nvidia/m` served, `m` the provider's own).
+        let limited = counting_upstream(2, 429, r#"{"error":{"message":"rate limited"}}"#);
+        let s = bridge_with_accounts(vec![account_at("nvidia1", "nvidia", limited.url())]);
+        // Client A spells the model the served way and draws the limit, which
+        // benches the (nvidia1, nvidia/m) pair.
+        let a = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(a.status, 429, "the provider's limit is relayed");
+        assert!(s.account_cooling("nvidia1", "nvidia/m"));
+        // Client B spells the SAME model the provider's way. The bench is keyed
+        // on the served id every spelling resolves to, so it covers this one
+        // too: nvidia1 is not eligible, and with no other account the model is
+        // unavailable — not offered to the benched pair a second time.
+        let b = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            b.status, 503,
+            "the provider-id spelling must honour the bench the served-id spelling drew, got {}",
+            b.status
+        );
+    }
+
+    /// R1 at the note/lookup layer: a bench written under one spelling is read
+    /// under the other, and a success under either lifts the one bench.
+    #[test]
+    fn a_bench_is_keyed_on_the_served_id_not_the_clients_spelling() {
+        let s = bridge_with_accounts(vec![
+            account_at("nvidia1", "nvidia", "http://127.0.0.1:1"),
+            account_at("nvidia2", "nvidia", "http://127.0.0.1:2"),
+        ]);
+        // A limit noted under the provider's spelling...
+        s.note_failure("nvidia1", "m");
+        // ...is read under the served spelling: one model, one bench.
+        assert!(s.account_cooling("nvidia1", "nvidia/m"));
+        // The pair scope holds: the account's other models are untouched.
+        assert!(!s.account_cooling("nvidia1", "nvidia/other"));
+        // A success under either spelling lifts the one bench.
+        s.note_success("nvidia1", "nvidia/m");
+        assert!(!s.account_cooling("nvidia1", "m"));
+    }
+
+    /// R2: the fall-through re-checks eligibility under the selection mutex. An
+    /// account benched after the selection sort but before the fall-through must
+    /// be skipped, not walked onto — the claim-time defect in its fall-through
+    /// shape.
+    #[test]
+    fn a_fall_through_skips_an_account_benched_after_selection() {
+        // account1 holds its answer; account2 would serve the model. While
+        // account1 holds, the test benches account2, so the fall-through must
+        // re-check and skip it.
+        let held = held_upstream(429, r#"{"error":{"message":"rate limited"}}"#);
+        let second = counting_upstream(1, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = bridge_with_accounts(vec![
+            account_at("nvidia1", "nvidia", held.url()),
+            account_at("nvidia2", "nvidia", second.url()),
+        ]);
+        let request = post("/v1/chat/completions", &chat_body());
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| s.route(&request));
+            // Wait until account1 has the request and is holding the answer.
+            held.contacted.recv().expect("account1 was contacted");
+            // Bench account2 while account1 holds: the family just stood it
+            // down for this model.
+            s.note_failure("nvidia2", "nvidia/m");
+            // Let account1 answer its 429; the rotation must now fall through.
+            held.release.send(()).expect("release account1");
+            let response = handle.join().expect("the request thread");
+            // With the re-check: account2 is skipped, so account1's own 429 is
+            // the answer. Without it: the rotation walks onto account2, which
+            // serves 200, and the benched account is used anyway.
+            assert_eq!(
+                response.status, 429,
+                "the fall-through must skip the account benched mid-flight, got {}",
+                response.status
+            );
+            // And account2 was never contacted.
+            assert!(
+                second.seen.try_recv().is_err(),
+                "the account benched mid-flight must not be contacted"
+            );
+        });
+    }
+
+    /// R3: a transport failure benches the (account, model) PAIR, never the
+    /// whole account. BRIDGE-CONTRACT.md §4 forbids taking every model on an
+    /// account out of rotation because one endpoint did not answer.
+    #[test]
+    fn a_transport_failure_benches_the_pair_not_the_whole_account() {
+        let live = counting_upstream(2, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        // A port nothing listens on: the connection is refused, a transport
+        // failure.
+        let s = bridge_with_accounts(vec![
+            account_at("dead", "nvidia", "http://127.0.0.1:1"),
+            account_at("live", "nvidia", live.url()),
+        ]);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        let body = String::from_utf8_lossy(&response.body);
+        assert_eq!(
+            response.status, 200,
+            "the live account serves the model: {body}"
+        );
+        // The (dead, nvidia/m) pair that never answered stands down...
+        assert!(s.account_cooling("dead", "nvidia/m"));
+        // ...but the whole account does NOT: every other model on the dead
+        // account is still routable, which is what §4's "never the whole
+        // account" means. Benching `"*"` here would fail this assertion.
+        assert!(
+            !s.account_cooling("dead", "nvidia/other"),
+            "a transport failure must not bench the whole account"
+        );
+        assert!(!s.account_cooling("live", "nvidia/m"));
+    }
+
     /// The usage counters, in `Config::accounts` order: what the rotation is
     /// sorting on, and the number that proves a claim was taken and kept.
     fn usages(server: &Server) -> Vec<u64> {
@@ -3868,6 +5220,350 @@ mod tests {
             !s.account_cooling("nvidia2", "nvidia/m"),
             "every other account still serves the limited model"
         );
+    }
+
+    /// The operator's own payload examples, refused before a provider call
+    /// (rule 16: never burn a provider call the bridge can refuse itself).
+    /// "more images than allowed", "an image over the size cap", "malformed
+    /// base64 or wrong content type", a model without multimodal support, a
+    /// context overflow — each is a documented 400 or 413 on the corpus side
+    /// and a caller-shaped condition, so nothing is benched.
+    #[test]
+    fn a_payload_the_bridge_can_refuse_never_reaches_the_provider() {
+        // An image part to a model that advertises no image modality.
+        let text_only = Loopback::json(r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s = chat_server(&text_only);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#,
+        ));
+        assert_eq!(response.status, 400);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(
+            body.contains("image part(s) but model nvidia/m accepts text"),
+            "the refusal names the constraint: {body}"
+        );
+        assert!(
+            text_only.quiet(),
+            "no provider call is spent on a payload the bridge refuses"
+        );
+
+        // A data: URI that is not base64 of an image media type.
+        let s2 = chat_server(&text_only);
+        let response = s2.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:application/json;base64,e30="}}]}]}"#,
+        ));
+        assert_eq!(response.status, 400);
+        assert!(
+            String::from_utf8_lossy(&response.body).contains("is not an image media type"),
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+
+        // Corrupt base64.
+        let response = s2.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,!!!!"}}]}]}"#,
+        ));
+        assert_eq!(response.status, 400);
+        assert!(
+            String::from_utf8_lossy(&response.body).contains("does not decode"),
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+
+        // A context window the bridge has learned, and a request over it.
+        let wide = Loopback::json(r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let s3 = chat_server(&wide);
+        s3.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 10,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let long = "word ".repeat(400);
+        let response = s3.route(&post(
+            "/v1/chat/completions",
+            &format!(
+                r#"{{"model":"nvidia/m","messages":[{{"role":"user","content":"{long}"}}]}}"#
+            ),
+        ));
+        assert_eq!(response.status, 400);
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("context window"), "{body}");
+        assert!(body.contains("trim the conversation"), "{body}");
+        assert!(wide.quiet(), "an overflowed session costs no provider call");
+    }
+
+    /// A per-account plan cap is applied to the ACCOUNT, not the family:
+    /// Cerebras' Free Trial allows 2 images per request and Developer 10
+    /// (rust/docs/providers/CEREBRAS/status-codes.md), so the caps live on the
+    /// key. A payload one account would refuse is served by the account whose
+    /// plan allows it, and nothing is benched for a caller-shaped condition.
+    #[test]
+    fn a_plan_cap_refusal_rotates_to_the_account_whose_plan_allows_it() {
+        let three_images = r#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#;
+        let strict = Loopback::json(r#"{"choices":[{"message":{"content":"no"}}]}"#);
+        let generous = Loopback::json(r#"{"choices":[{"message":{"content":"yes"}}]}"#);
+        let s = bridge_with_accounts(vec![
+            account_at("strict", "nvidia", strict.url()),
+            account_at("generous", "nvidia", generous.url()),
+        ]);
+        // The served model accepts images: a family whose model does not would
+        // refuse the payload itself (a_model_without_image_support_is_refused).
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string(), "image".to_string()],
+        }]);
+        s.set_payload_policy(
+            "strict",
+            PayloadPolicy {
+                max_images: Some(2),
+                ..Default::default()
+            },
+        );
+        let response = s.route(&post("/v1/chat/completions", three_images));
+        assert_eq!(
+            response.status, 200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            String::from_utf8_lossy(&response.body).contains("yes"),
+            "the account whose plan allows three images serves it"
+        );
+        // The account that would have refused is NOT benched: the condition is
+        // the caller's payload, not the key's health.
+        assert!(
+            !s.account_cooling("strict", "nvidia/m"),
+            "a caller-shaped refusal benches nothing"
+        );
+
+        // And when EVERY account is over its cap, the request is refused with
+        // the cap named — before any provider call.
+        let s2 = bridge_with_accounts(vec![account_at("only", "nvidia", strict.url())]);
+        s2.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string(), "image".to_string()],
+        }]);
+        s2.set_payload_policy(
+            "only",
+            PayloadPolicy {
+                max_images: Some(2),
+                ..Default::default()
+            },
+        );
+        let response = s2.route(&post("/v1/chat/completions", three_images));
+        assert_eq!(response.status, 400);
+        assert!(
+            String::from_utf8_lossy(&response.body).contains("3 image part(s)"),
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(strict.quiet(), "no call is spent on a refused payload");
+    }
+
+    /// The body cap is DATA: the corpus documents Anthropic's Messages API at
+    /// 128 MB (rust/docs/providers/ANTHROPIC/status-codes.md), and the compiled
+    /// 32 MiB mirror refused, with a bridge-owned 413 indistinguishable from
+    /// the provider's or Cloudflare's, requests the provider would have
+    /// served. A request between the two now relays.
+    #[test]
+    fn a_body_over_the_old_constant_but_under_the_providers_cap_relays() {
+        let over_old = 40 << 20;
+        assert!(over_old > http::MAX_REQUEST_BODY);
+        assert!(over_old < http::MAX_PROVIDER_REQUEST_BODY);
+        // At the routing cap, a body the old compiled constant refused is
+        // ACCEPTED: the head is read and the reader waits for the body instead
+        // of answering the bridge's own 413.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            http::read_request_with_cap(&mut stream, http::MAX_PROVIDER_REQUEST_BODY)
+        });
+        let mut client = TcpStream::connect(address).expect("connect");
+        let _ = client.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {over_old}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        // The client closes without the body: the reader fails on the body, NOT
+        // on the cap, which is the whole point — a request the provider would
+        // have served is no longer refused by the bridge.
+        drop(client);
+        let outcome = reader.join().expect("reader");
+        assert!(
+            !matches!(outcome, Err(http::ReadError::TooLarge(_))),
+            "a body under the provider's documented cap is not refused: {outcome:?}"
+        );
+        // And the floor still holds: past the configured cap, the refusal is
+        // immediate and names the number.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let reader = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            http::read_request_with_cap(&mut stream, http::MAX_REQUEST_BODY)
+        });
+        let mut client = TcpStream::connect(address).expect("connect");
+        let _ = client.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                http::MAX_REQUEST_BODY + 1
+            )
+            .as_bytes(),
+        );
+        let refused = reader.join().expect("reader");
+        assert!(
+            matches!(refused, Err(http::ReadError::TooLarge(_))),
+            "a body past the cap is refused before it is read"
+        );
+    }
+
+    /// Every 413 the BRIDGE answers itself is recorded as provenance `bridge`:
+    /// ANTHROPIC/status-codes.md records that "Cloudflare returns the 413
+    /// before the request reaches the API servers", so an operator reading the
+    /// surface must never be told the provider refused a request the tunnel —
+    /// or the bridge's own cap — refused.
+    #[test]
+    fn a_bridge_answered_413_is_recorded_as_the_bridges_own() {
+        let s = Arc::new(server());
+        let config = s.config.clone();
+        s.set_max_request_body(64);
+        let listener = TcpListener::bind((config.bind.as_str(), 0u16)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let bridge = Arc::clone(&s);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            bridge.handle(&mut stream);
+        });
+        let mut client = TcpStream::connect(address).expect("connect");
+        let _ = client.write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer tok\r\nContent-Length: 1024\r\n\r\n",
+        );
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut client, &mut body).expect("read");
+        assert!(body.contains("HTTP/1.1 413"), "{body}");
+        assert!(
+            body.contains("64 byte cap"),
+            "the answer names the number the caller can change: {body}"
+        );
+        let records = s.provider_records();
+        let refusal = records
+            .iter()
+            .find(|record| record.kind == verdict::RecordKind::BridgeRefusal)
+            .expect("the bridge-owned refusal is recorded");
+        assert_eq!(refusal.provenance, verdict::Provenance::Bridge);
+        assert_eq!(refusal.status, 413);
+        assert_eq!(refusal.reason, "request_too_large");
+        drop(client);
+        handle.join().expect("server");
+    }
+
+    /// A hard block outlives the process. The daemon restarts the bridge on
+    /// every config acceptance, and a block that evaporates on restart puts the
+    /// bench→rotate→wall cycle straight back (design §4.4: the persisted form
+    /// is what makes the record survive the restart). The spend-cap-shaped 429
+    /// above is the shape a restart used to lose.
+    #[test]
+    fn a_hard_block_survives_the_restart_that_would_have_lost_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "omega-bridge-blocked-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let capped = Loopback::status(
+            429,
+            r#"{"error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"},"message":"monthly spend limit"}}"#,
+        );
+        let account = Account {
+            id: "an1".to_string(),
+            family: "anthropic".to_string(),
+            base_url: capped.url().to_string(),
+            key: "k1".to_string(),
+            free_suffix: false,
+            api_key_header: String::new(),
+            extra_headers: BTreeMap::new(),
+        };
+        let first = bridge_with(vec![account.clone()], dir.to_string_lossy().to_string());
+        first.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "anthropic/m".to_string(),
+            family: "anthropic".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = first.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"anthropic/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 503);
+        assert!(first.account_cooling("an1", "anthropic/m"));
+        let path = dir.join("omega-blocked.json");
+        assert!(path.exists(), "the block is written to {}", path.display());
+
+        // The restart: a brand new server from the same state directory, with a
+        // HEALTHY upstream. The account is still out of rotation, so the model
+        // is not served by it — the block carried.
+        let restarted = bridge_with(vec![account], dir.to_string_lossy().to_string());
+        restarted.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "anthropic/m".to_string(),
+            family: "anthropic".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        assert!(
+            restarted.account_cooling("an1", "anthropic/m"),
+            "the hard block survives the restart"
+        );
+        let records = restarted.provider_records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].kind, verdict::RecordKind::Blocked);
+        assert_eq!(records[0].reason, "spend_cap_reached");
+        assert!(records[0].action.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

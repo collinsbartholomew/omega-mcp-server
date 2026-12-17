@@ -159,12 +159,6 @@ pub fn decode_settings(settings: &mut Settings, document: &Json) -> Result<(), S
     if let Some(value) = document.get("server") {
         decode_server(&mut settings.server, value)?;
     }
-    if let Some(value) = document.get("database") {
-        decode_database(&mut settings.database, value)?;
-    }
-    if let Some(value) = document.get("storage") {
-        decode_storage(&mut settings.storage, value)?;
-    }
     if let Some(value) = document.get("nvidia") {
         decode_nvidia(&mut settings.nvidia, value)?;
     }
@@ -199,6 +193,12 @@ pub fn decode_settings(settings: &mut Settings, document: &Json) -> Result<(), S
 }
 
 /// Reports whether a top-level key is a section of the Go `Settings` struct.
+///
+/// `database` and `storage` stay listed after the port removed both
+/// sections (this port opens no PostgreSQL and `omega-storage` has zero
+/// dependents): an install's file from before the removal must still load,
+/// so the keys are recognised and then simply ignored, never reported as
+/// unknown fields.
 pub fn known_root_field(key: &str) -> bool {
     matches!(
         key,
@@ -208,6 +208,7 @@ pub fn known_root_field(key: &str) -> bool {
             | "feed"
             | "logging"
             | "server"
+            // Recognised and ignored: the two sections this port removed.
             | "database"
             | "storage"
             | "nvidia"
@@ -937,66 +938,6 @@ fn decode_server(section: &mut Server, value: &Json) -> Result<(), String> {
             set_int(&mut section.port, entries, path, "port")?;
             set_duration(&mut section.read_timeout, get(entries, "read_timeout"))?;
             set_duration(&mut section.write_timeout, get(entries, "write_timeout"))?;
-            Ok(())
-        },
-    )
-}
-
-/// Decodes the `database` section.
-fn decode_database(section: &mut Database, value: &Json) -> Result<(), String> {
-    decode_section(
-        value,
-        &Site {
-            path: "database",
-            go_type: "settings.Database",
-            fields: &[
-                "host",
-                "port",
-                "user",
-                "password",
-                "name",
-                "ssl_mode",
-                "max_conns",
-                "max_idle_conns",
-            ],
-        },
-        |entries, path| {
-            set_string(&mut section.host, entries, path, "host")?;
-            set_int(&mut section.port, entries, path, "port")?;
-            set_string(&mut section.user, entries, path, "user")?;
-            set_string(&mut section.password, entries, path, "password")?;
-            set_string(&mut section.name, entries, path, "name")?;
-            set_string(&mut section.ssl_mode, entries, path, "ssl_mode")?;
-            set_int32(&mut section.max_conns, entries, path, "max_conns")?;
-            set_int32(&mut section.max_idle_conns, entries, path, "max_idle_conns")?;
-            Ok(())
-        },
-    )
-}
-
-/// Decodes the `storage` section.
-fn decode_storage(section: &mut Storage, value: &Json) -> Result<(), String> {
-    decode_section(
-        value,
-        &Site {
-            path: "storage",
-            go_type: "settings.Storage",
-            fields: &[
-                "endpoint",
-                "access_key",
-                "secret_key",
-                "bucket",
-                "region",
-                "use_ssl",
-            ],
-        },
-        |entries, path| {
-            set_string(&mut section.endpoint, entries, path, "endpoint")?;
-            set_string(&mut section.access_key, entries, path, "access_key")?;
-            set_string(&mut section.secret_key, entries, path, "secret_key")?;
-            set_string(&mut section.bucket, entries, path, "bucket")?;
-            set_string(&mut section.region, entries, path, "region")?;
-            set_bool(&mut section.use_ssl, entries, path, "use_ssl")?;
             Ok(())
         },
     )
@@ -1794,4 +1735,43 @@ fn get<'a>(entries: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(key))
         .map(|(_, value)| value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults::defaults;
+    use crate::json;
+
+    /// A settings file that still carries the `database` and `storage`
+    /// sections loads without error: removing a section must not break an
+    /// existing file. The sections are recognised — they stay in
+    /// `known_root_field` — and then ignored, never decoded. The key
+    /// `driver` is the proof of "ignored": it was never a key of either Go
+    /// struct, so a decoder that still walked the section would refuse the
+    /// file with `json: unknown field "driver"`, and the `ssl_mode` the old
+    /// Go tree carried would still be type-checked. Restoring
+    /// `decode_database`/`decode_storage` (and their call sites) fails
+    /// this test.
+    #[test]
+    fn a_file_carrying_the_removed_sections_loads_and_ignores_them() {
+        let document = json::parse(
+            br#"{
+              "database": {"driver": "postgres", "host": "db.example"},
+              "storage": {"secret_key": "s3-secret"}
+            }"#,
+        )
+        .expect("the document must parse");
+
+        let expected = defaults("/home/test");
+        let mut settings = defaults("/home/test");
+        decode_settings(&mut settings, &document)
+            .expect("a file carrying the removed sections must still load");
+
+        // Ignored, not decoded: the tree is exactly the defaults.
+        assert_eq!(settings, expected);
+        // The keys stay recognised, so no loader reports an unknown field.
+        assert!(known_root_field("database"));
+        assert!(known_root_field("storage"));
+    }
 }

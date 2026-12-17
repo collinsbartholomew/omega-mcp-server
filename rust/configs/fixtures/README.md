@@ -66,7 +66,7 @@ provider config file at all, so they stay documented uniqueness cases rather tha
 
 ## The tests that read them
 
-`rust/crates/omega-autosvc/tests/client_config_fixtures.rs` — one module per client, plus a
+`rust/crates/omega-agent-studio/tests/client_config_fixtures.rs` — one module per client, plus a
 cross-checks module that keeps the set honest:
 
 * a valid config still parses after the port's writer has owned the file,
@@ -77,5 +77,5 @@ cross-checks module that keeps the set honest:
   named as the missing piece.
 
 ```sh
-TMPDIR=$PWD/target/tmpx cargo test -p omega-autosvc --offline --test client_config_fixtures
+TMPDIR=$PWD/target/tmpx cargo test -p omega-agent-studio --offline --test client_config_fixtures
 ```

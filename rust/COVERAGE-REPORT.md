@@ -1,4 +1,4 @@
-# Omega Agentic Studio — Rust Port test-coverage report
+# Omega Agent Studio — Rust Port test-coverage report
 
 **Date:** 2026-12-16 11:43 WAT (re-measured; previous snapshot 2026-12-15) · **Workspace:** `/home/omega/@OMEGA/@PROJECTS/@OMEGA-MCP-SERVER/rust`
 **Scope:** all 40 workspace crates under `rust/crates/`.
@@ -26,7 +26,7 @@ compile and named them as blockers. All five are resolved:
 |---|---|---|
 | `omega-production` | arg-count and constant errors | compiles; 50 tests |
 | `omega-updater` | unresolved `crate::http` ×2 | compiles; 52 tests |
-| `omega-autosvc` | inherited from `omega-updater` | compiles; 417 tests |
+| `omega-agent-studio` | inherited from `omega-updater` | compiles; 417 tests |
 | `omega-cmd-release-manifest` | inherited from `omega-updater` | compiles; 8 tests |
 | `omega-providers-adapters` | `serde_json` pinned `default-features = false` with no `std`/`alloc` | compiles; `serde_json`'s default features restored |
 
@@ -45,7 +45,7 @@ out under this toolchain, and no coverage run was performed for this measurement
 
 | crate | Rust tests | Go tests | gap | movement since 2026-12-10 |
 |---|---:|---:|---:|---|
-| omega-autosvc | 417 | 231 | **+186** | was unbuildable; 364 at the 2026-12-15 measurement |
+| omega-agent-studio | 417 | 231 | **+186** | was unbuildable; 364 at the 2026-12-15 measurement |
 | omega-bridge | 169 | 80 | **+89** | was 30, gap −50; 161 at the 2026-12-15 measurement |
 | omega-settings | 83 | 39 | **+44** | was 26, gap −13; 66 at the 2026-12-15 measurement |
 | omega-mcp | 61 | 2 | +59 | was 26 |
@@ -102,7 +102,7 @@ direct dependency of `omega-installer`, not an unconditional one.
 **Not measured:** any test's *result*. Every number above is a count of test functions, not
 evidence they pass. The gate that runs them is `rust/verify-port.sh`, and the per-crate
 counts it prints are the authoritative record. Four crates also carry integration test
-files under `crates/*/tests/` (`omega-autosvc`'s 85-fixture suite among them); those tests
+files under `crates/*/tests/` (`omega-agent-studio`'s 85-fixture suite among them); those tests
 are counted here because the grep covers the whole crate, but a crate's lib-vs-integration
 split is not broken out.
 

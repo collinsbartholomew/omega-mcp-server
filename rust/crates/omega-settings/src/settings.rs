@@ -1,4 +1,4 @@
-//! The whole configuration tree: 18 sections, one JSON file.
+//! The whole configuration tree: 16 sections, one JSON file.
 //!
 //! Ported from `omega/internal/settings/settings.go`. Every section is
 //! written out by `config init`, so a user sees the complete surface with
@@ -24,8 +24,6 @@ pub struct Settings {
     pub feed: Feed,
     pub logging: Logging,
     pub server: Server,
-    pub database: Database,
-    pub storage: Storage,
     pub nvidia: NVIDIA,
     pub mcp: MCP,
     pub job: Job,
@@ -635,12 +633,16 @@ pub struct Family {
     /// conventions a catalog has been probed to use.
     ///
     /// The marker is a settings datum, never a code constant (AGENTS.md
-    /// rule 8 and rule 39: a provider family is a settings entry), so the
-    /// consumer reads the row instead of a table in its own source. The
-    /// value every family that keeps the default carries is
-    /// [`FREE_MARKER_DEFAULT`], which is the spelling `free_suffix` has
-    /// always meant; see `defaults.rs` for the value each shipped family
-    /// carries and the probe evidence behind it.
+    /// rule 8 and rule 39: a provider family is a settings entry). The
+    /// consumer that builds and recognises a free id is the bridge
+    /// catalog's `FREE_MARKERS` table (`omega-bridge/src/catalog.rs`): it
+    /// keeps a per-family row because omega-bridge deliberately imports no
+    /// settings crate, so no binary reads this row today and that table is
+    /// the interim source of truth (`FreeMarker::from_name` there takes a
+    /// settings row unchanged). The value every family that keeps the
+    /// default carries is [`FREE_MARKER_DEFAULT`], which is the spelling
+    /// `free_suffix` has always meant; see `defaults.rs` for the value
+    /// each shipped family carries and the probe evidence behind it.
     pub free_marker: String,
     /// HasPricing means the catalog carries per-model pricing, so free/paid
     /// can be classified from it. Without it (NVIDIA) the whole family is
@@ -763,34 +765,6 @@ pub struct Server {
     pub write_timeout: Duration,
 }
 
-/// Database is the Postgres connection configuration.
-///
-/// Ported from `omega/internal/settings/settings.go` (`Database`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Database {
-    pub host: String,
-    pub port: i64,
-    pub user: String,
-    pub password: String,
-    pub name: String,
-    pub ssl_mode: String,
-    pub max_conns: i64,
-    pub max_idle_conns: i64,
-}
-
-/// Storage is the S3-compatible object storage configuration.
-///
-/// Ported from `omega/internal/settings/settings.go` (`Storage`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Storage {
-    pub endpoint: String,
-    pub access_key: String,
-    pub secret_key: String,
-    pub bucket: String,
-    pub region: String,
-    pub use_ssl: bool,
-}
-
 /// NVIDIA is the NVIDIA NIM provider configuration.
 ///
 /// Ported from `omega/internal/settings/settings.go` (`NVIDIA`).
@@ -870,8 +844,6 @@ impl Settings {
             ("feed".into(), self.feed.to_json()),
             ("logging".into(), self.logging.to_json()),
             ("server".into(), self.server.to_json()),
-            ("database".into(), self.database.to_json()),
-            ("storage".into(), self.storage.to_json()),
             ("nvidia".into(), self.nvidia.to_json()),
             ("mcp".into(), self.mcp.to_json()),
             ("job".into(), self.job.to_json()),
@@ -1527,44 +1499,6 @@ impl SettingsJson for Server {
     }
 }
 
-impl SettingsJson for Database {
-    fn to_json(&self) -> Json {
-        json::object(
-            [
-                str_field("host", &self.host, false),
-                int_field("port", self.port, false),
-                str_field("user", &self.user, false),
-                str_field("password", &self.password, false),
-                str_field("name", &self.name, false),
-                str_field("ssl_mode", &self.ssl_mode, false),
-                int_field("max_conns", self.max_conns, false),
-                int_field("max_idle_conns", self.max_idle_conns, false),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        )
-    }
-}
-
-impl SettingsJson for Storage {
-    fn to_json(&self) -> Json {
-        json::object(
-            [
-                str_field("endpoint", &self.endpoint, false),
-                str_field("access_key", &self.access_key, false),
-                str_field("secret_key", &self.secret_key, false),
-                str_field("bucket", &self.bucket, false),
-                str_field("region", &self.region, false),
-                bool_field("use_ssl", self.use_ssl, false),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        )
-    }
-}
-
 impl SettingsJson for NVIDIA {
     fn to_json(&self) -> Json {
         json::object(
@@ -1614,5 +1548,107 @@ impl SettingsJson for Job {
             .flatten()
             .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults::defaults;
+
+    /// The rendered document — what `config show` prints and what
+    /// `config init` writes — carries the sections the port reads and none
+    /// it does not. `database` and `storage` are gone with the sections
+    /// themselves: a binary that never opens a PostgreSQL, in a port where
+    /// `omega-storage` has zero dependents, must not print a section nobody
+    /// reads (nor the S3 secret key inside it). Restoring either entry in
+    /// `to_json` fails this test.
+    #[test]
+    fn the_rendered_document_has_no_removed_section() {
+        let document = json::marshal_indent(&defaults("/home/test").to_json());
+        for removed in ["\"database\"", "\"storage\""] {
+            assert!(
+                !document.contains(removed),
+                "the rendered document still carries {removed}"
+            );
+        }
+
+        // Every section that remains is still rendered, in the Go
+        // declaration order: the removal took two sections, not the
+        // renderer.
+        let expected = [
+            "autoservices",
+            "media_fix",
+            "providers",
+            "feed",
+            "logging",
+            "server",
+            "nvidia",
+            "mcp",
+            "job",
+            "update",
+            "bridge",
+            "limits",
+            "memory",
+            "clients",
+            "agents",
+            "software",
+        ];
+        let rendered = Settings::default().to_json();
+        let entries = rendered.as_object().expect("the document is an object");
+        let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys, expected,
+            "the rendered sections or their order changed"
+        );
+        for section in expected {
+            assert!(
+                document.contains(&format!("\"{section}\"")),
+                "the rendered document lost the {section} section"
+            );
+        }
+    }
+
+    /// The `free_marker` doc comment must name the consumer that actually
+    /// reads the datum. The only consumer that builds or recognises a free
+    /// id is the bridge catalog's `FREE_MARKERS` table
+    /// (`omega-bridge/src/catalog.rs`), which keeps its own per-family
+    /// rows because omega-bridge deliberately imports no settings crate;
+    /// the old sentence — "the consumer reads the row instead of a table in
+    /// its own source" — described a consumer that does not exist
+    /// (AGENTS.md rule 24: a document claiming a mechanism the code lacks
+    /// is a defect). Restoring that sentence fails this test.
+    #[test]
+    fn the_free_marker_doc_comment_names_the_real_consumer() {
+        let source = include_str!("settings.rs");
+        let field = source
+            .find("pub free_marker: String")
+            .expect("the Family::free_marker field");
+        let mut lines: Vec<&str> = source[..field].lines().collect();
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        let mut doc: Vec<&str> = Vec::new();
+        while let Some(line) = lines.last() {
+            let Some(text) = line.trim_start().strip_prefix("///") else {
+                break;
+            };
+            doc.push(text.trim());
+            lines.pop();
+        }
+        doc.reverse();
+        let comment = doc.join("\n");
+        assert!(
+            comment.contains("omega-bridge/src/catalog.rs"),
+            "the comment must name where the consumer lives: {comment}"
+        );
+        assert!(
+            comment.contains("FREE_MARKERS"),
+            "the comment must name the consumer's table: {comment}"
+        );
+        assert!(
+            !comment.contains("reads the row instead of a table"),
+            "the removed sentence claimed a consumer that reads this row; none does: {comment}"
+        );
     }
 }

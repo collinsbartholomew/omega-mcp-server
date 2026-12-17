@@ -9,10 +9,27 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The largest body the bridge reads off the wire: 32 MiB, mirroring the Go
-/// maxRequestBodyBytes. A larger declared body is refused before a byte of it
-/// is read.
+/// The largest body the bridge reads off the wire when its caller has no
+/// configured cap: 32 MiB, mirroring the Go maxRequestBodyBytes.
+///
+/// This is the FLOOR, not the routing cap. The corpus documents Anthropic's
+/// Messages API at 128 MB per its own documentation
+/// (`rust/docs/providers/ANTHROPIC/status-codes.md`: "Messages API 128 MB,
+/// Token Counting API 128 MB, Batch API 256 MB, Files API 500 MB"), and a
+/// bridge that refuses, with a 413 of its own that is indistinguishable from
+/// the provider's or Cloudflare's, a request the provider would have served is
+/// the defect this split exists to close. The routing cap is DATA —
+/// [`MAX_PROVIDER_REQUEST_BODY`] by default, operator-changeable through
+/// [`crate::Server::set_max_request_body`].
 pub const MAX_REQUEST_BODY: u64 = 32 << 20;
+
+/// The default routing cap: the widest chat-endpoint limit the corpus
+/// documents. Anthropic's Messages API accepts 128 MB per its own doc, and the
+/// chat routes the bridge serves (chat completions, Messages, Responses,
+/// Gemini) are all Messages-shaped endpoints. An operator whose provider
+/// documents a smaller endpoint limit lowers it; a provider that documents a
+/// larger one (the Files API at 500 MB) is not served on these routes.
+pub const MAX_PROVIDER_REQUEST_BODY: u64 = 128 << 20;
 
 /// One request or header line may not exceed this. A request line is short by
 /// construction, and a header value beyond this is a denial-of-service attempt
@@ -35,8 +52,10 @@ pub const HEADER_BUDGET: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub enum ReadError {
     Io(io::Error),
-    /// The declared Content-Length exceeds MAX_REQUEST_BODY.
-    TooLarge,
+    /// The declared Content-Length exceeded the cap the reader was given. It
+    /// carries the cap, because the answer has to name the number the caller
+    /// can actually change (rule 43) rather than a constant it cannot see.
+    TooLarge(u64),
     /// The head is malformed (no method, no blank line, over a line or header
     /// cap, or still arriving after HEADER_BUDGET).
     BadRequest(String),
@@ -46,7 +65,7 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Io(err) => write!(f, "{err}"),
-            ReadError::TooLarge => write!(f, "request body exceeds the 32 MiB cap"),
+            ReadError::TooLarge(cap) => write!(f, "request body exceeds the {} byte cap", cap),
             ReadError::BadRequest(reason) => write!(f, "{reason}"),
         }
     }
@@ -105,9 +124,18 @@ impl Request {
 
 /// read_request reads one request from a connection. Content-Length bodies are
 /// read in full; a chunked body is not accepted (no client the bridge serves
-/// sends one).
+/// sends one). The body cap is the compiled floor, [`MAX_REQUEST_BODY`]; a
+/// caller with a configured cap uses [`read_request_with_cap`].
 pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
-    read_request_with_deadline(stream, Instant::now() + HEADER_BUDGET)
+    read_request_with_cap(stream, MAX_REQUEST_BODY)
+}
+
+/// read_request_with_cap reads one request against the caller's own body cap,
+/// which is what makes the limit DATA: the corpus documents Anthropic's
+/// Messages API at 128 MB and a compiled 32 MiB refuses, with a bridge-owned
+/// 413, requests the provider would have served.
+pub fn read_request_with_cap(stream: &mut TcpStream, cap: u64) -> Result<Request, ReadError> {
+    read_request_with_deadline(stream, Instant::now() + HEADER_BUDGET, cap)
 }
 
 /// read_request_with_deadline reads one request with an explicit head budget,
@@ -116,9 +144,10 @@ pub fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
 pub(crate) fn read_request_with_deadline(
     stream: &mut TcpStream,
     deadline: Instant,
+    cap: u64,
 ) -> Result<Request, ReadError> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    read_request_from(&mut reader, deadline)
+    read_request_from(&mut reader, deadline, cap)
 }
 
 /// read_request_from reads one request off a buffered reader. The reader is a
@@ -128,6 +157,7 @@ pub(crate) fn read_request_with_deadline(
 fn read_request_from<R: BufRead>(
     mut reader: &mut R,
     deadline: Instant,
+    cap: u64,
 ) -> Result<Request, ReadError> {
     let Some(request_line) = read_head_line(&mut reader, deadline)? else {
         return Err(ReadError::Io(io::Error::new(
@@ -171,8 +201,12 @@ fn read_request_from<R: BufRead>(
 
     let mut body = Vec::new();
     if let Some(length) = content_length(&headers) {
-        if length as u64 > MAX_REQUEST_BODY {
-            return Err(ReadError::TooLarge);
+        // The cap is the CALLER'S, which is what makes it data: the corpus
+        // documents Anthropic's Messages API at 128 MB
+        // (rust/docs/providers/ANTHROPIC/status-codes.md) and the compiled
+        // floor is only the fallback for a reader with no configuration.
+        if length as u64 > cap {
+            return Err(ReadError::TooLarge(cap));
         }
         body.resize(length, 0);
         reader.read_exact(&mut body)?;
@@ -214,8 +248,19 @@ pub fn read_request_next(
     idle: Duration,
     stopped: &AtomicBool,
 ) -> Result<Request, ReadError> {
+    read_request_next_with_cap(stream, idle, stopped, MAX_REQUEST_BODY)
+}
+
+/// The same read with the caller's own body cap: the routing cap is data, so
+/// the keep-alive reader takes it too.
+pub fn read_request_next_with_cap(
+    stream: &mut TcpStream,
+    idle: Duration,
+    stopped: &AtomicBool,
+    cap: u64,
+) -> Result<Request, ReadError> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    read_request_next_from(&mut reader, stream, idle, stopped)
+    read_request_next_from(&mut reader, stream, idle, stopped, cap)
 }
 
 /// The idle wait and the read of one request, off a reader the connection
@@ -228,6 +273,7 @@ fn read_request_next_from<R: BufRead>(
     stream: &mut TcpStream,
     idle: Duration,
     stopped: &AtomicBool,
+    cap: u64,
 ) -> Result<Request, ReadError> {
     let poll = idle.min(KEEPALIVE_POLL);
     let _ = stream.set_read_timeout(Some(poll));
@@ -279,7 +325,7 @@ fn read_request_next_from<R: BufRead>(
     // inside the reader for a client that trickles bytes and so never trips a
     // per-read timeout).
     let _ = stream.set_read_timeout(Some(idle.max(KEEPALIVE_POLL)));
-    read_request_from(reader, Instant::now() + HEADER_BUDGET)
+    read_request_from(reader, Instant::now() + HEADER_BUDGET, cap)
 }
 
 /// serve_keep_alive answers requests on one connection for the whole life of
@@ -302,6 +348,33 @@ pub fn serve_keep_alive<Q, E>(
     read_timeout: Duration,
     write_timeout: Duration,
     stopped: &AtomicBool,
+    route: Q,
+    on_read_error: E,
+) -> io::Result<()>
+where
+    Q: FnMut(&Request) -> Response,
+    E: FnMut(&ReadError) -> Option<Response>,
+{
+    serve_keep_alive_with_cap(
+        stream,
+        read_timeout,
+        write_timeout,
+        stopped,
+        MAX_REQUEST_BODY,
+        route,
+        on_read_error,
+    )
+}
+
+/// serve_keep_alive against the caller's own body cap, which is what makes the
+/// 413 the bridge answers a fact it can name (the cap it enforced) rather than a
+/// constant the caller cannot see.
+pub fn serve_keep_alive_with_cap<Q, E>(
+    stream: &mut TcpStream,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    stopped: &AtomicBool,
+    body_cap: u64,
     mut route: Q,
     mut on_read_error: E,
 ) -> io::Result<()>
@@ -316,7 +389,13 @@ where
     // request that had already arrived.
     let mut reader = BufReader::new(stream.try_clone()?);
     while !stopped.load(Ordering::SeqCst) {
-        let request = match read_request_next_from(&mut reader, stream, read_timeout, stopped) {
+        let request = match read_request_next_from(
+            &mut reader,
+            stream,
+            read_timeout,
+            stopped,
+            body_cap,
+        ) {
             Ok(request) => request,
             Err(error) => {
                 if let Some(mut response) = on_read_error(&error) {
@@ -716,7 +795,7 @@ mod tests {
             )
             .expect("send");
         let result = server.join().expect("server");
-        assert!(matches!(result, Err(super::ReadError::TooLarge)));
+        assert!(matches!(result, Err(super::ReadError::TooLarge(_))));
     }
 
     #[test]
@@ -864,6 +943,7 @@ mod tests {
             read_request_with_deadline(
                 &mut stream,
                 Instant::now() + std::time::Duration::from_millis(50),
+                super::MAX_REQUEST_BODY,
             )
         });
         let mut client = TcpStream::connect(address).expect("connect");
@@ -1550,7 +1630,7 @@ mod tests {
                                     &stop,
                                     |request| server.route(request),
                                     |error| match error {
-                                        ReadError::TooLarge => Some(Response::json(
+                                        ReadError::TooLarge(_) => Some(Response::json(
                                             413,
                                             r#"{"error":"request body too large"}"#,
                                         )),

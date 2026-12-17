@@ -33,7 +33,7 @@ members = [
     "crates/omega-mcp",              # internal/mcp
     "crates/omega-feed",             # internal/feed
     "crates/omega-bridge",           # internal/bridge
-    "crates/omega-autosvc",          # internal/autosvc
+    "crates/omega-agent-studio",     # internal/autosvc
     "crates/omega-updater",          # internal/updater
     "crates/omega-installer",        # internal/installer
     "crates/omega-packaging",        # internal/packaging
@@ -52,7 +52,7 @@ members = [
 
 [workspace.package]
 name = "omega-agent-studio"
-description = "Omega Agentic Studio: the agentic routing studio — one local bridge every AI client points at, holding the provider keys on the daemon's side of the fence and rotating them when an account hits its limit"
+description = "Omega Agent Studio: the agentic routing studio — one local bridge every AI client points at, holding the provider keys on the daemon's side of the fence and rotating them when an account hits its limit"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"      # lowest installed toolchain supporting edition 2024

@@ -67,16 +67,42 @@ pub struct RateLimiter {
     clients: Mutex<HashMap<String, TokenBucket>>,
     rate: f64,
     burst: f64,
+    /// How many distinct client addresses are tracked before a new one is shed.
+    max_clients: i64,
 }
 
 impl RateLimiter {
-    /// A limiter that refills `rate` tokens a second and holds `burst` at once.
+    /// A limiter that refills `rate` tokens a second and holds `burst` at once,
+    /// tracking at most [`MAX_CLIENTS`] distinct client addresses.
     pub fn new(rate: i32, burst: i32) -> Self {
+        Self::with_client_cap(rate, burst, MAX_CLIENTS as i64)
+    }
+
+    /// A limiter with the client-address cap the operator configured
+    /// (`settings.feed.max_ips`).
+    ///
+    /// [`new`] hardcodes [`MAX_CLIENTS`], which is the same number the settings
+    /// default carries — so an install that never sets the key behaves exactly
+    /// as before — but an operator who set `feed.max_ips` to a smaller number
+    /// had no way to make the feed honour it. A cap of zero or less means
+    /// "the default", which keeps a hand-edited file from disabling the shed
+    /// entirely and letting the map grow without bound.
+    pub fn with_client_cap(rate: i32, burst: i32, max_clients: i64) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
             rate: f64::from(rate),
             burst: f64::from(burst),
+            max_clients: if max_clients < 1 {
+                MAX_CLIENTS as i64
+            } else {
+                max_clients
+            },
         }
+    }
+
+    /// The client-address cap this limiter sheds at.
+    pub fn client_cap(&self) -> i64 {
+        self.max_clients
     }
 
     /// Answers `429` with a retry hint when the client has no token left.
@@ -93,7 +119,7 @@ impl RateLimiter {
                     .clients
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if clients.len() >= MAX_CLIENTS && !clients.contains_key(&client) {
+                if clients.len() >= limiter.max_clients as usize && !clients.contains_key(&client) {
                     // The map is capped: shedding load beats growing forever.
                     None
                 } else {
@@ -257,4 +283,76 @@ fn client_ip(request: &Request) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that carries the client address the limiter keys on.
+    fn from(address: &str) -> Request {
+        Request {
+            method: "GET".to_string(),
+            path: "/v1/models".to_string(),
+            route: "/v1/models".to_string(),
+            query: Vec::new(),
+            headers: vec![("X-Forwarded-For".to_string(), address.to_string())],
+            body: Vec::new(),
+        }
+    }
+
+    fn answered() -> Handler {
+        Box::new(|_request: &Request| Response::text(200, "ok"))
+    }
+
+    /// `settings.feed.max_ips` is the client-address cap: a limiter built with
+    /// a cap of one sheds the second distinct address with `503`, while both
+    /// addresses are served under the default. Reverting the wiring (the
+    /// hardcoded `MAX_CLIENTS`) fails this test.
+    #[test]
+    fn the_configured_client_cap_sheds_the_address_over_it() {
+        let capped = Arc::new(RateLimiter::with_client_cap(100, 200, 1));
+        let handler = capped.middleware(answered());
+
+        let first = handler(&from("10.0.0.1"));
+        assert_eq!(first.status, 200, "{:?}", first);
+
+        let second = handler(&from("10.0.0.2"));
+        assert_eq!(second.status, 503, "{:?}", second);
+        let body = String::from_utf8_lossy(&second.body);
+        assert!(body.contains("too many clients"), "{}", body);
+
+        // The address already tracked is still served: the cap bounds the map,
+        // it does not shut the feed down.
+        let again = handler(&from("10.0.0.1"));
+        assert_eq!(again.status, 200, "{:?}", again);
+    }
+
+    /// The default constructor keeps the historical cap, so an install that
+    /// never sets `feed.max_ips` behaves exactly as it did.
+    #[test]
+    fn the_default_client_cap_is_the_historical_number() {
+        assert_eq!(RateLimiter::new(100, 200).client_cap(), 10_000);
+        let default = RateLimiter::new(100, 200);
+        let handler = default.middleware(answered());
+        for octet in 1..=50u8 {
+            let address = format!("10.0.0.{octet}");
+            let response = handler(&from(&address));
+            assert_eq!(response.status, 200, "{address}: {:?}", response);
+        }
+    }
+
+    /// A cap of zero or less means "the default" rather than "shed everyone":
+    /// a hand-edited file must not be able to turn the shed off.
+    #[test]
+    fn a_non_positive_client_cap_falls_back_to_the_default() {
+        assert_eq!(RateLimiter::with_client_cap(1, 1, 0).client_cap(), 10_000);
+        assert_eq!(RateLimiter::with_client_cap(1, 1, -5).client_cap(), 10_000);
+        let limiter = RateLimiter::with_client_cap(100, 200, -1);
+        let handler = limiter.middleware(answered());
+        for _ in 0..5 {
+            let response = handler(&from("10.0.0.9"));
+            assert_eq!(response.status, 200, "{:?}", response);
+        }
+    }
 }

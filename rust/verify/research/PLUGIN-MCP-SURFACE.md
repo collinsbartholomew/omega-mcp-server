@@ -11,7 +11,7 @@
    - `rust/configs/software.40.md`, `rust/configs/software.40-sources.md` (the inventories the folders were generated from);
    - `rust/configs/fixtures/` (the vendored schema fixtures);
    - public GitHub via Sourcegraph for clients not on disk (`charmbracelet/crush`, `openai/codex`, `google-gemini/gemini-cli`, `LibreChat-AI/LibreChat`, `janhq/jan`, `chatboxai/chatbox`, `anthropics/claude-code` feed/changelog).
-3. Also read the tool's existing writer surface in Rust: `rust/crates/omega-autosvc/src/clients.rs` (`client_writers()` registry), `rust/crates/omega-settings/src/settings.rs` (per-client target types), `rust/crates/omega-autosvc/src/bridgemcp.rs` (the one MCP instance every client joins).
+3. Also read the tool's existing writer surface in Rust: `rust/crates/omega-autosvc/src/clients.rs` (`client_writers()` registry), `rust/crates/omega-settings/src/settings.rs` (per-client target types), `rust/crates/omega-autosvc/src/bridgemcp.rs` (the one MCP instance every client joins — daemon-hosted per AGENTS.md rule 59; a client-launched fallback serves its own stdio).
 
 **Count note:** `ls rust/docs/software/` shows **42** folders, not 41. The 42nd is `crush/` — the agent runtime this very analysis runs under, which the docs index also lists. This report covers **all 42** so nothing is lost; verdict counts are given both including and excluding Crush.
 

@@ -1627,7 +1627,7 @@ const CANCELLED_BY_OPERATOR: u32 = 1223;
 /// Off Windows there is no elevation token to read and nothing in this crate
 /// asks the question, so the no-op answers false. The Unix form of the same
 /// question - "may I write /usr/local/bin?" - is an euid question and is
-/// answered by the caller (`omega_autosvc::installcmd::is_privileged`), not
+/// answered by the caller (`omega_agent_studio::installcmd::is_privileged`), not
 /// here.
 #[cfg(windows)]
 pub fn is_elevated() -> bool {

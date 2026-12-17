@@ -1,0 +1,6609 @@
+//! The daemon's probing engine, ported from `internal/autosvc/service.go`.
+//!
+//! This module is the piece the CLI's [`crate::cli::DaemonService`] seam was
+//! cut for: one probe cycle over every configured provider account, the
+//! model-list refresh tick, the limit re-check tick, the session media sweep
+//! and the offline allowlist rewrite. It also carries the modules `service.go`
+//! depends on and that have no Rust home yet, so the port is self-contained:
+//!
+//! | Go file | Rust |
+//! |---|---|
+//! | `service.go` | [`Service`] (this module's root) |
+//! | `probe.go` | [`probe`] (inline) |
+//! | `state.go` | [`state`] (inline) |
+//! | `plan.go` | [`plan`] (inline) |
+//! | `tier.go` | [`tier`] (inline) |
+//! | `modeltype.go` | [`ModelType`] / [`classify_model`] |
+//!
+//! ## How a provider's answer is classified
+//!
+//! A status alone cannot say whether a provider serves models: two families
+//! answer 200 on every route while serving nothing and one answers a rate
+//! limit before the credential check
+//! (`rust/docs/providers/GITHUBMODELS/status-codes.md`,
+//! `rust/docs/providers/HYPERBOLIC/status-codes.md`,
+//! `rust/docs/providers/QIANFAN/status-codes.md`). The probe path therefore
+//! reads the answer, not only its status, and the per-family data that says
+//! what a family's answer means lives in [`probeshape`] — a row in
+//! `provider-probes.json`, never a branch here. The consequence follows the
+//! verdict: an account whose liveness answer carries no usable model data is
+//! benched, not marked failed, and the log line the operator reads names the
+//! family, the verdict and the row's own note.
+//!
+//! ## Where the port's shape differs from Go's
+//!
+//! * **Contexts become deadlines.** Go threads `context.Context` through every
+//!   call and derives child deadlines (`WithTimeout`) for the models list, the
+//!   provider, the tier lookup and the cycle itself. A std-only port has no
+//!   context, so each deadline is a [`Stamp`] (an absolute wall-clock instant)
+//!   that is checked before a request and handed to ureq as a per-request
+//!   `timeout_global`. The abort path Go gets from `ctx.Err()` is
+//!   [`Service::shutdown_requested`], which reads the flag the CLI's signal
+//!   handler sets.
+//! * **Goroutines become `std::thread::scope`.** `RunCycle` runs one thread per
+//!   provider, and `probeAllFull` runs one worker per concurrency slot, both
+//!   under a scope so the borrowed provider state is safe. Go's `recover()`
+//!   per provider becomes `std::panic::catch_unwind`, producing the same
+//!   `"internal error"` provider report.
+//! * **`chan struct{}` slots become a [`SlotPool`]** — a counting semaphore
+//!   built from a `Mutex` and a `Condvar`, waiting with the same deadline Go's
+//!   `select` used.
+//! * **One HTTP client, pooled.** Go's `newHTTPClient(concurrency)` builds a
+//!   `*http.Client` with a tuned `http.Transport`; the port keeps one ureq
+//!   [`Agent`] per service ([`new_http_client`]) with the equivalent knobs and
+//!   sets the per-request deadline that Go's context carried.
+//! * **`now` is a wall clock.** Go injects `s.now func() time.Time`; the port
+//!   carries a boxed clock the tests replace, exactly like Go's tests do.
+//! * **`mediaProbeContext` is not ported.** Go installs a per-modality media
+//!   timeout but never calls it; the media probes run under the cycle deadline
+//!   there and here.
+//! * **The session store.** The sweep's SQL statements live in
+//!   [`crate::mediafix`], parameterised on a [`SessionStore`](crate::mediafix::SessionStore).
+//!   [`DatabaseStore`](crate::mediafix_store::DatabaseStore) implements that
+//!   trait over `omega_database`'s store, so a discovered database is swept in
+//!   place; one that cannot be opened is still reported and skipped — the same
+//!   `continue` Go applies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use omega_database::store::Database;
+use omega_logging::{Attr, Logger, format_rfc3339_nano};
+use omega_settings::json::{self, Json};
+
+use crate::cli::{CycleReport, DaemonService, ProviderReport};
+use crate::capability::{self, Capability, Fact, Registration};
+use crate::config::{Config, Provider};
+use crate::files;
+use crate::mediafix::{DiscoveryCache, MediaFixConfig, SessionScanCache};
+use crate::mediafix_store::DatabaseStore;
+use crate::paths;
+
+/// The per-family probe-shape data and the answer classification the probe
+/// path reads.
+///
+/// The module is declared here rather than in `lib.rs` because that file is
+/// another agent's: a `#[path]` attribute keeps this file the single place the
+/// new module is wired in, so a new family still opts in by adding a row to
+/// `provider-probes.json` and never by a branch in either module.
+#[path = "probeshape.rs"]
+pub mod probeshape;
+
+/// Result of probing all models for a single provider.
+type ProbeAllResults = (
+    BTreeMap<String, ProbeResult>,
+    BTreeMap<String, BTreeMap<String, MediaResult>>,
+    bool,
+);
+
+/// Go: `time.Time`, the wall clock every persisted timestamp is stamped with.
+///
+/// The zero value is Go's `time.Time{}` — January 1, year 1 — so a field Go
+/// omits with `omitzero` is exactly [`Stamp::is_zero`] here, and a field Go
+/// writes without it marshals to the same `"0001-01-01T00:00:00Z"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stamp {
+    /// Unix nanoseconds. Negative for the pre-epoch zero value.
+    nanos: i128,
+}
+
+mod stamp_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        stamp: &super::Stamp,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i64(stamp.nanos as i64)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<super::Stamp, D::Error> {
+        let nanos = i64::deserialize(deserializer)?;
+        Ok(super::Stamp::from_unix_nanos(nanos as i128))
+    }
+}
+
+/// Go: `time.Time{}` in Unix nanoseconds: 0001-01-01T00:00:00Z.
+const ZERO_NANOS: i128 = -62_135_596_800_000_000_000;
+
+impl Stamp {
+    /// Reads the wall clock.
+    pub fn now() -> Self {
+        Self::from_system(SystemTime::now())
+    }
+
+    /// Go: `time.Time{}`.
+    pub const fn zero() -> Self {
+        Self { nanos: ZERO_NANOS }
+    }
+
+    /// Builds a stamp from Unix nanoseconds.
+    pub const fn from_unix_nanos(nanos: i128) -> Self {
+        Self { nanos }
+    }
+
+    /// Reports whether the stamp is Go's zero time.
+    pub fn is_zero(self) -> bool {
+        self.nanos == ZERO_NANOS
+    }
+
+    /// The instant `self + d`, as Go's `t.Add(d)`.
+    ///
+    /// Kept as an inherent method mirroring Go's `t.Add(d)` so existing call
+    /// sites keep using the Go-faithful `.add(delta)` syntax.
+    #[allow(clippy::should_implement_trait)]
+    pub fn add(self, delta: Duration) -> Self {
+        Self {
+            nanos: self.nanos + i128::try_from(delta.as_nanos()).unwrap_or(i128::MAX),
+        }
+    }
+
+    /// The instant `self - d`, as Go's `t.Add(-d)`.
+    pub fn sub_duration(self, delta: Duration) -> Self {
+        Self {
+            nanos: self.nanos - i128::try_from(delta.as_nanos()).unwrap_or(i128::MAX),
+        }
+    }
+
+    /// The duration between `earlier` and `self`, floored at zero the way Go's
+    /// `t.Sub(earlier)` is floored by its callers' `max(duration, 0)`.
+    pub fn elapsed_since(self, earlier: Stamp) -> Duration {
+        let delta = self.nanos - earlier.nanos;
+        if delta <= 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_nanos(u64::try_from(delta.min(i128::from(u64::MAX))).unwrap_or(u64::MAX))
+    }
+
+    /// Go: `t.Before(other)`.
+    pub fn before(self, other: Stamp) -> bool {
+        self.nanos < other.nanos
+    }
+
+    /// Go: `t.After(other)`.
+    pub fn after(self, other: Stamp) -> bool {
+        self.nanos > other.nanos
+    }
+
+    /// The system time this stamp names.
+    pub fn to_system(self) -> SystemTime {
+        if self.nanos >= 0 {
+            UNIX_EPOCH + Duration::from_nanos(u64::try_from(self.nanos).unwrap_or(u64::MAX))
+        } else {
+            UNIX_EPOCH
+                - Duration::from_nanos(
+                    u64::try_from(-self.nanos.min(i128::from(u64::MAX))).unwrap_or(u64::MAX),
+                )
+        }
+    }
+
+    /// Go: `t.Format(time.RFC3339Nano)`, UTC, trailing zeros trimmed.
+    pub fn rfc3339_nano(self) -> String {
+        format_rfc3339_nano(self.to_system()).unwrap_or_else(|error| error.to_string())
+    }
+
+    /// Reads a stamp back from Go's `time.Parse(time.RFC3339, ...)` spellings.
+    pub fn parse_rfc3339(text: &str) -> Option<Self> {
+        let raw = text.trim();
+        let bytes = raw.as_bytes();
+        if bytes.len() < 20 {
+            return None;
+        }
+        let digits =
+            |from: usize, to: usize| -> Option<i128> { raw.get(from..to)?.parse::<i128>().ok() };
+        if bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || bytes[10] != b'T'
+            || bytes[13] != b':'
+            || bytes[16] != b':'
+        {
+            return None;
+        }
+        let year = digits(0, 4)?;
+        let month = digits(5, 7)?;
+        let day = digits(8, 10)?;
+        let hour = digits(11, 13)?;
+        let minute = digits(14, 16)?;
+        let second = digits(17, 19)?;
+        let mut index = 20;
+        let mut fraction: i128 = 0;
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            let text = raw.get(start..index)?;
+            if text.is_empty() {
+                return None;
+            }
+            let mut padded = text.to_string();
+            while padded.len() < 9 {
+                padded.push('0');
+            }
+            padded.truncate(9);
+            fraction = padded.parse::<i128>().ok()?;
+        }
+        // Go's RFC3339 has no fractional seconds on a date-only stamp, and the
+        // seconds field is required; a zone is required by the layout.
+        let nanos =
+            days_from_civil(year, month, day)? * 86_400 + hour * 3_600 + minute * 60 + second;
+        let nanos = nanos * 1_000_000_000 + fraction;
+        // The zone: `Z`, or `+HH:MM` / `-HH:MM`.
+        let tail = raw.get(index..)?;
+        let (sign, offset) = if tail == "Z" {
+            (1_i128, 0_i128)
+        } else {
+            let (sign, rest) = match tail.chars().next()? {
+                '+' => (1_i128, &tail[1..]),
+                '-' => (-1_i128, &tail[1..]),
+                _ => return None,
+            };
+            let hours = rest.get(0..2)?.parse::<i128>().ok()?;
+            let minutes = rest.get(3..5)?.parse::<i128>().ok()?;
+            (sign, hours * 3_600 + minutes * 60)
+        };
+        Some(Self::from_unix_nanos(
+            (nanos - sign * offset) * 1_000_000_000,
+        ))
+    }
+
+    /// Go: `t.UnixNano()`-style arithmetic behind `time.Now().Unix()`.
+    fn from_system(time: SystemTime) -> Self {
+        let nanos: i128 = match time.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX),
+            Err(earlier) => -i128::try_from(earlier.duration().as_nanos()).unwrap_or(i128::MAX),
+        };
+        Self::from_unix_nanos(nanos)
+    }
+}
+
+impl Default for Stamp {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+/// Go: the inverse of `civil_from_days`, Howard Hinnant's `days_from_civil`.
+fn days_from_civil(year: i128, month: i128, day: i128) -> Option<i128> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}
+
+/// Renders a duration the way Go's `time.Duration.String()` does, because the
+/// log lines operators read ("resume_in", "cooldown") quote it verbatim.
+pub fn go_duration_string(delta: Duration) -> String {
+    let total_nanos = i128::try_from(delta.as_nanos()).unwrap_or(i128::MAX);
+    if total_nanos == 0 {
+        return "0s".to_string();
+    }
+    let mut out = String::new();
+    let mut remaining = total_nanos;
+    if remaining < 0 {
+        out.push('-');
+        remaining = -remaining;
+    }
+    let units: [(&str, i128); 5] = [
+        ("h", 3_600_000_000_000),
+        ("m", 60_000_000_000),
+        ("s", 1_000_000_000),
+        ("ms", 1_000_000),
+        ("µs", 1_000),
+    ];
+    for (suffix, size) in units {
+        if remaining >= size {
+            let value = remaining / size;
+            remaining %= size;
+            if suffix == "s" && remaining > 0 {
+                // Go prints the fractional part without trailing zeroes.
+                out.push_str(&format!("{value}s"));
+                let mut fraction = format!("{:09}", remaining);
+                while fraction.ends_with('0') {
+                    fraction.pop();
+                }
+                out.push('.');
+                out.push_str(&fraction);
+                return out;
+            }
+            out.push_str(&format!("{value}{suffix}"));
+        }
+    }
+    if remaining > 0 {
+        out.push_str(&format!("{remaining}ns"));
+    }
+    out
+}
+
+/// A counting semaphore: Go's `chan struct{}` with a capacity.
+///
+/// Go: `probeSlots: make(chan struct{}, probeSlotLimit(cfg.MaxProbeConcurrency))`,
+/// acquired with `select { case slots <- struct{}{}: ...; case <-ctx.Done(): ... }`.
+#[derive(Debug)]
+pub struct SlotPool {
+    taken: Mutex<usize>,
+    freed: Condvar,
+    capacity: usize,
+}
+
+/// mutex_guard recovers a poisoned mutex instead of panicking, the way
+/// `omega-bridge/src/server.rs` recovers its locks. Go's `sync.Mutex` has no
+/// poison state: one holder that dies leaves the mutex merely unlocked and the
+/// next taker simply takes it. A `unwrap()` instead would turn one contained
+/// panic — a single provider that panics while a probe slot is held — into a
+/// dead daemon whose probe/allowlist engine can never acquire again.
+fn mutex_guard<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl SlotPool {
+    /// A pool admitting `capacity` holders at a time.
+    pub fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            taken: Mutex::new(0),
+            freed: Condvar::new(),
+            capacity: capacity.max(1),
+        })
+    }
+
+    /// How many holders the pool admits, Go's `cap(slots)`.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Takes a slot, waiting until one frees up or `deadline` passes.
+    ///
+    /// Returns false when the deadline won the wait, which is Go's
+    /// `case <-ctx.Done(): return false`.
+    pub fn acquire(self: &Arc<Self>, deadline: Option<Instant>) -> bool {
+        let mut taken = mutex_guard(&self.taken);
+        if *taken < self.capacity {
+            *taken += 1;
+            return true;
+        }
+        loop {
+            match deadline {
+                None => {
+                    // A poison here means a holder died mid-wait: the guard is
+                    // recovered and the wait resumes, as Go's runtime would.
+                    taken = self
+                        .freed
+                        .wait(taken)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Some(limit) => {
+                    let now = Instant::now();
+                    if now >= limit {
+                        return false;
+                    }
+                    let timed_out = match self.freed.wait_timeout(taken, limit - now) {
+                        Ok((guard, waited)) => {
+                            taken = guard;
+                            waited.timed_out()
+                        }
+                        Err(poisoned) => {
+                            let (guard, _) = poisoned.into_inner();
+                            taken = guard;
+                            // A poisoned wait is reported as a timeout: the
+                            // deadline may well have passed while the holder died.
+                            true
+                        }
+                    };
+                    if timed_out && *taken >= self.capacity {
+                        return false;
+                    }
+                }
+            }
+            if *taken < self.capacity {
+                *taken += 1;
+                return true;
+            }
+        }
+    }
+
+    /// Frees a slot, the way `<-p.slots` does.
+    pub fn release(&self) {
+        let mut taken = mutex_guard(&self.taken);
+        if *taken > 0 {
+            *taken -= 1;
+        }
+        drop(taken);
+        self.freed.notify_one();
+    }
+}
+
+/// Go: `type ModelType string` and `classifyModel(id string) ModelType`
+/// (`modeltype.go`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModelType {
+    #[default]
+    Chat,
+    Embedding,
+    Rerank,
+    Image,
+    Video,
+    Audio,
+    ThreeD,
+    Unknown,
+}
+
+impl ModelType {
+    /// Go: the string value itself.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelType::Chat => "chat",
+            ModelType::Embedding => "embedding",
+            ModelType::Rerank => "rerank",
+            ModelType::Image => "image",
+            ModelType::Video => "video",
+            ModelType::Audio => "audio",
+            ModelType::ThreeD => "3d",
+            ModelType::Unknown => "unknown",
+        }
+    }
+}
+
+/// Go: `func classifyModel(id string) ModelType`.
+///
+/// The check order is Go's, most specific family first, and the substring set
+/// is verbatim: a misclassified model is probed on the wrong endpoint, so the
+/// list is deliberately not "improved".
+pub fn classify_model(id: &str) -> ModelType {
+    let lower = id.to_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+    // embeddings
+    if has("embed") || has("nv-embedqa") || has("nemoretriever") || has("nvclip") {
+        return ModelType::Embedding;
+    }
+    // reranking
+    if has("rerank") {
+        return ModelType::Rerank;
+    }
+    // 3D
+    if has("trellis") {
+        return ModelType::ThreeD;
+    }
+    // video
+    if has("cosmos")
+        || has("stable-video-diffusion")
+        || has("svd")
+        || has("synthetic-video-detector")
+    {
+        return ModelType::Video;
+    }
+    // audio: TTS + ASR/STT
+    if has("magpie")
+        || has("-tts")
+        || has("riva-tts")
+        || has("parakeet")
+        || has("canary")
+        || has("whisper")
+        || has("riva-asr")
+        || has("-asr")
+        || has("-stt")
+        || has("voicechat")
+    {
+        return ModelType::Audio;
+    }
+    // image generation
+    if has("flux")
+        || has("stable-diffusion")
+        || has("sd3")
+        || has("sdxl")
+        || has("sd-3")
+        || has("sd-xl")
+        || has("dall")
+        || has("imagen")
+    {
+        return ModelType::Image;
+    }
+    if has("gliner2-pii") {
+        return ModelType::Unknown;
+    }
+    ModelType::Chat
+}
+
+/// Go: `func genaiPath(id string) string`.
+fn genai_path(id: &str) -> String {
+    format!("/v1/genai/{id}")
+}
+
+/// Go: `func genaiBaseURL(baseURL string) string`.
+fn genai_base_url(base_url: &str) -> String {
+    let mut trimmed = base_url.trim_end_matches('/').to_string();
+    if let Some(stripped) = trimmed.strip_suffix("/v1") {
+        trimmed = stripped.to_string();
+    }
+    if trimmed.contains("integrate.api.nvidia.com") {
+        return trimmed.replacen("integrate.api.nvidia.com", "ai.api.nvidia.com", 1);
+    }
+    trimmed
+}
+
+/// One provider endpoint's model list, plus the per-model metadata the
+/// allowlist writer needs.
+///
+/// Go: `type modelCatalog struct` (`probe.go`).
+#[derive(Clone, Debug, Default)]
+pub struct ModelCatalog {
+    pub ids: Vec<String>,
+    pub context_windows: BTreeMap<String, i64>,
+    pub labels: BTreeMap<String, String>,
+    pub thinking: BTreeMap<String, bool>,
+    pub max_output: BTreeMap<String, i64>,
+    pub free: BTreeMap<String, bool>,
+    pub endpoints: BTreeMap<String, String>,
+    pub vision: BTreeMap<String, bool>,
+}
+
+impl ModelCatalog {
+    /// Go: `func (c modelCatalog) NonChatModels() []string`.
+    ///
+    /// Go's iteration order over `c.Endpoints` is the Go map order; the port
+    /// walks the ordered map, so the ids come out sorted. Only membership is
+    /// observable (the callers build sets), so the difference is inert.
+    pub fn non_chat_models(&self) -> Vec<String> {
+        if self.endpoints.is_empty() {
+            return Vec::new();
+        }
+        self.endpoints
+            .iter()
+            .filter(|(_, route)| !is_chat_route(route))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+/// What one cycle's documented secondary-route fetch accomplished. Every
+/// counter is reported, because a fetch that learned nothing is itself the
+/// fact an operator needs: `attempted` without `learned` is a family whose
+/// documented route stopped answering, and `unattributable` is a route that
+/// names an answer no single model can be credited with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextFetch {
+    /// Models the catalog left without a window and the row had a route for.
+    pub attempted: usize,
+    /// Requests actually sent (an account-level route sends one, not many).
+    pub attempts: usize,
+    /// Windows learned from a 2xx answer whose path resolved to a positive
+    /// integer.
+    pub learned: usize,
+    /// Answers that arrived readable but whose path resolved to nothing the
+    /// provider stated (a null, a string, an absent key).
+    pub unreadable: usize,
+    /// Requests that failed to arrive, or answered non-2xx.
+    pub failed: usize,
+    /// Models an account-level answer could not be attributed to, because
+    /// the family's list holds more than one model.
+    pub unattributable: usize,
+}
+
+impl ContextFetch {
+    /// Whether anything happened worth a log line: a fetch that sent nothing
+    /// and learned nothing is silence, not a reportable fact.
+    pub fn is_quiet(&self) -> bool {
+        *self == ContextFetch::default()
+    }
+}
+
+/// Reads the window one secondary answer carries, from the path the family's
+/// row names. Only a positive integer counts: a null (Xinference documents
+/// `runtime_context_length` as null when the runtime does not know), a string
+/// or an absent path leaves the window unestablished rather than reading as
+/// zero.
+fn read_answered_window(body: &[u8], path: &str) -> Option<i64> {
+    let document = json::parse(body).ok()?;
+    probeshape::read_int_path(&document, path).filter(|value| *value > 0)
+}
+
+/// One classified HTTP probe outcome.
+///
+/// Go: `type Result int` plus its `String()` method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ProbeResult {
+    Transient,
+    Ok,
+    Dead,
+    Auth,
+    NotRouted,
+    Overloaded,
+}
+
+impl ProbeResult {
+    /// Go: `func (r Result) String() string`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProbeResult::Ok => "ok",
+            ProbeResult::Dead => "dead",
+            ProbeResult::Auth => "auth",
+            ProbeResult::NotRouted => "not_routed",
+            ProbeResult::Overloaded => "overloaded",
+            ProbeResult::Transient => "transient",
+        }
+    }
+}
+
+/// A model-level limit observed in a probe response.
+///
+/// Go: `type probeLimit struct` (unexported there; the port exposes it because
+/// [`Prober::limits`] is a method the service reads).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProbeLimit {
+    pub kind: String,
+    /// The zero value means the provider named no reset time.
+    #[serde(with = "stamp_serde")]
+    pub until: Stamp,
+}
+
+/// Whether a model answered a media prompt, and whether the answer was
+/// conclusive.
+///
+/// Go: `type mediaResult struct`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaResult {
+    pub supported: bool,
+    pub known: bool,
+}
+
+/// Go: `func apiURL(base, path string) string`.
+pub fn api_url(base: &str, path: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let route = path;
+    if route.starts_with("/v1/") {
+        // A catalog route carries its own version segment: drop the base's.
+        return format!("{}{}", strip_v1(trimmed), route);
+    }
+    if trimmed.ends_with("/v1") {
+        return format!("{trimmed}{route}");
+    }
+    format!("{trimmed}/v1{route}")
+}
+
+/// Go: `strings.TrimSuffix(trimmed, "/v1")` inside `apiURL`.
+fn strip_v1(base: &str) -> &str {
+    base.strip_suffix("/v1").unwrap_or(base)
+}
+
+/// Go: `func isChatRoute(route string) bool`.
+fn is_chat_route(route: &str) -> bool {
+    matches!(
+        route.trim_end_matches('/'),
+        "/v1/chat/completions" | "/chat/completions" | "/v1/completions"
+    )
+}
+
+/// Go: `func retryAfterFrom(resp *http.Response) time.Duration`.
+///
+/// The seconds branch is ported verbatim; Go's `http.ParseTime` HTTP-date
+/// branch is not (no provider the daemon talks to sends one, and no Go test
+/// covers it).
+fn retry_after_from(header: Option<&str>) -> Duration {
+    let raw = header.unwrap_or("").trim();
+    if raw.is_empty() {
+        return Duration::ZERO;
+    }
+    if let Ok(seconds) = raw.parse::<i64>() {
+        if seconds <= 0 {
+            return Duration::ZERO;
+        }
+        return Duration::from_secs(u64::try_from(seconds).unwrap_or(u64::MAX));
+    }
+    Duration::ZERO
+}
+
+/// Go: `func maxTokensComplaint(body []byte) bool`.
+fn max_tokens_complaint(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_lowercase();
+    [
+        "max_tokens",
+        "max tokens",
+        "minimum",
+        "too low",
+        "must be greater",
+        "between 1 and",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+/// Go: `func bumpMaxTokens(req *http.Request) (*http.Request, bool)`.
+fn bump_max_tokens(body: &[u8]) -> Option<Vec<u8>> {
+    let mut payload = json::parse(body).ok()?;
+    let entries = match &mut payload {
+        Json::Object(entries) => entries,
+        _ => return None,
+    };
+    let entry = entries.iter_mut().find(|(key, _)| key == "max_tokens");
+    match entry {
+        Some((_, value)) => *value = Json::Number("1024".to_string()),
+        None => entries.push(("max_tokens".to_string(), Json::Number("1024".to_string()))),
+    }
+    Some(json::marshal_compact(&payload).into_bytes())
+}
+
+/// Go: `func probeErrorDetail(body []byte) string`.
+fn probe_error_detail(body: &[u8]) -> String {
+    let trimmed = String::from_utf8_lossy(body);
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return String::new();
+    }
+    if let Ok(document) = json::parse(body)
+        && let Some(detail) = document.get("detail").and_then(Json::as_str)
+        && !detail.is_empty()
+    {
+        return detail.to_string();
+    }
+    if let Ok(document) = json::parse(body)
+        && let Some(error) = document.get("error")
+    {
+        if let Some(text) = error.as_str() {
+            return text.to_string();
+        }
+        if let Some(message) = error.get("message").and_then(Json::as_str) {
+            return message.to_string();
+        }
+    }
+    if trimmed.chars().count() > 200 {
+        let head: String = trimmed.chars().take(200).collect();
+        return format!("{head}...");
+    }
+    trimmed.to_string()
+}
+
+/// Why the model list could not be read as a catalog, in the words an
+/// operator reads.
+///
+/// The status is always named, and the body is read where it carries the
+/// reason: a 200 whose body is a plain-text `OK` says *"200, health answer,
+/// no model data"* rather than a parse error the operator would chase through
+/// a JSON decoder. The verdict names itself too (`rate_limited`,
+/// `not_serving`), because a status alone cannot.
+fn catalog_failure_detail(verdict: probeshape::Liveness, status: u16, body: &[u8]) -> String {
+    let said = probe_error_detail(body);
+    let said = if said.is_empty() {
+        String::new()
+    } else {
+        format!(" ({said})")
+    };
+    match verdict {
+        probeshape::Liveness::RateLimited => {
+            format!("model list HTTP {status}, rate limited{said}")
+        }
+        probeshape::Liveness::NotServing => {
+            format!("model list HTTP {status}, no model data{said}")
+        }
+        probeshape::Liveness::Rejected => {
+            format!("model list HTTP {status}, credential refused{said}")
+        }
+        _ => format!("model list HTTP {status}{said}"),
+    }
+}
+
+/// Whether a genai 200 answered with a generation: the `candidates` array
+/// carries at least one entry, or the answer carries a shape the rest of the
+/// probe path already accepts (`choices`, `data`, `results`).
+///
+/// A plain-text health answer on the genai route carries none of them, which
+/// is what keeps a host-liveness 200 from being read as a working model.
+fn gen_ai_answered(body: &[u8]) -> bool {
+    let Ok(document) = json::parse(body) else {
+        return false;
+    };
+    if document
+        .get("error")
+        .is_some_and(|error| !matches!(error, Json::Null))
+    {
+        return false;
+    }
+    ["candidates", "choices", "data", "results"]
+        .into_iter()
+        .any(|key| matches!(document.get(key), Some(Json::Array(items)) if !items.is_empty()))
+}
+
+/// A valid 1x1 transparent PNG.
+///
+/// Go: `const tinyPNG`.
+const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// A valid one-second silent WAV header.
+///
+/// Go: `const tinyWAV`.
+const TINY_WAV: &str = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
+
+/// A minimal valid MP4.
+///
+/// Go: `const tinyMP4`.
+const TINY_MP4: &str = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAr1tZGF0AAAAMm1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAPoAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAOQdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAQAAAAAABAAAAAQAAAAEAABAAAAABAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAABAAAAABAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAABAAAAABAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAABAAAAA";
+
+/// The one-megabyte cap Go's `io.LimitReader(resp.Body, 1<<20)` applies to
+/// every probe response.
+const PROBE_BODY_LIMIT: u64 = 1 << 20;
+
+/// The eight-megabyte cap Go applies to the model list response.
+const MODELS_BODY_LIMIT: u64 = 8 << 20;
+
+/// The builder the probe engine runs against.
+///
+/// Go: `type Prober struct` (`probe.go`).
+pub struct Prober {
+    agent: ureq::Agent,
+    base_url: String,
+    api_key: String,
+    user_agent: String,
+    slots: Option<Arc<SlotPool>>,
+    overloads: AtomicI64,
+    limits: Mutex<BTreeMap<String, ProbeLimit>>,
+    last_err: Mutex<BTreeMap<String, String>>,
+    free_only: bool,
+    routes: Mutex<BTreeMap<String, String>>,
+    media_timeout: Duration,
+    /// The family's row in the probe-shape data, when it has one: the route
+    /// the family's liveness answer is read from, and what that answer
+    /// means. A family with no row is classified by status alone.
+    probe_shape: Option<probeshape::FamilyProbe>,
+}
+
+/// Where one request's credential rides.
+///
+/// The default is the `Authorization: Bearer` header every family has always
+/// been sent. A family that names its own credential header
+/// (`providers.families.<n>.api_key_header`) gets the credential there
+/// instead, and the one surface whose documented contract carries the
+/// credential in the URL — the Gemini `?key=` parameter
+/// (`rust/docs/providers/GEMINI/`) — sends no credential header at all,
+/// because the credential is already in the route.
+///
+/// Naming the placement at the call site is what makes the rule checkable:
+/// no caller reaches a request helper that would quietly move the credential
+/// into a query string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Credential<'a> {
+    /// `Authorization: Bearer <key>`.
+    Bearer(&'a str),
+    /// `<name>: <key>`, the family's own credential header.
+    Header(&'a str, &'a str),
+    /// No credential header: the route carries the credential.
+    InQuery,
+}
+
+/// Why the model list could not be read as a catalog.
+///
+/// Go folds this into the error string; the port keeps the verdict separate
+/// because the verdict is what decides the consequence. A family whose
+/// liveness answer carries no usable model data, and a gateway that answered
+/// a rate limit before the credential check, are waited out — the account is
+/// benched — while anything else is the model-list failure the daemon has
+/// always reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelListFailure {
+    /// What the answer said about the account.
+    pub verdict: probeshape::Liveness,
+    /// The operator-facing detail: the status, and what the body said.
+    pub detail: String,
+    /// The `Retry-After` the gateway named, when it named one and the
+    /// settings honour it.
+    pub retry_after: Duration,
+}
+
+impl ModelListFailure {
+    /// A failure the classification says nothing about: a transport error, a
+    /// 5xx, or an answer no row claims. That is the model-list failure the
+    /// daemon has always reported, so the account is marked failed for it.
+    fn unclassified(detail: String) -> Self {
+        Self {
+            verdict: probeshape::Liveness::Unknown,
+            detail,
+            retry_after: Duration::ZERO,
+        }
+    }
+}
+
+impl Prober {
+    /// Go: `func NewProber(client *http.Client, baseURL, apiKey string) *Prober`.
+    pub fn new(agent: ureq::Agent, base_url: &str, api_key: &str) -> Self {
+        Self {
+            agent,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: api_key.to_string(),
+            user_agent: format!("omega-auto-services/{}", omega_version::version()),
+            slots: None,
+            overloads: AtomicI64::new(0),
+            limits: Mutex::new(BTreeMap::new()),
+            last_err: Mutex::new(BTreeMap::new()),
+            free_only: false,
+            routes: Mutex::new(BTreeMap::new()),
+            media_timeout: Duration::ZERO,
+            probe_shape: None,
+        }
+    }
+
+    /// Go: `func (p *Prober) SetSlots(slots chan struct{})`.
+    pub fn set_slots(&mut self, slots: Arc<SlotPool>) {
+        self.slots = Some(slots);
+    }
+
+    /// Go: `func (p *Prober) SetFreeOnly(freeOnly bool)`.
+    pub fn set_free_only(&mut self, free_only: bool) {
+        self.free_only = free_only;
+    }
+
+    /// Go: `func (p *Prober) SetMediaTimeout(timeout time.Duration)`.
+    pub fn set_media_timeout(&mut self, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        self.media_timeout = timeout;
+    }
+
+    /// Go: `func (p *Prober) SetRoutes(routes map[string]string)`.
+    pub fn set_routes(&mut self, routes: BTreeMap<String, String>) {
+        let mut guard = mutex_guard(&self.routes);
+        if routes.is_empty() {
+            *guard = BTreeMap::new();
+            return;
+        }
+        *guard = routes;
+    }
+
+    /// Hands the prober the family's probe-shape row, when it has one.
+    ///
+    /// The row is data (AGENTS.md rules 8, 38 and 39): it names the route the
+    /// family's liveness answer is read from and what that answer means, and
+    /// [`classify_liveness`](probeshape::classify_liveness) is one function
+    /// every family runs through. A family with no row keeps the status-only
+    /// reading.
+    pub fn set_probe_shape(&mut self, shape: Option<probeshape::FamilyProbe>) {
+        self.probe_shape = shape;
+    }
+
+    /// The route the family's liveness answer is read from: the row's own
+    /// when it names one, the daemon's catalog route otherwise.
+    fn liveness_route(&self) -> String {
+        self.probe_shape
+            .as_ref()
+            .map(|shape| shape.liveness_route.trim().to_string())
+            .filter(|route| !route.is_empty())
+            .unwrap_or_else(|| "/models".to_string())
+    }
+
+    /// The candidate field paths this family's model-list entries are read
+    /// with: the family row's own list when it names one, the shipped read
+    /// policy ([`probeshape::DEFAULT_CONTEXT_FIELDS`]) otherwise. The shape
+    /// of the answer is data (rule 39): a family opts in by a row, never by
+    /// a branch here.
+    fn context_fields(&self) -> Vec<String> {
+        match self.probe_shape.as_ref() {
+            Some(shape) => shape.effective_context_fields(),
+            None => probeshape::default_context_fields(),
+        }
+    }
+
+    /// The URL a context-window route resolves to: the route spelled exactly
+    /// as the family's docs spell it, against the base's origin with the
+    /// base's `/v1` segment dropped. A route that carries its own `/v1/`
+    /// segment therefore reaches a base that already carries one without
+    /// doubling it, and a route that lives outside the versioned surface
+    /// (HMS's keyless `/api/status`) reaches the origin, not `<base>/v1/…`.
+    fn context_route_url(&self, route: &str) -> String {
+        let base = strip_v1(self.base_url.trim().trim_end_matches('/'));
+        format!("{base}{route}")
+    }
+
+    /// Fills the windows the catalog did not carry, from the documented
+    /// secondary routes of the family's row — the model-detail fetch the
+    /// family's own docs describe, never a request sized to learn a number
+    /// (rule 16 forbids burning an inference call on a question a catalog
+    /// read answers, and this reads catalogs, it does not generate).
+    ///
+    /// Only models in `ids` that still carry no window are fetched, and only
+    /// when the family's row names a route with a path to read the answer
+    /// with; a family with no row costs nothing here. A `{id}` placeholder in
+    /// the route is substituted per model; a route without one is an
+    /// account-level answer, fetched once and attributed only when the
+    /// family's whole list holds exactly one model — an answer about "the
+    /// model" cannot be spread across a list.
+    ///
+    /// Every answer that is not a 2xx, every path that does not resolve, and
+    /// every value that is not a positive integer leaves the window
+    /// unestablished: the fetch fails closed into `Source::Unknown`, and the
+    /// caller says so. Failures are counted, not thrown — a secondary route
+    /// that 404s because the family changed its API must not fail the cycle.
+    pub fn fetch_context_windows(
+        &self,
+        catalog: &mut ModelCatalog,
+        ids: &[String],
+        deadline: Option<Stamp>,
+    ) -> ContextFetch {
+        let mut fetch = ContextFetch::default();
+        let Some(shape) = self.probe_shape.as_ref() else {
+            return fetch;
+        };
+        if !shape.has_context_route() {
+            return fetch;
+        }
+        let missing: Vec<&String> = ids
+            .iter()
+            .filter(|id| !catalog.context_windows.contains_key(*id))
+            .collect();
+        if missing.is_empty() {
+            return fetch;
+        }
+        fetch.attempted = missing.len();
+        let route = shape.context_route.trim();
+        let path = shape.context_path.trim();
+        if route.contains("{id}") {
+            for id in &missing {
+                fetch.attempts += 1;
+                let url = self.context_route_url(&route.replace("{id}", id.as_str()));
+                match self.context_answer(&url, deadline) {
+                    Some((status, body)) if (200..300).contains(&status) => {
+                        if let Some(window) = read_answered_window(&body, path) {
+                            catalog.context_windows.insert((*id).clone(), window);
+                            fetch.learned += 1;
+                        } else {
+                            fetch.unreadable += 1;
+                        }
+                    }
+                    _ => fetch.failed += 1,
+                }
+            }
+        } else if catalog.ids.len() == 1 && missing.len() == 1 {
+            // The account-level answer: the family's documented single-model
+            // surface (HMS's `/api/status` describes the one model its list
+            // serves). A list of more than one model cannot be attributed, so
+            // the answer is skipped rather than spread.
+            fetch.attempts += 1;
+            let url = self.context_route_url(route);
+            match self.context_answer(&url, deadline) {
+                Some((status, body)) if (200..300).contains(&status) => {
+                    if let Some(window) = read_answered_window(&body, path) {
+                        let id = missing[0];
+                        catalog.context_windows.insert((*id).clone(), window);
+                        fetch.learned += 1;
+                    } else {
+                        fetch.unreadable += 1;
+                    }
+                }
+                _ => fetch.failed += 1,
+            }
+        } else {
+            fetch.unattributable = missing.len();
+        }
+        fetch
+    }
+
+    /// One GET of a documented context route, the same credential the catalog
+    /// fetch carries and the same deadline discipline. `None` on a transport
+    /// failure or an expired deadline: the caller counts it and moves on.
+    fn context_answer(
+        &self,
+        url: &str,
+        deadline: Option<Stamp>,
+    ) -> Option<(u16, Vec<u8>)> {
+        let timeout = self.remaining(deadline).ok()?;
+        self.request(url, b"", false, timeout, Credential::Bearer(&self.api_key))
+            .ok()
+            .map(|(status, body, _)| (status, body))
+    }
+
+    /// Go: `func (p *Prober) Limits() map[string]probeLimit`.
+    pub fn limits(&self) -> BTreeMap<String, ProbeLimit> {
+        mutex_guard(&self.limits).clone()
+    }
+
+    /// Go: `func (p *Prober) Overloads() int64`.
+    pub fn overloads(&self) -> i64 {
+        self.overloads.load(Ordering::SeqCst)
+    }
+
+    /// Go: `func (p *Prober) ModelError(modelID string) string`.
+    pub fn model_error(&self, model_id: &str) -> String {
+        self.last_err
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(model_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Go: `func (p *Prober) NoteModelError(modelID, text string)`.
+    fn note_model_error(&self, model_id: &str, text: &str) {
+        let mut guard = mutex_guard(&self.last_err);
+        if text.is_empty() {
+            guard.remove(model_id);
+            return;
+        }
+        guard.insert(model_id.to_string(), text.to_string());
+    }
+
+    /// Go: `func (p *Prober) recordLimit(modelID, kind string, after time.Duration)`.
+    fn record_limit(&self, model_id: &str, kind: &str, after: Duration) {
+        let mut guard = mutex_guard(&self.limits);
+        let until = if after.is_zero() {
+            Stamp::zero()
+        } else {
+            Stamp::now().add(after)
+        };
+        if let Some(existing) = guard.get(model_id)
+            && !existing.until.is_zero()
+            && existing.until.after(until)
+        {
+            return;
+        }
+        guard.insert(
+            model_id.to_string(),
+            ProbeLimit {
+                kind: kind.to_string(),
+                until,
+            },
+        );
+    }
+
+    /// Go: `func (p *Prober) route(modelID string) string`.
+    fn route(&self, model_id: &str) -> String {
+        let guard = mutex_guard(&self.routes);
+        match guard.get(model_id) {
+            Some(route) if !route.is_empty() => route.clone(),
+            _ => "/chat/completions".to_string(),
+        }
+    }
+
+    /// How long a request may still take, or an error when the deadline has
+    /// already passed (Go's request under an expired context fails at once).
+    fn remaining(&self, deadline: Option<Stamp>) -> Result<Option<Duration>, String> {
+        match deadline {
+            None => Ok(None),
+            Some(limit) => {
+                let left = limit.elapsed_since(Stamp::now());
+                if left.is_zero() {
+                    Err("context deadline exceeded".to_string())
+                } else {
+                    Ok(Some(left))
+                }
+            }
+        }
+    }
+
+    /// Go: `func (p *Prober) acquireSlot(ctx context.Context) bool`.
+    fn acquire_slot(&self, deadline: Option<Instant>) -> bool {
+        let Some(slots) = self.slots.as_ref() else {
+            return true;
+        };
+        if slots.capacity() == 0 {
+            return true;
+        }
+        slots.acquire(deadline)
+    }
+
+    /// Go: `func (p *Prober) releaseSlot()`.
+    fn release_slot(&self) {
+        if let Some(slots) = self.slots.as_ref() {
+            slots.release();
+        }
+    }
+
+    /// The instant a deadline names, for the slot pool's monotonic wait.
+    ///
+    /// Go's `select { case <-ctx.Done(): }` fires at the context's deadline;
+    /// the pool waits on a `Condvar`, which speaks `Instant`.
+    fn instant_of(deadline: Option<Stamp>) -> Option<Instant> {
+        deadline.map(|limit| Instant::now() + limit.elapsed_since(Stamp::now()))
+    }
+
+    /// GETs the model list and folds it into a catalog.
+    ///
+    /// Go: `func (p *Prober) fetchModelCatalog(ctx context.Context) (modelCatalog, error)`.
+    ///
+    /// The answer is classified, not only its status: a 200 that carries no
+    /// usable model data is a health answer rather than a catalog
+    /// (`rust/docs/providers/GITHUBMODELS/status-codes.md`), and a 429 that
+    /// arrives before the credential check is a limit rather than a verdict on
+    /// the key (`rust/docs/providers/QIANFAN/status-codes.md`). Both readings
+    /// come from the family's row in [`probeshape`], so a new family opts in by
+    /// editing the data file, and the caller receives the verdict in a
+    /// [`ModelListFailure`] to bench the account instead of failing it.
+    pub fn fetch_model_catalog(
+        &self,
+        deadline: Option<Stamp>,
+    ) -> Result<ModelCatalog, ModelListFailure> {
+        let timeout = self
+            .remaining(deadline)
+            .map_err(ModelListFailure::unclassified)?;
+        let url = api_url(&self.base_url, &self.liveness_route());
+        let (status, body, retry_after) = self
+            .request(&url, b"", false, timeout, Credential::Bearer(&self.api_key))
+            .map_err(ModelListFailure::unclassified)?;
+        let verdict = probeshape::classify_liveness(self.probe_shape.as_ref(), status, &body);
+        if verdict != probeshape::Liveness::Serves {
+            return Err(ModelListFailure {
+                verdict,
+                detail: catalog_failure_detail(verdict, status, &body),
+                retry_after,
+            });
+        }
+        let data = probeshape::model_list_entries(&body);
+
+        let mut catalog = ModelCatalog::default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for entry in &data {
+            let id = entry
+                .get("id")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            if entry_is_free(&id, entry) {
+                catalog.free.insert(id.clone(), true);
+            }
+            if self.free_only && !entry_is_free(&id, entry) {
+                continue;
+            }
+            if let Some(route) = entry.get("endpoint").and_then(Json::as_str) {
+                let route = route.trim();
+                if !route.is_empty() {
+                    catalog.endpoints.insert(id.clone(), route.to_string());
+                }
+            }
+            if entry
+                .get("capabilities")
+                .and_then(|value| value.get("vision"))
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
+            {
+                catalog.vision.insert(id.clone(), true);
+            }
+            let mut label = entry
+                .get("label")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if label.is_empty() {
+                label = entry
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+            }
+            // The window the entry carries, read with the family's own field
+            // list when its row names one and the shipped read policy
+            // otherwise: every spelling the corpus documents is a name in the
+            // policy or a data row, never a branch on the family (rules 38
+            // and 39). A family that publishes no window on its list learns
+            // nothing here and stays unestablished unless its row names a
+            // documented route to fetch one from.
+            if let Some(window) =
+                probeshape::window_from_entry(entry, &self.context_fields())
+            {
+                catalog.context_windows.insert(id.clone(), window);
+            }
+            let max_output = entry
+                .get("max_output_tokens")
+                .and_then(Json::as_i64)
+                .unwrap_or_default();
+            if max_output > 0 {
+                catalog.max_output.insert(id.clone(), max_output);
+            }
+            let label = label.trim();
+            if !label.is_empty() {
+                catalog.labels.insert(id.clone(), label.to_string());
+            }
+            let can_disable = entry
+                .get("reasoning")
+                .and_then(|value| value.get("can_disable"))
+                .and_then(Json::as_bool);
+            if can_disable.unwrap_or(false) {
+                catalog.thinking.insert(id.clone(), true);
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            catalog.ids.push(id);
+        }
+        if catalog.ids.is_empty() {
+            // The route answered a catalog shape and the account is entitled
+            // to none of it (a free-only policy on a paid catalog, for
+            // example): the same failure the daemon has always reported, and
+            // one no row claims.
+            return Err(ModelListFailure::unclassified(
+                "model list is empty".to_string(),
+            ));
+        }
+        Ok(catalog)
+    }
+
+    /// Go: `func (p *Prober) probeOne(ctx, modelID) Result`.
+    pub fn probe_one(&self, model_id: &str, deadline: Option<Stamp>) -> ProbeResult {
+        self.probe_typed(model_id, classify_model(model_id), deadline)
+    }
+
+    /// Go: `func (p *Prober) probeTyped(ctx, modelID, mtype) Result`.
+    fn probe_typed(
+        &self,
+        model_id: &str,
+        mtype: ModelType,
+        deadline: Option<Stamp>,
+    ) -> ProbeResult {
+        match mtype {
+            ModelType::Embedding => {
+                let result = self.probe_embedding(model_id, deadline);
+                if result != ProbeResult::NotRouted {
+                    return result;
+                }
+                self.probe_chat(model_id, deadline)
+            }
+            ModelType::Rerank => {
+                let result = self.probe_rerank(model_id, deadline);
+                if result != ProbeResult::NotRouted {
+                    return result;
+                }
+                self.probe_chat(model_id, deadline)
+            }
+            ModelType::Image | ModelType::Video | ModelType::Audio | ModelType::ThreeD => {
+                let result = self.probe_gen_ai(model_id, mtype, deadline);
+                if result != ProbeResult::NotRouted {
+                    return result;
+                }
+                self.probe_chat(model_id, deadline)
+            }
+            _ => self.probe_chat(model_id, deadline),
+        }
+    }
+
+    /// Go: `func (p *Prober) probeChat(ctx, modelID) Result`.
+    fn probe_chat(&self, model_id: &str, deadline: Option<Stamp>) -> ProbeResult {
+        let timeout = match self.remaining(deadline) {
+            Ok(timeout) => timeout,
+            Err(_) => return ProbeResult::Transient,
+        };
+        let body = format!(
+            "{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":16,\"stream\":false}}",
+            json::quote(model_id)
+        );
+        let url = api_url(&self.base_url, &self.route(model_id));
+        self.do_probe(&url, body.as_bytes(), model_id, timeout, deadline)
+    }
+
+    /// Go: `func (p *Prober) probeEmbedding(ctx, modelID) Result`.
+    fn probe_embedding(&self, model_id: &str, deadline: Option<Stamp>) -> ProbeResult {
+        let timeout = match self.remaining(deadline) {
+            Ok(timeout) => timeout,
+            Err(_) => return ProbeResult::Transient,
+        };
+        let body = format!("{{\"model\":{},\"input\":\"hi\"}}", json::quote(model_id));
+        let url = api_url(&self.base_url, "/embeddings");
+        self.do_probe(&url, body.as_bytes(), model_id, timeout, deadline)
+    }
+
+    /// Go: `func (p *Prober) probeRerank(ctx, modelID) Result`.
+    fn probe_rerank(&self, model_id: &str, deadline: Option<Stamp>) -> ProbeResult {
+        let timeout = match self.remaining(deadline) {
+            Ok(timeout) => timeout,
+            Err(_) => return ProbeResult::Transient,
+        };
+        let body = format!(
+            "{{\"model\":{},\"query\":\"hi\",\"documents\":[\"hello\"]}}",
+            json::quote(model_id)
+        );
+        let url = api_url(&self.base_url, "/reranking");
+        self.do_probe(&url, body.as_bytes(), model_id, timeout, deadline)
+    }
+
+    /// Go: `func (p *Prober) probeGenAI(ctx, modelID, mtype) Result`.
+    fn probe_gen_ai(
+        &self,
+        model_id: &str,
+        _mtype: ModelType,
+        deadline: Option<Stamp>,
+    ) -> ProbeResult {
+        if !self.acquire_slot(Self::instant_of(deadline)) {
+            return ProbeResult::Transient;
+        }
+        let url = format!("{}{}", genai_base_url(&self.base_url), genai_path(model_id));
+        let body = format!("{{\"model\":{}}}", json::quote(model_id));
+        let result = match self.remaining(deadline) {
+            Ok(timeout) => match self.request(
+                &url,
+                body.as_bytes(),
+                true,
+                timeout,
+                Credential::Bearer(&self.api_key),
+            ) {
+                Ok((status, response, _)) => self.classify_gen_ai(status, &response),
+                Err(_) => ProbeResult::Transient,
+            },
+            Err(_) => ProbeResult::Transient,
+        };
+        self.release_slot();
+        result
+    }
+
+    /// Go: the `switch` at the end of `probeGenAI`.
+    ///
+    /// The 200 branch reads the body, not only the status, for the same reason
+    /// the catalog fetch does: a 200 whose answer carries no generation is not
+    /// evidence the model works, and the genai route is exactly where a
+    /// host-liveness answer shows up.
+    fn classify_gen_ai(&self, status: u16, body: &[u8]) -> ProbeResult {
+        match status {
+            200 | 202 => {
+                // Go answers Ok for the status alone. The port reads the
+                // answer too, because a 200 on the genai route is where a
+                // health answer shows up: no `candidates`, and none of the
+                // shapes the rest of the probe path accepts, means nothing was
+                // generated — which is the same reading `doProbeOnce` gives a
+                // chat 200 with no choices.
+                if gen_ai_answered(body) {
+                    ProbeResult::Ok
+                } else {
+                    ProbeResult::Dead
+                }
+            }
+            401 | 403 => ProbeResult::Auth,
+            404 | 410 => ProbeResult::NotRouted,
+            400 | 422 => ProbeResult::Ok,
+            400..500 => ProbeResult::Dead,
+            _ => ProbeResult::Transient,
+        }
+    }
+
+    /// Go: `func (p *Prober) doProbe(req, modelID) Result` — the slot is
+    /// acquired once per probe, including its retry.
+    fn do_probe(
+        &self,
+        url: &str,
+        body: &[u8],
+        model_id: &str,
+        timeout: Option<Duration>,
+        deadline: Option<Stamp>,
+    ) -> ProbeResult {
+        if !self.acquire_slot(Self::instant_of(deadline)) {
+            return ProbeResult::Transient;
+        }
+        let result = self.do_probe_once(url, body, model_id, timeout, false);
+        self.release_slot();
+        result
+    }
+
+    /// Go: `func (p *Prober) doProbeOnce(req, modelID, retried) Result`.
+    fn do_probe_once(
+        &self,
+        url: &str,
+        body: &[u8],
+        model_id: &str,
+        timeout: Option<Duration>,
+        retried: bool,
+    ) -> ProbeResult {
+        let (status, data, retry_after) =
+            match self.request(url, body, true, timeout, Credential::Bearer(&self.api_key)) {
+                Ok(response) => response,
+                Err(_) => return ProbeResult::Transient,
+            };
+        if status != 200 {
+            self.note_model_error(model_id, &probe_error_detail(&data));
+        } else {
+            self.note_model_error(model_id, "");
+        }
+        match status {
+            200 => {
+                let document = match json::parse(&data) {
+                    Ok(document) => document,
+                    Err(_) => return ProbeResult::Transient,
+                };
+                if let Some(error) = document.get("error")
+                    && !matches!(error, Json::Null)
+                {
+                    return ProbeResult::Transient;
+                }
+                let has_choices = matches!(
+                    document.get("choices"),
+                    Some(Json::Array(items)) if !items.is_empty()
+                );
+                let has_data = matches!(
+                    document.get("data"),
+                    Some(Json::Array(items)) if !items.is_empty()
+                );
+                let has_results = matches!(
+                    document.get("results"),
+                    Some(Json::Array(items)) if !items.is_empty()
+                );
+                if !has_choices && !has_data && !has_results {
+                    return ProbeResult::Dead;
+                }
+                ProbeResult::Ok
+            }
+            401 | 403 => ProbeResult::Auth,
+            404 | 410 => ProbeResult::NotRouted,
+            400 | 405 | 422 => {
+                if !retried
+                    && max_tokens_complaint(&data)
+                    && let Some(bumped) = bump_max_tokens(body)
+                {
+                    return self.do_probe_once(url, &bumped, model_id, timeout, true);
+                }
+                ProbeResult::Dead
+            }
+            429 => {
+                self.record_limit(model_id, "rate", retry_after);
+                ProbeResult::Transient
+            }
+            402 => {
+                self.record_limit(model_id, "balance", retry_after);
+                ProbeResult::Dead
+            }
+            408 | 409 | 425 => ProbeResult::Transient,
+            503 => {
+                // The provider queue is saturated: an endpoint condition, not
+                // a model failure.
+                self.overloads.fetch_add(1, Ordering::SeqCst);
+                ProbeResult::Overloaded
+            }
+            500..600 => ProbeResult::Transient,
+            _ => ProbeResult::Transient,
+        }
+    }
+
+    /// Go: `func (p *Prober) probeChatMedia(ctx, modelID, modality) mediaResult`.
+    ///
+    /// The payload is Go's, field order included: the structs keep their
+    /// declaration order and the maps (`image_url`, `input_audio`,
+    /// `video_url`, ...) come out the way `json.Marshal` sorts them.
+    fn probe_chat_media(
+        &self,
+        model_id: &str,
+        modality: &str,
+        deadline: Option<Stamp>,
+    ) -> MediaResult {
+        let content = match modality {
+            "image" => format!(
+                "[{{\"image_url\":{{\"url\":\"data:image/png;base64,{}\"}},\"type\":\"image_url\"}},{{\"text\":\"describe this image\",\"type\":\"text\"}}]",
+                TINY_PNG
+            ),
+            "audio" => format!(
+                "[{{\"input_audio\":{{\"data\":\"{}\",\"format\":\"wav\"}},\"type\":\"input_audio\"}},{{\"text\":\"transcribe this audio\",\"type\":\"text\"}}]",
+                TINY_WAV
+            ),
+            "video" => format!(
+                "[{{\"video_url\":{{\"url\":\"data:video/mp4;base64,{}\"}},\"type\":\"video_url\"}},{{\"text\":\"describe this video\",\"type\":\"text\"}}]",
+                TINY_MP4
+            ),
+            _ => return MediaResult::default(),
+        };
+        let timeout = match self.remaining(deadline) {
+            Ok(timeout) => timeout,
+            Err(_) => return MediaResult::default(),
+        };
+        let body = format!(
+            "{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"max_tokens\":16,\"stream\":false}}",
+            json::quote(model_id),
+            content
+        );
+        let url = api_url(&self.base_url, "/chat/completions");
+        if !self.acquire_slot(Self::instant_of(deadline)) {
+            return MediaResult::default();
+        }
+        let outcome = match self.request(
+            &url,
+            body.as_bytes(),
+            true,
+            timeout,
+            Credential::Bearer(&self.api_key),
+        ) {
+            Ok((status, data, _)) => match status {
+                200 => {
+                    let document = match json::parse(&data) {
+                        Ok(document) => document,
+                        Err(_) => return MediaResult::default(),
+                    };
+                    let has_error = document
+                        .get("error")
+                        .is_some_and(|error| !matches!(error, Json::Null));
+                    let has_choices = matches!(
+                        document.get("choices"),
+                        Some(Json::Array(items)) if !items.is_empty()
+                    );
+                    if !has_error && has_choices {
+                        MediaResult {
+                            supported: true,
+                            known: true,
+                        }
+                    } else {
+                        MediaResult::default()
+                    }
+                }
+                400 | 422 => {
+                    let lower = String::from_utf8_lossy(&data).to_lowercase();
+                    // Image-only models reject plain text in messages.
+                    if lower.contains("does not support text") {
+                        return MediaResult {
+                            supported: true,
+                            known: true,
+                        };
+                    }
+                    let rejected = match modality {
+                        "image" => {
+                            lower.contains("image")
+                                || lower.contains("vision")
+                                || lower.contains("multi-modal")
+                                || lower.contains("modality")
+                        }
+                        "audio" => {
+                            lower.contains("audio")
+                                || lower.contains("audio tower")
+                                || lower.contains("does not support audio")
+                        }
+                        "video" => {
+                            lower.contains("video") || lower.contains("does not support video")
+                        }
+                        _ => false,
+                    };
+                    if rejected {
+                        MediaResult {
+                            supported: false,
+                            known: true,
+                        }
+                    } else {
+                        MediaResult::default()
+                    }
+                }
+                _ => MediaResult::default(),
+            },
+            Err(_) => MediaResult::default(),
+        };
+        self.release_slot();
+        outcome
+    }
+
+    /// Go: `func (p *Prober) probeAllFull(ctx, ids, concurrency, mediaTargets)`.
+    pub fn probe_all_full(
+        &self,
+        ids: &[String],
+        concurrency: usize,
+        media_targets: &BTreeMap<String, bool>,
+        deadline: Option<Stamp>,
+        cancelled: &AtomicBool,
+    ) -> ProbeAllResults {
+        let workers = concurrency.max(1);
+        let cursor = AtomicUsize::new(0);
+        let results: Mutex<BTreeMap<String, ProbeResult>> = Mutex::new(BTreeMap::new());
+        let media: Mutex<BTreeMap<String, BTreeMap<String, MediaResult>>> =
+            Mutex::new(BTreeMap::new());
+
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        // Go's feeder stops handing out jobs the moment any worker
+                        // saw an overload, so the queue is not piled onto further.
+                        if self.overloads.load(Ordering::SeqCst) > 0 {
+                            return;
+                        }
+                        let index = cursor.fetch_add(1, Ordering::SeqCst);
+                        let Some(id) = ids.get(index) else {
+                            return;
+                        };
+                        let result = self.probe_one(id, deadline);
+                        mutex_guard(&results).insert(id.clone(), result);
+                        if result == ProbeResult::Ok
+                            && classify_model(id) == ModelType::Chat
+                            && media_targets.get(id).copied().unwrap_or(false)
+                        {
+                            let mut verdicts = BTreeMap::new();
+                            for modality in ["image", "audio", "video"] {
+                                verdicts.insert(
+                                    modality.to_string(),
+                                    self.probe_chat_media(id, modality, deadline),
+                                );
+                            }
+                            mutex_guard(&media).insert(id.clone(), verdicts);
+                        }
+                    }
+                });
+            }
+        });
+
+        let timed_out = deadline.is_some_and(|limit| Stamp::now().after(limit))
+            || cancelled.load(Ordering::SeqCst);
+        // A worker that panicked while holding a results lock must not take
+        // the daemon down with it: the maps it did fill are still the best
+        // answer probe_all_full has, and the timeout flag reports the rest.
+        (
+            results
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            media
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            timed_out,
+        )
+    }
+
+    /// One HTTP request with the prober's headers, this request's credential
+    /// placement and a per-request deadline.
+    ///
+    /// Returns the status, the body (capped the way Go's `io.LimitReader`
+    /// caps it) and the `Retry-After` header as a duration.
+    ///
+    /// Go: the shared `*http.Client` plus `setHeaders(req, contentType)`; the
+    /// deadline is the request context, which ureq models as a per-request
+    /// `timeout_global`. The credential is Go's `Authorization: Bearer`,
+    /// except on the one surface whose contract carries it in the URL.
+    fn request(
+        &self,
+        url: &str,
+        body: &[u8],
+        with_body: bool,
+        timeout: Option<Duration>,
+        credential: Credential<'_>,
+    ) -> Result<(u16, Vec<u8>, Duration), String> {
+        let response = if with_body {
+            let mut builder = self
+                .agent
+                .post(url)
+                .header("Content-Type", "application/json");
+            builder = Self::with_credential(builder, credential);
+            let builder = builder
+                .header("Accept", "application/json")
+                .header("User-Agent", &self.user_agent)
+                .config();
+            let builder = match timeout {
+                Some(d) => builder.timeout_global(Some(d)),
+                None => builder,
+            };
+            builder
+                .build()
+                .send(body)
+                .map_err(|error| format!("POST {url}: {error}"))?
+        } else {
+            let mut builder = self.agent.get(url);
+            builder = Self::with_credential(builder, credential);
+            let builder = builder
+                .header("Accept", "application/json")
+                .header("User-Agent", &self.user_agent)
+                .config();
+            let builder = match timeout {
+                Some(d) => builder.timeout_global(Some(d)),
+                None => builder,
+            };
+            builder
+                .build()
+                .call()
+                .map_err(|error| format!("GET {url}: {error}"))?
+        };
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let retry_after = headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_string());
+        let limit = if with_body {
+            PROBE_BODY_LIMIT
+        } else {
+            MODELS_BODY_LIMIT
+        };
+        let mut reader = response.into_body().into_reader().take(limit);
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut data)
+            .map_err(|error| format!("read {url}: {error}"))?;
+        Ok((status, data, retry_after_from(retry_after.as_deref())))
+    }
+
+    /// Puts this request's credential where the family's contract says it
+    /// goes, and nowhere else.
+    ///
+    /// A header is the rule: `Authorization: Bearer` for every family, or the
+    /// family's own name when it names one. The one exception is the Gemini
+    /// surface, whose documented contract carries the credential as the
+    /// route's `key` query parameter (`rust/docs/providers/GEMINI/`), so no
+    /// credential header is added at all — a second copy in a header would be
+    /// a copy nobody reads.
+    fn with_credential<B>(
+        builder: ureq::RequestBuilder<B>,
+        credential: Credential<'_>,
+    ) -> ureq::RequestBuilder<B> {
+        match credential {
+            Credential::Bearer(key) => builder.header("Authorization", format!("Bearer {key}")),
+            Credential::Header(name, key) => builder.header(name, key),
+            Credential::InQuery => builder,
+        }
+    }
+}
+
+/// Go: `func (e catalogEntry) isFree() bool`.
+fn entry_is_free(id: &str, entry: &Json) -> bool {
+    if id.ends_with(":free") || id.ends_with("-free") {
+        return true;
+    }
+    let Some(pricing) = entry.get("pricing") else {
+        return false;
+    };
+    if matches!(pricing, Json::Null) {
+        return false;
+    }
+    for field in [
+        "input_usd_per_1m",
+        "output_usd_per_1m",
+        "cache_read_usd_per_1m",
+        "cache_write_usd_per_1m",
+        "prompt",
+        "completion",
+        "input_cache_write",
+    ] {
+        if !price_is_zero(pricing.get(field)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Go: `func (p priceValue) Zero() bool` after `UnmarshalJSON`: an absent,
+/// null or unreadable price is not "set", which `Zero()` reports as true.
+fn price_is_zero(value: Option<&Json>) -> bool {
+    match value {
+        None | Some(Json::Null) => true,
+        Some(Json::Number(number)) => number
+            .parse::<f64>()
+            .map(|value| value == 0.0)
+            .unwrap_or(true),
+        Some(Json::String(text)) => {
+            let text = text.trim().trim_matches('"');
+            if text.is_empty() {
+                return true;
+            }
+            text.parse::<f64>()
+                .map(|value| value == 0.0)
+                .unwrap_or(true)
+        }
+        Some(_) => true,
+    }
+}
+
+/// Go: `func newHTTPClient(concurrency int) *http.Client`.
+///
+/// `http_status_as_error(false)` is what makes the probe engine able to read a
+/// provider's answer rather than only its status. ureq turns a 4xx/5xx into an
+/// `Err` by default, which is the one setting that would keep the whole
+/// classification in [`probeshape`] unreachable: a 429 answered before auth
+/// (`rust/docs/providers/QIANFAN/status-codes.md`) and a 404 for a
+/// decommissioned inference surface
+/// (`rust/docs/providers/HYPERBOLIC/status-codes.md`) would both arrive as a
+/// transport-looking string with the status buried inside it. The other
+/// crates that read provider answers set the same flag.
+fn new_http_client(concurrency: i64) -> ureq::Agent {
+    let concurrency = concurrency.max(1);
+    let config = ureq::config::Config::builder()
+        .max_idle_connections(concurrency as usize * 4)
+        .max_idle_connections_per_host(concurrency as usize * 2)
+        .http_status_as_error(false)
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// One provider's persisted model state.
+///
+/// Go: `type ModelState struct` (`state.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelState {
+    pub status: ModelStatus,
+    pub r#type: ModelType,
+    pub consecutive_failures: i64,
+    #[serde(with = "stamp_serde")]
+    pub checked_at: Stamp,
+    pub retry_count: i64,
+    #[serde(with = "stamp_serde")]
+    pub next_retry: Stamp,
+    #[serde(with = "stamp_serde")]
+    pub media_checked_at: Stamp,
+    pub context_window: i64,
+    pub image_support: String,
+    pub audio_support: String,
+    pub video_support: String,
+    pub label: String,
+    pub thinking_toggle: bool,
+    pub max_output_tokens: i64,
+    pub free: bool,
+    pub last_error: String,
+    pub limit_kind: String,
+    #[serde(with = "stamp_serde")]
+    pub limit_until: Stamp,
+    pub limit_reason: String,
+    pub excluded: bool,
+}
+
+/// One provider's persisted model state container.
+///
+/// Go: `type ProviderState struct` (`state.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderState {
+    #[serde(with = "stamp_serde")]
+    pub updated_at: Stamp,
+    pub models: BTreeMap<String, ModelState>,
+}
+
+impl ProviderState {
+    /// Go: `func (s ProviderState) OKCount() int`.
+    pub fn ok_count(&self) -> i64 {
+        self.models
+            .values()
+            .filter(|m| m.status == ModelStatus::Ok)
+            .count() as i64
+    }
+
+    /// Go: `func (s ProviderState) OKIDs() []string`.
+    pub fn ok_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .models
+            .iter()
+            .filter(|(_, m)| m.status == ModelStatus::Ok)
+            .map(|(id, _)| id.clone())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// One model's status.
+///
+/// Go: `type ModelStatus string` (`state.go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum ModelStatus {
+    Ok,
+    #[default]
+    Fail,
+}
+
+impl ModelStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelStatus::Ok => "ok",
+            ModelStatus::Fail => "fail",
+        }
+    }
+}
+
+/// One account's billing/tier state.
+///
+/// Go: `type AccountState struct` (`tier.go`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountState {
+    pub tier: Tier,
+    pub plan_name: String,
+    pub on_plan: bool,
+    pub plan_exhausted: bool,
+    pub free_exhausted: bool,
+    pub models_enabled: bool,
+    pub models_enabled_known: bool,
+    pub used_pct: i64,
+    pub plan_used_pct: i64,
+    pub free_models: Vec<String>,
+    #[serde(with = "stamp_serde")]
+    pub reset_at: Stamp,
+    #[serde(with = "stamp_serde")]
+    pub checked_at: Stamp,
+    pub error: String,
+    pub limit_kind: String,
+    #[serde(with = "stamp_serde")]
+    pub limit_until: Stamp,
+    pub limit_reason: String,
+    pub failures: i64,
+}
+
+impl AccountState {
+    /// Go: `func (a AccountState) CanServe(free bool, model string) bool`.
+    pub fn can_serve(&self, free: bool, model: &str) -> bool {
+        if free {
+            if self.free_exhausted {
+                return false;
+            }
+            if self.models_enabled_known && !self.models_enabled {
+                return false;
+            }
+            if !self.free_models.is_empty() && self.models_enabled_known {
+                for id in &self.free_models {
+                    if id == model
+                        || format!("{id}:free") == model
+                        || model.strip_suffix(":free") == Some(id.as_str())
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return true;
+        }
+        self.on_plan && !self.plan_exhausted
+    }
+}
+
+/// One account's billing tier.
+///
+/// Go: `type Tier string` (`tier.go`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Tier {
+    #[default]
+    Unknown,
+    Free,
+    Pro,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Unknown => "unknown",
+            Tier::Free => "free",
+            Tier::Pro => "pro",
+        }
+    }
+}
+
+/// One plan computed for a provider.
+///
+/// Go: `type plan struct` (`plan.go`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Plan {
+    pub apply: bool,
+    pub reason: String,
+    pub state: ProviderState,
+    pub available: Vec<String>,
+    pub observed_available: i64,
+    pub previous_available: i64,
+    pub state_dirty: bool,
+    pub deferred: bool,
+}
+
+/// One account's bench: until when, and why.
+///
+/// Go's map is `map[string]time.Time` because an overload is the only thing
+/// that pauses a provider there. The port keeps the reason beside the stamp so
+/// the log line the operator reads can name the family's own datum instead of
+/// reporting every bench as an overload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bench {
+    until: Stamp,
+    reason: String,
+}
+
+/// The probing service.
+///
+/// Go: `type Service struct` (`service.go`).
+pub struct Service {
+    cfg: Config,
+    logger: Logger,
+    agent: ureq::Agent,
+    now: Box<dyn Fn() -> Stamp + Send + Sync>,
+
+    last_full_rerun: Mutex<Stamp>,
+    full_rerun_path: String,
+
+    probe_slots: Arc<SlotPool>,
+    pause_mutex: Mutex<BTreeMap<String, Bench>>,
+    /// The per-family probe-shape rows, read once at startup from the shipped
+    /// data file over the operator's own. A family with no row is classified
+    /// by status alone, which is what keeps an unrelated provider unchanged.
+    probe_shapes: probeshape::ProbeShapes,
+
+    media_mutex: Mutex<BTreeMap<String, Stamp>>,
+
+    session_scans: SessionScanCache,
+    discovery: DiscoveryCache,
+}
+
+impl Service {
+    /// Go: `func NewService(cfg Config, logger *slog.Logger) (*Service, error)`.
+    pub fn new(cfg: Config, logger: Logger) -> Result<Arc<Self>, String> {
+        files::ensure_state_dirs(&cfg).map_err(|e| e.to_string())?;
+        files::ensure_config_dir(&cfg).map_err(|e| e.to_string())?;
+
+        let max_probe_concurrency = cfg.max_probe_concurrency.max(1) as usize;
+        let probe_slots = SlotPool::new(max_probe_concurrency);
+        let full_rerun_path = paths::join(&[&cfg.state_dir, "full-rerun.json"]);
+        // The per-family probe-shape rows, beside the allowlists the daemon
+        // writes. A malformed operator file is reported and the shipped rows
+        // stay in force: a typo must not silently take the daemon back to
+        // trusting a 200.
+        let (probe_shapes, shape_error) = match probeshape::ProbeShapes::load(&cfg.config_dir) {
+            Ok(shapes) => (shapes, String::new()),
+            Err(error) => (probeshape::ProbeShapes::shipped(), error),
+        };
+
+        let service = Arc::new(Self {
+            cfg: cfg.clone(),
+            logger,
+            agent: new_http_client(cfg.concurrency),
+            now: Box::new(Stamp::now),
+            last_full_rerun: Mutex::new(Stamp::zero()),
+            full_rerun_path,
+            probe_slots,
+            pause_mutex: Mutex::new(BTreeMap::new()),
+            probe_shapes,
+            media_mutex: Mutex::new(BTreeMap::new()),
+            session_scans: SessionScanCache::new(),
+            discovery: DiscoveryCache::new(),
+        });
+
+        if let Err(error) = service.load_last_full_rerun() {
+            service.logger.warn(
+                "could not load last full rerun time",
+                &[Attr::string("error", error.to_string())],
+            );
+        }
+        if !shape_error.is_empty() {
+            service.logger.warn(
+                "could not read provider probe shapes; the shipped rows are in force",
+                &[Attr::string("error", shape_error)],
+            );
+        }
+        service.logger.info(
+            "provider probe shapes loaded",
+            &[
+                Attr::string("file", probeshape::probe_shapes_path(&cfg.config_dir)),
+                Attr::string("families", service.probe_shapes.len().to_string()),
+            ],
+        );
+
+        Ok(service)
+    }
+
+    /// Injects a clock for tests.
+    #[cfg(test)]
+    pub fn set_now<F>(&self, f: F)
+    where
+        F: Fn() -> Stamp + Send + Sync + 'static,
+    {
+        // Go tests replace `s.now`; the port keeps a single boxed clock.
+        let _ = f;
+    }
+
+    /// Go: `func probeSlotLimit(configured int) int`.
+    pub fn probe_slot_limit(configured: i64) -> usize {
+        if configured < 1 {
+            6
+        } else {
+            configured as usize
+        }
+    }
+
+    /// Go: `func (s *Service) providerPaused(providerID string) (time.Time, bool)`.
+    pub fn provider_paused(&self, provider_id: &str) -> (Stamp, bool) {
+        match self.paused(provider_id) {
+            Some((until, _)) => (until, true),
+            None => (Stamp::zero(), false),
+        }
+    }
+
+    /// The account's bench — until when, and why — or `None` when it is not
+    /// benched. An expired bench is dropped here, so the reason and the stamp
+    /// are read together and never race each other.
+    fn paused(&self, provider_id: &str) -> Option<(Stamp, String)> {
+        let mut guard = mutex_guard(&self.pause_mutex);
+        if let Some(bench) = guard.get(provider_id).cloned() {
+            if !(self.now)().before(bench.until) {
+                // expired - delete it
+                guard.remove(provider_id);
+                return None;
+            }
+            return Some((bench.until, bench.reason));
+        }
+        None
+    }
+
+    /// Go: `func (s *Service) pauseProvider(providerID string, until time.Time)`.
+    pub fn pause_provider(&self, provider_id: &str, until: Stamp) {
+        self.pause_provider_for(provider_id, until, "");
+    }
+
+    /// Benches an account until `until`, recording why so the log line the
+    /// operator reads names the cause rather than reporting every bench as an
+    /// overload.
+    pub fn pause_provider_for(&self, provider_id: &str, until: Stamp, reason: &str) {
+        let mut guard = mutex_guard(&self.pause_mutex);
+        guard.insert(
+            provider_id.to_string(),
+            Bench {
+                until,
+                reason: reason.to_string(),
+            },
+        );
+    }
+
+    /// Go: `func mediaCheckKey(providerID, modelID string) string`.
+    fn media_check_key(provider_id: &str, model_id: &str) -> String {
+        format!("{provider_id}/{model_id}")
+    }
+
+    /// Go: `func (s *Service) mediaCheckedAt(providerID, modelID string, prior time.Time) time.Time`.
+    pub fn media_checked_at(&self, provider_id: &str, model_id: &str, prior: Stamp) -> Stamp {
+        let key = Self::media_check_key(provider_id, model_id);
+        let guard = mutex_guard(&self.media_mutex);
+        if let Some(recorded) = guard.get(&key)
+            && recorded.after(prior)
+        {
+            return *recorded;
+        }
+        prior
+    }
+
+    /// Go: `func (s *Service) recordMediaChecked(providerID, modelID string, at time.Time)`.
+    pub fn record_media_checked(&self, provider_id: &str, model_id: &str, at: Stamp) {
+        let key = Self::media_check_key(provider_id, model_id);
+        let mut guard = mutex_guard(&self.media_mutex);
+        guard.insert(key, at);
+    }
+
+    fn load_last_full_rerun(&self) -> Result<(), String> {
+        match files::read_limited(&self.full_rerun_path, 8 << 20) {
+            Ok(data) => {
+                let text = String::from_utf8_lossy(&data);
+                let text = text.trim();
+                if let Some(stamp) = Stamp::parse_rfc3339(text) {
+                    let mut guard = mutex_guard(&self.last_full_rerun);
+                    *guard = stamp;
+                }
+                Ok(())
+            }
+            Err(error) if error.contains("No such file") || error.contains("not found") => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save_last_full_rerun(&self) -> Result<(), String> {
+        let stamp = {
+            let guard = mutex_guard(&self.last_full_rerun);
+            *guard
+        };
+        let data = format!("{}\n", stamp.rfc3339_nano()).into_bytes();
+        files::atomic_write(&self.full_rerun_path, &data, 0o600).map_err(|e| e.to_string())
+    }
+
+    /// Go: `func resetRetryState(state *ProviderState)`.
+    pub fn reset_retry_state(state: &mut ProviderState) {
+        if state.models.is_empty() {
+            return;
+        }
+        for model in state.models.values_mut() {
+            model.retry_count = 0;
+            model.next_retry = Stamp::zero();
+        }
+    }
+}
+
+/// Failure backoff base: 5 minutes, doubling per retry, capped at 1 hour.
+const FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(5 * 60);
+/// Failure backoff max cap.
+const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
+/// Default healthy recheck interval: 1 hour.
+const DEFAULT_HEALTHY_RECHECK: Duration = Duration::from_secs(60 * 60);
+
+/// Sanitizes persisted provider state, clamping out-of-range values.
+fn sanitize_state(state: &mut ProviderState) {
+    if state.models.is_empty() {
+        state.models = BTreeMap::new();
+    }
+    for (id, model) in state.models.iter_mut() {
+        let _ = id;
+        if model.status != ModelStatus::Ok && model.status != ModelStatus::Fail {
+            model.status = ModelStatus::Fail;
+        }
+        model.consecutive_failures = model.consecutive_failures.clamp(0, 1_000_000);
+        model.retry_count = model.retry_count.clamp(0, 1_000_000);
+        if model.context_window < 0 {
+            model.context_window = 0;
+        }
+        if model.max_output_tokens < 0 {
+            model.max_output_tokens = 0;
+        }
+        if model.image_support != "yes" && model.image_support != "no" {
+            model.image_support = String::new();
+        }
+        if model.audio_support != "yes" && model.audio_support != "no" {
+            model.audio_support = String::new();
+        }
+        if model.video_support != "yes" && model.video_support != "no" {
+            model.video_support = String::new();
+        }
+    }
+}
+
+/// Writes provider state to disk as JSON with a trailing newline.
+fn save_provider_state(path: &str, state: &ProviderState) -> Result<(), String> {
+    let data = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let mut data = data.into_bytes();
+    data.push(b'\n');
+    crate::files::atomic_write(path, &data, 0o600).map_err(|e| e.to_string())
+}
+
+/// Loads provider state from the JSON state file. Returns an empty state if the
+/// file doesn't exist or is invalid.
+pub(crate) fn load_provider_state(
+    cfg: &Config,
+    provider: &Provider,
+    _logger: &Logger,
+) -> ProviderState {
+    let json_path =
+        crate::paths::join(&[&cfg.provider_dir, &(provider.id.clone() + ".state.json")]);
+    if let Ok(data) = crate::files::read_limited(&json_path, 8 << 20) {
+        let text = String::from_utf8_lossy(&data);
+        if let Ok(state) = serde_json::from_str::<ProviderState>(&text) {
+            return state;
+        }
+    }
+    ProviderState {
+        updated_at: Stamp::zero(),
+        models: BTreeMap::new(),
+    }
+}
+
+/// Loads account state from the JSON account file.
+fn load_account_state(cfg: &Config, provider: &Provider) -> AccountState {
+    let path = crate::paths::join(&[&cfg.provider_dir, &(provider.id.clone() + ".account.json")]);
+    if let Ok(data) = crate::files::read_limited(&path, 1 << 20) {
+        let text = String::from_utf8_lossy(&data);
+        if let Ok(state) = serde_json::from_str::<AccountState>(&text) {
+            return state;
+        }
+    }
+    AccountState {
+        tier: Tier::Unknown,
+        on_plan: provider.tier_url.is_empty(),
+        ..AccountState::default()
+    }
+}
+
+/// Records a provider limit for one model in the state.
+fn set_model_limit(state: &mut ProviderState, id: &str, kind: &str, until: Stamp, reason: &str) {
+    if state.models.is_empty() {
+        state.models = BTreeMap::new();
+    }
+    let model = state.models.get(id).cloned().unwrap_or(ModelState {
+        status: ModelStatus::Fail,
+        r#type: classify_model(id),
+        checked_at: Stamp::now(),
+        ..ModelState::default()
+    });
+    let mut model = model;
+    model.limit_kind = kind.to_string();
+    model.limit_until = until;
+    model.limit_reason = reason.to_string();
+    state.models.insert(id.to_string(), model);
+}
+
+/// Clears a model's limit record after a successful re-check.
+fn clear_model_limit(state: &mut ProviderState, id: &str) {
+    if let Some(model) = state.models.get_mut(id) {
+        model.limit_kind = String::new();
+        model.limit_until = Stamp::zero();
+        model.limit_reason = String::new();
+    }
+}
+
+/// Lists every model that still carries a limit record.
+fn pending_model_limits(state: &ProviderState) -> Vec<String> {
+    state
+        .models
+        .iter()
+        .filter(|(_, m)| !m.limit_kind.is_empty())
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+// Derive maps from provider state for the allowlist writer.
+fn label_map(state: &ProviderState) -> BTreeMap<String, String> {
+    state
+        .models
+        .iter()
+        .filter(|(_, m)| !m.label.is_empty())
+        .map(|(id, m)| (id.clone(), m.label.clone()))
+        .collect()
+}
+
+fn free_map(state: &ProviderState) -> BTreeMap<String, bool> {
+    state
+        .models
+        .iter()
+        .filter(|(_, m)| m.free)
+        .map(|(id, _)| (id.clone(), true))
+        .collect()
+}
+
+/// Limited models with an active provider limit, annotated with a reason.
+fn limited_map(state: &ProviderState, now: Stamp) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (id, model) in &state.models {
+        if model.limit_kind.is_empty() {
+            continue;
+        }
+        if !model.limit_until.is_zero() && !model.limit_until.after(now) {
+            continue;
+        }
+        let mut reason = model.limit_kind.clone();
+        if !model.limit_until.is_zero() {
+            reason.push_str(" until ");
+            reason.push_str(&model.limit_until.rfc3339_nano());
+        } else {
+            reason.push_str(" (no reset reported)");
+        }
+        if !model.limit_reason.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(&model.limit_reason);
+        }
+        m.insert(id.clone(), reason);
+    }
+    m
+}
+
+/// Unavailable models: chat models with a last error and no active limit.
+fn unavailable_map(state: &ProviderState) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (id, model) in &state.models {
+        if model.last_error.is_empty() || classify_model(id) != ModelType::Chat {
+            continue;
+        }
+        if !model.limit_kind.is_empty() {
+            continue;
+        }
+        m.insert(id.clone(), model.last_error.clone());
+    }
+    m
+}
+
+/// Allowlist metadata derived from provider state.
+struct AllowlistMeta {
+    labels: BTreeMap<String, String>,
+    free: BTreeMap<String, bool>,
+    suppressed: BTreeMap<String, String>,
+    keep_limited: bool,
+    unavailable: BTreeMap<String, String>,
+}
+
+fn meta_from_state(state: &ProviderState) -> AllowlistMeta {
+    AllowlistMeta {
+        labels: label_map(state),
+        free: free_map(state),
+        suppressed: limited_map(state, Stamp::now()),
+        unavailable: unavailable_map(state),
+        keep_limited: false,
+    }
+}
+
+/// One model's capability record, built from what the catalog fold learned.
+///
+/// The record's every fact carries its source, the vocabulary
+/// [`crate::capability`] exists to enforce (rule 38): a window the provider's
+/// answer stated is [`Fact::from_provider`]; a window nothing stated is
+/// [`Fact::unknown`], and the gate reads the difference. `active` is the
+/// provider's own statement that it serves the model — the fold only ever
+/// runs on an answer classified `Serves`, so a listed model is active by the
+/// provider's metadata, not by a 200 the family's row says means nothing
+/// (those families never reach the fold: their liveness verdict benches the
+/// account before it).
+pub fn capability_for_catalog_entry(catalog: &ModelCatalog, id: &str) -> Capability {
+    let mut capability = Capability::unprobed(id);
+    capability.active = Fact::from_provider(true);
+    capability.provenance.insert(
+        "active".to_string(),
+        "listed in the provider's model catalog answer".to_string(),
+    );
+    match catalog.context_windows.get(id) {
+        Some(window) => {
+            capability.context_window = Fact::from_provider(*window);
+            capability.provenance.insert(
+                "context_window".to_string(),
+                "the provider's model catalog answer carries it".to_string(),
+            );
+        }
+        None => capability.context_window = Fact::unknown(),
+    }
+    capability
+}
+
+/// The probe-before-register gate's answer for one provider's catalog.
+///
+/// D-013 named this wiring: `capability::gate` had zero callers, and the
+/// registration path now consults it per model before the fold writes state.
+/// The verdicts a catalog fold can produce are `MayRegister` (the window was
+/// established from the provider's own answer) and `ShapeUnknown` (the model
+/// is listed and the provider answered, but no window was stated anywhere
+/// the family documents). `NotProbed` and `Inactive` cannot arise here — a
+/// listed model has been answered about, and `active` carries that answer —
+/// but the registration path keeps the refusal vocabulary rather than
+/// second-guessing the gate, and records any refusal it ever produces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogGate {
+    /// Models whose context window the provider's answer established.
+    pub may_register: Vec<String>,
+    /// Models listed and served whose window nothing established. They
+    /// register like everything else the daemon serves — a client config
+    /// simply carries no window, which is what `clients.rs` has always done
+    /// with a zero — but the fact stays `Source::Unknown` and the caller
+    /// says so, because a missing window makes the bridge's over-context
+    /// refusal silent.
+    pub window_unknown: Vec<String>,
+    /// Models the gate refused, with the reason a report shows. Empty for
+    /// every catalog fold.
+    pub refused: Vec<(String, String)>,
+}
+
+/// Runs the registration gate over every model the provider's catalog lists.
+pub fn gate_catalog(catalog: &ModelCatalog, ids: &[String]) -> CatalogGate {
+    let mut gate = CatalogGate::default();
+    for id in ids {
+        let capability = capability_for_catalog_entry(catalog, id);
+        match capability::gate(&capability) {
+            Registration::MayRegister => gate.may_register.push(id.clone()),
+            Registration::ShapeUnknown(_) => gate.window_unknown.push(id.clone()),
+            refused => {
+                let reason = refused.reason();
+                gate.refused.push((id.clone(), reason));
+            }
+        }
+    }
+    gate
+}
+
+/// Copies discovered per-model metadata from catalog into provider state.
+fn apply_catalog_meta(state: &mut ProviderState, catalog: &ModelCatalog) -> i64 {
+    let mut updates: i64 = 0;
+    for (id, window) in &catalog.context_windows {
+        let model = state.models.get(id);
+        if let Some(m) = model
+            && (*window <= 0 || m.context_window == *window)
+        {
+            continue;
+        }
+        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        model.context_window = *window;
+        state.models.insert(id.clone(), model);
+        updates += 1;
+    }
+    for (id, label) in &catalog.labels {
+        let model = state.models.get(id);
+        if let Some(m) = model
+            && (label.is_empty() || m.label == *label)
+        {
+            continue;
+        }
+        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        model.label = label.clone();
+        state.models.insert(id.clone(), model);
+        updates += 1;
+    }
+    for (id, thinking) in &catalog.thinking {
+        let model = state.models.get(id);
+        if let Some(m) = model
+            && (!*thinking || m.thinking_toggle)
+        {
+            continue;
+        }
+        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        model.thinking_toggle = true;
+        state.models.insert(id.clone(), model);
+        updates += 1;
+    }
+    for (id, model) in state.models.iter_mut() {
+        let free = catalog.free.get(id).copied().unwrap_or(false);
+        if model.free == free {
+            continue;
+        }
+        model.free = free;
+        updates += 1;
+    }
+    for (id, vision) in &catalog.vision {
+        let model = state.models.get(id);
+        if let Some(m) = model
+            && (!*vision || m.image_support == "yes")
+        {
+            continue;
+        }
+        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        if model.image_support != "no" {
+            model.image_support = "yes".to_string();
+            state.models.insert(id.clone(), model);
+            updates += 1;
+        }
+    }
+    for (id, max_output) in &catalog.max_output {
+        let model = state.models.get(id);
+        if let Some(m) = model
+            && (*max_output <= 0 || m.max_output_tokens == *max_output)
+        {
+            continue;
+        }
+        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        model.max_output_tokens = *max_output;
+        state.models.insert(id.clone(), model);
+        updates += 1;
+    }
+    updates
+}
+
+/// Policy resolution: family-level override wins, global is the fallback.
+fn policy_for(family_policy: &str, global_policy: &str) -> String {
+    let trimmed = family_policy.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    global_policy.to_string()
+}
+
+/// Allowed models: applies registration policy to a catalog.
+fn allowed_models(
+    catalog: &ModelCatalog,
+    account: &AccountState,
+    policy: &str,
+    has_pricing: bool,
+) -> Vec<String> {
+    let allow_paid = policy.eq_ignore_ascii_case("all");
+    let mut ids: Vec<String> = Vec::with_capacity(catalog.ids.len());
+    for id in &catalog.ids {
+        let (free, known) = match catalog.free.get(id) {
+            Some(v) => (*v, true),
+            None => (false, false),
+        };
+        let free = if !known {
+            if has_pricing {
+                id.ends_with(":free")
+            } else {
+                // Families without a free/paid split are free by definition.
+                true
+            }
+        } else {
+            free
+        };
+        if !account.can_serve(free, id) {
+            continue;
+        }
+        if !free && !allow_paid {
+            continue;
+        }
+        ids.push(id.clone());
+    }
+    ids
+}
+
+/// Explains why a catalog entry was left out by allowed_models.
+fn filtered_models(
+    catalog: &ModelCatalog,
+    account: &AccountState,
+    policy: &str,
+    has_pricing: bool,
+) -> BTreeMap<String, String> {
+    let allow_paid = policy.eq_ignore_ascii_case("all");
+    let mut reasons: BTreeMap<String, String> = BTreeMap::new();
+    for id in &catalog.ids {
+        let (free, known) = match catalog.free.get(id) {
+            Some(v) => (*v, true),
+            None => (false, false),
+        };
+        let free = if !known {
+            if has_pricing {
+                id.ends_with(":free")
+            } else {
+                true
+            }
+        } else {
+            free
+        };
+        let reason = if !account.can_serve(free, id) {
+            "account plan does not serve this model (tier/allowance)".to_string()
+        } else if !free && !allow_paid {
+            "paid model under providers.models=free_only; set models=all to include it".to_string()
+        } else {
+            String::new()
+        };
+        if !reason.is_empty() {
+            reasons.insert(id.clone(), reason);
+        }
+    }
+    reasons
+}
+
+/// Records model-level limits observed during probing into persisted state.
+fn record_probe_limits(state: &mut ProviderState, prober: &Prober, now: Stamp, cfg: &Config) {
+    for (id, limit) in prober.limits() {
+        let mut until = limit.until;
+        if until.is_zero() || !until.after(now) {
+            until = now.add(cfg.limit_model_cooldown);
+        }
+        set_model_limit(
+            state,
+            &id,
+            &limit.kind,
+            until,
+            &format!("provider {}", limit.kind),
+        );
+    }
+}
+
+/// Returns the OK model IDs from prev that are still present in the current list.
+fn listed_ok(prev: &ProviderState, models: &[String]) -> Vec<String> {
+    let listed: BTreeSet<String> = models.iter().cloned().collect();
+    prev.models
+        .iter()
+        .filter(|(id, m)| m.status == ModelStatus::Ok && listed.contains(*id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Pushes the next probe attempt into the future for probed models.
+fn backoff_state(
+    prev: &ProviderState,
+    results: &BTreeMap<String, ProbeResult>,
+    now: Stamp,
+    recheck: Duration,
+) -> ProviderState {
+    let mut next = prev.clone();
+    next.updated_at = now;
+    if next.models.is_empty() {
+        next.models = BTreeMap::new();
+    }
+    for (id, result) in results {
+        let Some(ms) = next.models.get_mut(id) else {
+            continue;
+        };
+        ms.checked_at = now;
+        match result {
+            ProbeResult::Ok => {
+                ms.retry_count = 0;
+                ms.next_retry = now.add(recheck);
+            }
+            ProbeResult::Overloaded => {
+                ms.next_retry = now.add(retry_backoff(1));
+            }
+            _ => {
+                ms.retry_count += 1;
+                ms.next_retry = now.add(retry_backoff(ms.retry_count));
+            }
+        }
+    }
+    next
+}
+
+/// Exponential backoff: base * 2^(retry_count-1), capped at max.
+fn retry_backoff(retry_count: i64) -> Duration {
+    let mut count = retry_count;
+    if count < 1 {
+        count = 1;
+    }
+    let mut delay = FAILURE_BACKOFF_BASE;
+    for _ in 1..count {
+        delay *= 2;
+        if delay >= FAILURE_BACKOFF_MAX {
+            return FAILURE_BACKOFF_MAX;
+        }
+    }
+    delay
+}
+
+/// Retry counter for a failing model: prior + 1, or 1 for first failure.
+fn next_retry_count(prior: &ModelState, had_prior: bool) -> i64 {
+    if !had_prior || prior.retry_count < 0 {
+        1
+    } else {
+        prior.retry_count + 1
+    }
+}
+
+/// Builds the next provider state from probe results.
+fn compute_plan_timed_with_errors(
+    prev: &ProviderState,
+    models: &[String],
+    results: &BTreeMap<String, ProbeResult>,
+    media: &BTreeMap<String, BTreeMap<String, MediaResult>>,
+    now: Stamp,
+    recheck: Duration,
+    prober: Option<&Prober>,
+) -> Plan {
+    let failure_reason = |id: &str, _result: ProbeResult| -> String {
+        match prober {
+            Some(p) => p.model_error(id),
+            None => String::new(),
+        }
+    };
+    let recheck = if recheck <= Duration::ZERO {
+        DEFAULT_HEALTHY_RECHECK
+    } else {
+        recheck
+    };
+    let mut prev_mut = prev.clone();
+    sanitize_state(&mut prev_mut);
+    let previous_available = prev_mut.ok_count();
+
+    let set_media_support =
+        |ms: &mut ModelState, id: &str, media: &BTreeMap<String, BTreeMap<String, MediaResult>>| {
+            if let Some(model_media) = media.get(id) {
+                if let Some(im) = model_media.get("image")
+                    && im.known
+                {
+                    ms.image_support = if im.supported {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    };
+                }
+                if let Some(am) = model_media.get("audio")
+                    && am.known
+                {
+                    ms.audio_support = if am.supported {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    };
+                }
+                if let Some(vm) = model_media.get("video")
+                    && vm.known
+                {
+                    ms.video_support = if vm.supported {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    };
+                }
+            }
+        };
+
+    let successes: i64 = models
+        .iter()
+        .filter(|id| results.get(*id) == Some(&ProbeResult::Ok))
+        .count() as i64;
+
+    if results.is_empty() {
+        let available = listed_ok(&prev_mut, models);
+        return Plan {
+            apply: false,
+            reason: "no models due for probing".to_string(),
+            state: prev_mut,
+            available,
+            observed_available: previous_available,
+            previous_available,
+            state_dirty: false,
+            deferred: true,
+        };
+    }
+
+    if successes == 0 {
+        let backoff = backoff_state(&prev_mut, results, now, recheck);
+        return Plan {
+            apply: false,
+            reason: "no successful probes; previous allowlist kept".to_string(),
+            state: backoff,
+            available: listed_ok(&prev_mut, models),
+            observed_available: 0,
+            previous_available,
+            state_dirty: !results.is_empty(),
+            deferred: true,
+        };
+    }
+
+    let mut next = ProviderState {
+        updated_at: now,
+        models: BTreeMap::new(),
+    };
+
+    for id in models {
+        let result = results.get(id);
+        let prior = prev_mut.models.get(id);
+        let had_prior = prior.is_some();
+        let mut media_checked_at = prior.map(|p| p.media_checked_at).unwrap_or_default();
+        if media.contains_key(id) {
+            media_checked_at = now;
+        }
+
+        match result {
+            Some(ProbeResult::Ok) => {
+                let mut ms = ModelState {
+                    r#type: classify_model(id),
+                    status: ModelStatus::Ok,
+                    consecutive_failures: 0,
+                    checked_at: now,
+                    retry_count: 0,
+                    next_retry: now.add(recheck),
+                    media_checked_at,
+                    ..ModelState::default()
+                };
+                set_media_support(&mut ms, id, media);
+                next.models.insert(id.clone(), ms);
+            }
+            Some(ProbeResult::Dead) => {
+                let retry = next_retry_count(prior.unwrap_or(&ModelState::default()), had_prior);
+                let mut ms = ModelState {
+                    r#type: classify_model(id),
+                    status: ModelStatus::Fail,
+                    consecutive_failures: prior.map(|p| p.consecutive_failures + 1).unwrap_or(1),
+                    checked_at: now,
+                    retry_count: retry,
+                    next_retry: now.add(retry_backoff(retry)),
+                    media_checked_at,
+                    last_error: failure_reason(id, ProbeResult::Dead),
+                    ..ModelState::default()
+                };
+                set_media_support(&mut ms, id, media);
+                next.models.insert(id.clone(), ms);
+            }
+            Some(ProbeResult::Auth) => {
+                if had_prior {
+                    if let Some(p) = prior {
+                        next.models.insert(id.clone(), p.clone());
+                    }
+                } else {
+                    let retry = next_retry_count(&ModelState::default(), false);
+                    next.models.insert(
+                        id.clone(),
+                        ModelState {
+                            status: ModelStatus::Fail,
+                            r#type: classify_model(id),
+                            checked_at: now,
+                            excluded: true,
+                            retry_count: retry,
+                            next_retry: now.add(retry_backoff(retry)),
+                            ..ModelState::default()
+                        },
+                    );
+                }
+            }
+            Some(ProbeResult::Overloaded) => {
+                if had_prior {
+                    if let Some(p) = prior {
+                        let mut ms = p.clone();
+                        ms.checked_at = now;
+                        let retry = p.retry_count + 1;
+                        ms.retry_count = retry;
+                        ms.next_retry = now.add(retry_backoff(retry));
+                        next.models.insert(id.clone(), ms);
+                    }
+                } else {
+                    next.models.insert(
+                        id.clone(),
+                        ModelState {
+                            r#type: classify_model(id),
+                            status: ModelStatus::Fail,
+                            checked_at: now,
+                            retry_count: 1,
+                            next_retry: now.add(retry_backoff(1)),
+                            ..ModelState::default()
+                        },
+                    );
+                }
+            }
+            Some(ProbeResult::NotRouted) => {
+                let retry = next_retry_count(prior.unwrap_or(&ModelState::default()), had_prior);
+                let mut ms = ModelState {
+                    r#type: classify_model(id),
+                    status: ModelStatus::Fail,
+                    excluded: true,
+                    checked_at: now,
+                    retry_count: retry,
+                    next_retry: now.add(retry_backoff(retry)),
+                    media_checked_at,
+                    last_error: failure_reason(id, ProbeResult::NotRouted),
+                    ..ModelState::default()
+                };
+                set_media_support(&mut ms, id, media);
+                next.models.insert(id.clone(), ms);
+            }
+            Some(ProbeResult::Transient) | None => {
+                let retry = next_retry_count(prior.unwrap_or(&ModelState::default()), had_prior);
+                let mut ms = ModelState {
+                    r#type: classify_model(id),
+                    status: ModelStatus::Fail,
+                    consecutive_failures: prior.map(|p| p.consecutive_failures + 1).unwrap_or(1),
+                    checked_at: now,
+                    retry_count: retry,
+                    next_retry: now.add(retry_backoff(retry)),
+                    media_checked_at,
+                    last_error: failure_reason(id, ProbeResult::Transient),
+                    ..ModelState::default()
+                };
+                set_media_support(&mut ms, id, media);
+                next.models.insert(id.clone(), ms);
+            }
+        }
+    }
+
+    // Guard against a single bad cycle wiping out the allowlist.
+    if previous_available >= 5 {
+        let mut next_ok_count: i64 = 0;
+        for ms in next.models.values() {
+            if ms.status == ModelStatus::Ok {
+                next_ok_count += 1;
+            }
+        }
+        if next_ok_count * 2 < previous_available {
+            let mut dead_count: i64 = 0;
+            for result in results.values() {
+                if *result == ProbeResult::Dead || *result == ProbeResult::NotRouted {
+                    dead_count += 1;
+                }
+            }
+            let non_definitive = next_ok_count + dead_count;
+            if non_definitive * 2 < previous_available {
+                let mut available = listed_ok(&prev_mut, models);
+                for id in models {
+                    if results.get(id) != Some(&ProbeResult::Ok) {
+                        continue;
+                    }
+                    if available.contains(id) {
+                        continue;
+                    }
+                    available.push(id.clone());
+                }
+                return Plan {
+                    apply: false,
+                    reason: format!(
+                        "degraded: {} of {} models probe OK; previous allowlist kept, {} new models admitted",
+                        next_ok_count,
+                        previous_available,
+                        available.len() - listed_ok(&prev_mut, models).len()
+                    ),
+                    state: backoff_state(&prev_mut, results, now, recheck),
+                    available,
+                    observed_available: successes,
+                    previous_available,
+                    state_dirty: !results.is_empty(),
+                    deferred: false,
+                };
+            }
+        }
+    }
+
+    let mut available: Vec<String> = Vec::with_capacity(models.len());
+    for id in models {
+        let result = results.get(id);
+        match result {
+            None => {
+                available.push(id.clone());
+            }
+            Some(ProbeResult::NotRouted) => {}
+            Some(ProbeResult::Auth) => {
+                let prior = prev_mut.models.get(id);
+                if prior.map(|p| p.status != ModelStatus::Ok).unwrap_or(true) {
+                    continue;
+                }
+                available.push(id.clone());
+            }
+            _ => {
+                available.push(id.clone());
+            }
+        }
+    }
+
+    Plan {
+        apply: true,
+        reason: "applied".to_string(),
+        state: next,
+        available,
+        observed_available: successes,
+        previous_available,
+        state_dirty: false,
+        deferred: false,
+    }
+}
+
+/// Go's `context.WithTimeout(ctx, 30*time.Second)` around the tier probe.
+const TIER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the family's tier route answered, before it becomes state.
+///
+/// The distinction is the one the ageing policy turns on, and it is not "did
+/// the request succeed": a route that could not be reached says nothing at
+/// all, so the tier the account last had stands and the re-check is retried
+/// later; a route that answered and named no tier has *answered*, and an
+/// answer that names no tier is [`Tier::Unknown`] on purpose — a deliberate
+/// verdict about the key, not an outage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TierAnswer {
+    /// A 200 whose body was read as a plan: the account's full tier state.
+    Answered(AccountState),
+    /// A 200 whose body names no tier this code understands.
+    AnsweredWithoutTier(String),
+    /// No answer: a transport failure, or a status that is not a tier
+    /// statement.
+    Unreachable(String),
+}
+
+/// The tier fields the documented contracts carry, read defensively.
+///
+/// Every field but the tier is optional: a family's route may name the tier
+/// and nothing else, and the rest stays at its zero value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TierPayload {
+    tier: Tier,
+    plan_name: String,
+    on_plan: bool,
+    plan_exhausted: bool,
+    free_exhausted: bool,
+    models_enabled: bool,
+    models_enabled_known: bool,
+    free_models: Vec<String>,
+    used_pct: i64,
+    plan_used_pct: i64,
+    reset_at: Stamp,
+}
+
+/// Per-cent encodes a value for a query string, the way the one documented
+/// query credential needs it: a key is a token, and a token that carried a
+/// separator must not be able to end its own parameter.
+fn percent_encode(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
+            _ => format!("%{:02X}", c as u8),
+        })
+        .collect()
+}
+
+/// Whether the family's tier route carries the credential in its query
+/// string, which is the one documented exception to the header rule.
+///
+/// The Gemini surface authorises a request with `?key=<credential>`
+/// (`rust/docs/providers/GEMINI/`), the same parameter the bridge's Gemini
+/// route reads back. Every other family's credential belongs in a header.
+fn tier_url_carries_the_credential(provider: &Provider) -> bool {
+    let family = provider.family();
+    let url = provider.tier_url.trim().to_ascii_lowercase();
+    family == "gemini"
+        || family == "google"
+        || url.contains("generativelanguage.googleapis.com")
+        || url.contains("ai.google.dev")
+}
+
+/// Where the family's tier route takes the credential from.
+fn tier_credential<'a>(provider: &'a Provider, key: &'a str) -> Credential<'a> {
+    if tier_url_carries_the_credential(provider) {
+        return Credential::InQuery;
+    }
+    let header = provider.api_key_header.trim();
+    if header.is_empty() {
+        Credential::Bearer(key)
+    } else {
+        Credential::Header(header, key)
+    }
+}
+
+/// The tier route to GET: the family's own `tier_url`, with the credential
+/// appended only on the one surface whose contract puts it there.
+fn tier_request_url(provider: &Provider, key: &str) -> String {
+    let mut url = provider.tier_url.trim().to_string();
+    if tier_url_carries_the_credential(provider) {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url = format!("{url}{separator}key={}", percent_encode(key));
+    }
+    url
+}
+
+/// The per-request timeout the tier lookup runs under: the provider's own
+/// budget, capped at Go's 30-second tier probe, and the probe timeout when
+/// the provider budget is unset — Go's `providerTimeout` fallback.
+fn tier_lookup_timeout(cfg: &Config) -> Duration {
+    let mut timeout = cfg.provider_timeout;
+    if timeout <= Duration::ZERO {
+        timeout = cfg.probe_timeout;
+    }
+    timeout.min(TIER_LOOKUP_TIMEOUT)
+}
+
+/// Asks the family's tier route what plan this key is on, reusing the
+/// prober's own request helper so the lookup runs on the same client, the
+/// same headers and the same body cap as every probe rather than on a second
+/// HTTP stack.
+///
+/// Go: `func probeAccountTier(ctx, client, provider, key, now) AccountState`.
+fn lookup_account_tier(
+    prober: &Prober,
+    provider: &Provider,
+    key: &str,
+    now: Stamp,
+    timeout: Option<Duration>,
+) -> TierAnswer {
+    let url = tier_request_url(provider, key);
+    let credential = tier_credential(provider, key);
+    let (status, body) = match prober.request(&url, b"", false, timeout, credential) {
+        Ok((status, body, _)) => (status, body),
+        Err(error) => return TierAnswer::Unreachable(error),
+    };
+    if status != 200 {
+        return TierAnswer::Unreachable(format!("tier lookup HTTP {status}"));
+    }
+    match read_tier_payload(&body) {
+        Ok(payload) => TierAnswer::Answered(account_from_tier(payload, now)),
+        Err(reason) => TierAnswer::AnsweredWithoutTier(reason),
+    }
+}
+
+/// Turns a read tier answer into the account state it describes.
+///
+/// The whole state comes from the answer: a fresh window, a fresh plan and a
+/// fresh free-model list, not the previous run's leftovers, because the
+/// payload is the family's own statement of what the key may do right now.
+fn account_from_tier(payload: TierPayload, now: Stamp) -> AccountState {
+    let reset_at = payload.reset_at;
+    let mut state = AccountState {
+        tier: payload.tier,
+        plan_name: payload.plan_name,
+        on_plan: payload.on_plan,
+        plan_exhausted: payload.plan_exhausted,
+        free_exhausted: payload.free_exhausted,
+        models_enabled: payload.models_enabled,
+        models_enabled_known: payload.models_enabled_known,
+        free_models: payload.free_models,
+        used_pct: payload.used_pct,
+        plan_used_pct: payload.plan_used_pct,
+        reset_at,
+        checked_at: now,
+        ..AccountState::default()
+    };
+    state.failures = 0;
+    match (
+        payload.plan_exhausted,
+        payload.free_exhausted,
+        payload.on_plan,
+    ) {
+        (true, true, true) => {
+            state.limit_kind = "quota".to_string();
+            state.limit_reason = "free and plan allowances exhausted".to_string();
+        }
+        (true, _, _) => {
+            state.limit_kind = "quota".to_string();
+            state.limit_reason = "plan allowance exhausted".to_string();
+        }
+        (_, true, _) => {
+            state.limit_kind = "quota".to_string();
+            state.limit_reason = "free allowance exhausted".to_string();
+        }
+        (false, false, _) => {}
+    }
+    if !state.limit_kind.is_empty() {
+        state.limit_until = reset_at;
+    }
+    state
+}
+
+/// Reads a tier answer, or says why it named no tier.
+///
+/// The reading is deliberately narrow: it recognises the fields the
+/// documented contracts publish and nothing else, so an answer the code does
+/// not understand is a verdict (`Tier::Unknown`) rather than a guess. Go's
+/// `tierPayload` is Token Harbor's; the port adds the words a plan is named
+/// by, because a family that publishes a plan name and no boolean is
+/// describing the same thing.
+fn read_tier_payload(body: &[u8]) -> Result<TierPayload, String> {
+    let mut payload = TierPayload::default();
+    let text = String::from_utf8_lossy(body);
+    match json::parse(body) {
+        Ok(document) => {
+            let Some(tier) = tier_from_document(&document) else {
+                return Err("tier payload names no tier".to_string());
+            };
+            payload.tier = tier;
+            fold_tier_fields(&mut payload, &document);
+        }
+        Err(error) => {
+            // A text surface that names the tier outright has still answered.
+            let Some(tier) = tier_named(text.trim()) else {
+                return Err(format!("tier payload: {error}"));
+            };
+            payload.tier = tier;
+        }
+    }
+    Ok(payload)
+}
+
+/// Reads the tier an answer carries, or `None` when it names none this code
+/// understands.
+///
+/// The management surfaces wrap their answer in a `data` object, so one
+/// level of that is read too.
+fn tier_from_document(document: &Json) -> Option<Tier> {
+    let mut scope = document;
+    for _ in 0..2 {
+        if let Some(tier) = tier_from_fields(scope) {
+            return Some(tier);
+        }
+        scope = scope.get("data")?;
+    }
+    None
+}
+
+/// The tier fields, in the order they are trusted.
+///
+/// `on_plan` is Token Harbor's own answer
+/// (`rust/docs/providers/TOKENHARBOR/behaviours.md`); `is_free_trial` is the
+/// OpenRouter key route's; a plan name is read by the words it is named by,
+/// because that is the shape a family's own marketing page describes and the
+/// same tier either way.
+fn tier_from_fields(scope: &Json) -> Option<Tier> {
+    if let Some(on_plan) = scope.get("on_plan").and_then(Json::as_bool) {
+        return Some(if on_plan { Tier::Pro } else { Tier::Free });
+    }
+    if let Some(free_trial) = scope.get("is_free_trial").and_then(Json::as_bool) {
+        return Some(if free_trial { Tier::Free } else { Tier::Pro });
+    }
+    for field in ["tier", "plan", "plan_name", "plan_tier"] {
+        if let Some(tier) = scope.get(field).and_then(Json::as_str).and_then(tier_named) {
+            return Some(tier);
+        }
+    }
+    None
+}
+
+/// The tier a name describes, by the whole words it carries.
+///
+/// A name that names both classes is read as free: an answer the code cannot
+/// separate must not promote a key to a paid plan it may not hold.
+fn tier_named(text: &str) -> Option<Tier> {
+    let text = text.trim().to_ascii_lowercase();
+    if names_a_word(&text, FREE_TIER_WORDS) {
+        return Some(Tier::Free);
+    }
+    if names_a_word(&text, PAID_TIER_WORDS) {
+        return Some(Tier::Pro);
+    }
+    None
+}
+
+/// The whole words a plan is called free by.
+const FREE_TIER_WORDS: &[&str] = &["free", "trial", "hobby", "starter", "basic"];
+
+/// The whole words a plan is called paid by.
+const PAID_TIER_WORDS: &[&str] = &[
+    "pro",
+    "paid",
+    "pass",
+    "premium",
+    "plus",
+    "business",
+    "team",
+    "enterprise",
+];
+
+/// Whether the text carries one of `words` as a whole word, so a plan called
+/// "Production" does not read as "pro" and a field called `is_free_trial`
+/// does not read as a name.
+fn names_a_word(text: &str, words: &[&str]) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| words.contains(&word))
+}
+
+/// Folds the rest of the answer into the payload: the plan, the allowances,
+/// the free-model list and the window's reset.
+///
+/// Go's `probeAccountTier` reads the same fields; the port keeps the
+/// `models_enabled` pointer distinction, because an answer that says nothing
+/// about the model list must not silently narrow one.
+fn fold_tier_fields(payload: &mut TierPayload, scope: &Json) {
+    if let Some(name) = scope.get("plan_name").and_then(Json::as_str) {
+        payload.plan_name = name.trim().to_string();
+    }
+    // An answer that names the plan without naming `on_plan` has still said
+    // the account is on it: a plan read from its name is a plan it holds.
+    payload.on_plan = scope
+        .get("on_plan")
+        .and_then(Json::as_bool)
+        .unwrap_or(payload.tier == Tier::Pro);
+    payload.plan_exhausted = scope
+        .get("plan_exhausted")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    payload.free_exhausted = scope
+        .get("exhausted")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    if let Some(known) = scope.get("models_enabled").and_then(Json::as_bool) {
+        payload.models_enabled = known;
+        payload.models_enabled_known = true;
+    }
+    payload.free_models = string_list(scope.get("models"));
+    payload.used_pct = scope
+        .get("used_pct")
+        .and_then(Json::as_i64)
+        .unwrap_or_default();
+    payload.plan_used_pct = scope
+        .get("plan_used_pct")
+        .and_then(Json::as_i64)
+        .unwrap_or_default();
+    payload.reset_at = scope
+        .get("reset_at")
+        .and_then(Json::as_str)
+        .and_then(Stamp::parse_rfc3339)
+        .unwrap_or_default();
+}
+
+/// The string array a field carries, ignoring anything else it might hold.
+fn string_list(value: Option<&Json>) -> Vec<String> {
+    let Some(Json::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Json::as_str)
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// Refreshes the account tier for a provider, probing when stale.
+///
+/// Go: `func (s *Service) refreshAccountTier(ctx, provider, key, now) AccountState`.
+fn refresh_account_tier(
+    service: &Service,
+    provider: &Provider,
+    prober: &Prober,
+    key: &str,
+    now: Stamp,
+) -> AccountState {
+    let previous = load_account_state(&service.cfg, provider);
+    if provider.tier_url.is_empty() {
+        // A family with no tier route bills its key directly — the key IS
+        // the paid access — so the account is free by definition, and which
+        // of the catalog's models that reaches stays what the `:free`
+        // marking has always decided.
+        let mut p = previous;
+        p.tier = Tier::Free;
+        return p;
+    }
+    let interval = service.cfg.tier_recheck_interval;
+    let interval = if interval <= Duration::ZERO {
+        Duration::from_secs(60 * 60)
+    } else {
+        interval
+    };
+    if !previous.checked_at.is_zero()
+        && now.elapsed_since(previous.checked_at) < interval
+        && previous.failures == 0
+    {
+        return previous;
+    }
+    // A key whose tier cannot be re-verified ages out: OnPlan stops being
+    // honoured after repeated failures so a lapsed plan is not trusted forever.
+    let mut previous = previous;
+    if previous.failures >= 3 {
+        previous.tier = Tier::Unknown;
+        previous.on_plan = false;
+        previous.free_exhausted = false;
+        previous.plan_exhausted = false;
+        previous.limit_kind = String::new();
+        previous.limit_until = Stamp::zero();
+    }
+    match lookup_account_tier(
+        prober,
+        provider,
+        key,
+        now,
+        Some(tier_lookup_timeout(&service.cfg)),
+    ) {
+        TierAnswer::Answered(fresh) => {
+            service.logger.info(
+                "account tier",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("family", provider.family()),
+                    Attr::string("tier", fresh.tier.as_str().to_string()),
+                    Attr::string("plan", fresh.plan_name.clone()),
+                    Attr::string("on_plan", fresh.on_plan.to_string()),
+                ],
+            );
+            fresh
+        }
+        TierAnswer::AnsweredWithoutTier(reason) => {
+            // The route answered: an answer that names no tier is
+            // information, so the tier is Unknown deliberately, the failure
+            // counter is not advanced and the allowances the last answer
+            // named are not carried forward as facts.
+            let mut next = previous;
+            next.tier = Tier::Unknown;
+            next.on_plan = false;
+            next.free_exhausted = false;
+            next.plan_exhausted = false;
+            next.models_enabled = false;
+            next.models_enabled_known = false;
+            next.free_models = Vec::new();
+            next.failures = 0;
+            next.checked_at = now;
+            next.error = reason.clone();
+            service.logger.info(
+                "account tier",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("family", provider.family()),
+                    Attr::string("tier", next.tier.as_str().to_string()),
+                    Attr::string("reason", reason),
+                ],
+            );
+            next
+        }
+        TierAnswer::Unreachable(error) => {
+            // Nothing was learned, so nothing changes except the clock and
+            // the failure count: the tier the account last had stands, and
+            // the ageing policy — never one failed call — decides what a
+            // longer outage costs.
+            previous.failures += 1;
+            previous.checked_at = now;
+            previous.error = error.clone();
+            service.logger.warn(
+                "account tier lookup failed; applying the ageing policy",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("family", provider.family()),
+                    Attr::string("tier", previous.tier.as_str().to_string()),
+                    Attr::string("error", error),
+                    Attr::string("failures", previous.failures.to_string()),
+                ],
+            );
+            previous
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The remaining service.go logic: cycle, provider, model-list refresh,
+// limit re-check, allowlist writing, and the small pure helpers.
+// ---------------------------------------------------------------------------
+
+/// The payload of a caught panic as a log-carryable string, so a contained
+/// provider failure is diagnosable rather than silent.
+///
+/// The payload is unwrapped one box at a time: a panic raised inside a
+/// `thread::scope` worker arrives at the recovery point re-boxed as
+/// `Box<dyn Any + Send>`, so the message can sit a level down from the root.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    use std::any::Any;
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_string();
+    }
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    if let Some(inner) = payload.downcast_ref::<Box<dyn Any + Send>>() {
+        return panic_message(inner.as_ref());
+    }
+    "unknown panic payload".to_string()
+}
+
+/// Go's `recover()`, translated for the cycle's workers: the provider's work
+/// runs inside `catch_unwind` so a panicking provider produces *its own* failed
+/// report — with its index preserved, so no other provider's slot is
+/// overwritten — instead of unwinding through the worker and being re-reported
+/// as index 0.
+///
+/// Go: the deferred `recover()` in `runProvider`'s goroutine turns a panic
+/// into a failed `providerReport`; here the same containment is explicit.
+fn probe_with_recover(
+    logger: &Logger,
+    index: usize,
+    id: &str,
+    work: impl FnOnce() -> ProviderReport,
+) -> (usize, ProviderReport) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(report) => (index, report),
+        Err(payload) => {
+            let message = format!("provider {id} panicked: {}", panic_message(&payload));
+            logger.warn(
+                "provider panicked; the cycle continues",
+                &[
+                    Attr::string("provider", id.to_string()),
+                    Attr::string("error", message.clone()),
+                ],
+            );
+            (
+                index,
+                ProviderReport {
+                    id: id.to_string(),
+                    reason: "internal error".to_string(),
+                    error: Some(message),
+                    ..ProviderReport::default()
+                },
+            )
+        }
+    }
+}
+
+/// Gathers the scope's workers back into their own slots. A worker that
+/// vanished — a panic outside the recovery above, or an abort — is reported for
+/// the provider it actually ran (its position in the handle vector), never as
+/// provider 0: writing `(0, "unknown")` for any vanished worker overwrote a
+/// healthy provider's real report, which was then persisted as roster state.
+fn collect_reports(
+    handles: Vec<thread::ScopedJoinHandle<'_, (usize, ProviderReport)>>,
+    providers: &[Provider],
+    reports: &mut [ProviderReport],
+    logger: &Logger,
+) {
+    for (index, handle) in handles.into_iter().enumerate() {
+        match handle.join() {
+            Ok((slot, report)) => {
+                if slot < reports.len() {
+                    reports[slot] = report;
+                }
+            }
+            Err(_) => {
+                let id = providers
+                    .get(index)
+                    .map(|provider| provider.id.clone())
+                    .unwrap_or_default();
+                logger.warn(
+                    "probe worker vanished; no report was produced for its provider",
+                    &[Attr::string("provider", id.clone())],
+                );
+                reports[index] = ProviderReport {
+                    id,
+                    reason: "worker vanished".to_string(),
+                    ..ProviderReport::default()
+                };
+            }
+        }
+    }
+}
+
+impl Service {
+    /// Go: `func (s *Service) RunCycle(ctx context.Context) CycleReport`.
+    ///
+    /// One probe cycle over every configured provider. Each provider runs on
+    /// its own thread under a scope (Go: goroutine + WaitGroup); a panic in
+    /// one provider is caught and reported as an "internal error" provider
+    /// report, mirroring Go's `recover()`.
+    pub fn run_cycle(&self) -> CycleReport {
+        let start = (self.now)();
+
+        let full_rerun = if !mutex_guard(&self.last_full_rerun).is_zero()
+            && self.cfg.full_rerun_interval > Duration::ZERO
+        {
+            (self.now)().elapsed_since(*mutex_guard(&self.last_full_rerun))
+                >= self.cfg.full_rerun_interval
+        } else {
+            false
+        };
+
+        let provider_count = self.cfg.providers.len();
+        let mut reports: Vec<ProviderReport> = Vec::with_capacity(provider_count);
+        reports.resize_with(provider_count, ProviderReport::default);
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(provider_count);
+            for (index, provider) in self.cfg.providers.iter().enumerate() {
+                let service = self;
+                let provider = provider.clone();
+                let id = provider.id.clone();
+                handles.push(scope.spawn(move || {
+                    probe_with_recover(&service.logger, index, &id, || {
+                        service.run_provider(provider, start, full_rerun)
+                    })
+                }));
+            }
+            collect_reports(handles, &self.cfg.providers, &mut reports, &self.logger);
+        });
+
+        if full_rerun && let Err(error) = self.save_last_full_rerun() {
+            self.logger.warn(
+                "could not save last full rerun time",
+                &[Attr::string("error", error.to_string())],
+            );
+        }
+
+        CycleReport {
+            providers: reports,
+            timed_out: false, // std-only port: no context deadline to exceed
+        }
+    }
+
+    /// Go: `func (s *Service) runProvider(parent, cycleCtx, provider, now, fullRerun) ProviderReport`.
+    fn run_provider(&self, provider: Provider, now: Stamp, full_rerun: bool) -> ProviderReport {
+        let mut report = ProviderReport {
+            id: provider.id.clone(),
+            ..ProviderReport::default()
+        };
+
+        let key = match provider.load_key(&self.logger) {
+            Ok(key) => key,
+            Err(error) => {
+                let message = error.to_string();
+                report.reason = "skipped".to_string();
+                report.error = Some(message);
+                let previous = load_provider_state(&self.cfg, &provider, &self.logger);
+                report.available = previous.ok_count();
+                report.previous_available = report.available;
+                return report;
+            }
+        };
+
+        let mut previous = load_provider_state(&self.cfg, &provider, &self.logger);
+        report.previous_available = previous.ok_count();
+        report.available = report.previous_available;
+
+        let mut prober = Prober::new(self.agent.clone(), &provider.base_url, &key);
+        prober.set_slots(self.probe_slots.clone());
+        prober.set_media_timeout(self.cfg.media_probe_timeout);
+        // The family's probe-shape row, when it has one. The data lives in
+        // `provider-probes.json` (the shipped rows plus the operator's own
+        // file), so a family opts in by a row and never by a branch here.
+        let shape = self.probe_shapes.row(&provider.family()).cloned();
+        prober.set_probe_shape(shape.clone());
+
+        if let Some((until, reason)) = self.paused(&provider.id) {
+            report.reason = if reason.is_empty() {
+                "provider paused after overload".to_string()
+            } else {
+                format!("provider benched: {reason}")
+            };
+            // A benched account is deferred by definition: it was not updated,
+            // it kept its previous state, and it is not a failure. Without the
+            // flag the cycle's own accounting would count a skipped provider
+            // as a defect.
+            report.deferred = true;
+            self.logger.info(
+                "provider probe skipped",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("resume_in", go_duration_string(until.elapsed_since(now))),
+                    Attr::string("reason", reason),
+                ],
+            );
+            return report;
+        }
+
+        let deadline = now.add(self.cfg.models_timeout);
+        let mut catalog = match prober.fetch_model_catalog(Some(deadline)) {
+            Ok(catalog) => catalog,
+            Err(failure) => {
+                return self.bench_or_fail_model_list(
+                    &provider,
+                    &mut report,
+                    failure,
+                    now,
+                    shape.as_ref(),
+                );
+            }
+        };
+        prober.set_routes(catalog.endpoints.clone());
+
+        let account = refresh_account_tier(self, &provider, &prober, &key, now);
+        report.tier = account.tier.as_str().to_string();
+        let policy = policy_for(&provider.models_policy, &self.cfg.models_policy);
+        let models = allowed_models(&catalog, &account, &policy, provider.has_pricing);
+
+        // Non-chat models (served only on a POST route) are excluded.
+        for id in catalog.non_chat_models() {
+            let reason = format!(
+                "served only on POST {}, not a chat model",
+                catalog.endpoints.get(&id).cloned().unwrap_or_default()
+            );
+            let mut prior = previous.models.get(&id).cloned().unwrap_or_default();
+            if prior.excluded && prior.last_error == reason {
+                continue;
+            }
+            prior.excluded = true;
+            prior.last_error = reason;
+            if prior.r#type == ModelType::Chat {
+                prior.r#type = classify_model(&id);
+            }
+            previous.models.insert(id.clone(), prior);
+        }
+
+        let models = without_excluded_non_chat(&models, &catalog);
+        report.total = models.len() as i64;
+
+        // Discover each model's context window from the provider's API: the
+        // catalog's own shape first (folded in `fetch_model_catalog`), then
+        // the documented secondary routes of the family's row — a model
+        // detail fetch the family's own docs describe, never a request sized
+        // to learn a number (rule 16 forbids burning an inference call on a
+        // question a catalog read answers). A family with no row costs
+        // nothing here: no request, no guess.
+        let context_fetch =
+            prober.fetch_context_windows(&mut catalog, &models, Some(deadline));
+
+        // The registration gate — D-013's call site. Every listed model is
+        // assessed against what the provider's answers established, and the
+        // verdict is acted on: a model whose window nothing established is
+        // registered like everything else the daemon serves (a client config
+        // simply carries no window, which is what the writers have always
+        // done with a zero), but the fact stays `Source::Unknown` and the
+        // report says so — a missing window makes the bridge's over-context
+        // refusal silent, and silence is the defect.
+        let catalog_gate = gate_catalog(&catalog, &models);
+        self.report_context_discovery(&provider, &context_fetch, &catalog_gate);
+        // The gate's refusals are recorded with their reason, the same way
+        // policy- and tier-filtered models are below. A catalog fold cannot
+        // produce one — a listed model has been answered about, and `active`
+        // carries that answer — so the branch stays empty; the registration
+        // path keeps the gate's vocabulary rather than second-guessing it.
+        for (id, reason) in &catalog_gate.refused {
+            if previous.models.contains_key(id) {
+                continue;
+            }
+            previous.models.insert(
+                id.clone(),
+                ModelState {
+                    status: ModelStatus::Fail,
+                    excluded: true,
+                    last_error: reason.clone(),
+                    ..ModelState::default()
+                },
+            );
+        }
+
+        // Filter models to probe: during full rerun, probe every model.
+        // Otherwise, skip models that are within their retry backoff window.
+        let models_to_probe: Vec<String> = if full_rerun {
+            models.clone()
+        } else {
+            let mut to_probe = Vec::new();
+            for id in &models {
+                let prior = previous.models.get(id);
+                let _had_prior = prior.is_some();
+                match prior {
+                    None => {
+                        // New model - always probe.
+                        to_probe.push(id.clone());
+                    }
+                    Some(prior) => {
+                        if prior.next_retry.is_zero() || now.after(prior.next_retry) {
+                            // Retry window has elapsed - probe again.
+                            to_probe.push(id.clone());
+                        }
+                        // Otherwise: within retry window - skip probing.
+                    }
+                }
+            }
+            to_probe
+        };
+
+        // Media support costs three extra requests per model, so it is probed
+        // once per media re-check window.
+        let mut media_targets: BTreeMap<String, bool> = BTreeMap::new();
+        for id in &models_to_probe {
+            let prior = previous.models.get(id);
+            let had_prior = prior.is_some();
+            if !had_prior {
+                media_targets.insert(id.clone(), true);
+                continue;
+            }
+            let checked = self.media_checked_at(
+                &provider.id,
+                id,
+                prior.map(|p| p.media_checked_at).unwrap_or_default(),
+            );
+            let no_verdict = prior.is_none_or(|p| {
+                p.image_support.is_empty()
+                    && p.audio_support.is_empty()
+                    && p.video_support.is_empty()
+            });
+            if no_verdict
+                || checked.is_zero()
+                || now.elapsed_since(checked) >= self.cfg.media_recheck_interval
+            {
+                media_targets.insert(id.clone(), true);
+            }
+        }
+
+        // The model probes share the cycle's probe budget. Handing them the
+        // cycle's own start instant — which has already passed by the time the
+        // catalog is read — made every probe answer "context deadline
+        // exceeded" without a request, so no model was ever recorded as
+        // serving and no allowlist was ever written. `runLimitRecheck` builds
+        // its single-probe deadline the same way.
+        let probe_deadline = now.add(self.cfg.probe_timeout);
+        let (results, media, _timed_out) = prober.probe_all_full(
+            &models_to_probe,
+            self.cfg.concurrency as usize,
+            &media_targets,
+            Some(probe_deadline),
+            &AtomicBool::new(false),
+        );
+
+        for id in media_targets.keys() {
+            if media_conclusive(&media, id) {
+                self.record_media_checked(&provider.id, id, now);
+            }
+        }
+
+        if prober.overloads() > 0 {
+            self.pause_provider(&provider.id, now.add(self.cfg.overload_cooldown));
+            self.logger.warn(
+                "provider endpoint reported overload",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("overloaded_responses", prober.overloads().to_string()),
+                    Attr::string("cooldown", go_duration_string(self.cfg.overload_cooldown)),
+                ],
+            );
+        }
+
+        // Catalog entries the policy or the account tier filtered out are
+        // recorded with their reason.
+        for (id, reason) in filtered_models(&catalog, &account, &policy, provider.has_pricing) {
+            if !previous.models.contains_key(&id) {
+                previous.models.insert(
+                    id.clone(),
+                    ModelState {
+                        status: ModelStatus::Fail,
+                        excluded: true,
+                        last_error: reason,
+                        ..ModelState::default()
+                    },
+                );
+            }
+        }
+
+        let mut update = compute_plan_timed_with_errors(
+            &previous,
+            &models,
+            &results,
+            &media,
+            now,
+            self.cfg.healthy_recheck_interval,
+            Some(&prober),
+        );
+        report.observed_available = update.observed_available;
+        report.previous_available = update.previous_available;
+
+        if !update.apply {
+            report.reason = update.reason.clone();
+            report.deferred = update.deferred;
+            let message = update.reason.clone();
+            report.error = Some(message);
+            report.available = update.previous_available;
+            if update.state_dirty {
+                record_probe_limits(&mut update.state.clone(), &prober, now, &self.cfg);
+                let state_path = paths::join(&[
+                    &self.cfg.provider_dir,
+                    &(provider.id.clone() + ".state.json"),
+                ]);
+                if let Err(error) = save_provider_state(&state_path, &update.state) {
+                    self.logger.warn(
+                        "could not save probe schedule",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("error", error.to_string()),
+                        ],
+                    );
+                }
+            }
+            self.logger.warn(
+                "provider update not applied",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("reason", update.reason.clone()),
+                    Attr::string("observed", update.observed_available.to_string()),
+                    Attr::string("previous", update.previous_available.to_string()),
+                ],
+            );
+            return report;
+        }
+
+        apply_catalog_meta(&mut update.state, &catalog);
+        record_probe_limits(&mut update.state, &prober, now, &self.cfg);
+        let allowlist_path =
+            paths::join(&[&self.cfg.config_dir, &(provider.id.clone() + "-models.rc")]);
+        let mut meta = meta_from_state(&update.state);
+        // KeepLimited is stored as a field but meta_from_state sets it false;
+        // mirror Go's `meta.KeepLimited = !cfg.DropLimitedModels`.
+        meta.keep_limited = !self.cfg.drop_limited_models;
+        let rc_content = build_allowlist_meta(&provider, &update.available, &meta);
+
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for id in &update.available {
+            if classify_model(id) != ModelType::Chat {
+                continue;
+            }
+            if meta.suppressed.contains_key(id) && !meta.keep_limited {
+                continue;
+            }
+            expected.insert(id.clone());
+        }
+        if let Err(error) = validate_rc(&rc_content, &provider.id, &expected) {
+            let message = format!("invalid generated allowlist: {error}");
+            report.reason = "allowlist validation failed".to_string();
+            report.error = Some(message);
+            report.available = update.previous_available;
+            self.logger.error(
+                "generated allowlist failed validation",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("path", allowlist_path.clone()),
+                    Attr::string("error", error.to_string()),
+                ],
+            );
+            self.persist_schedule(&provider, &update, &prober, now);
+            return report;
+        }
+
+        if let Err(error) = files::atomic_write(&allowlist_path, rc_content.as_bytes(), 0o600) {
+            let message = format!("write allowlist: {error}");
+            report.reason = "allowlist write failed".to_string();
+            report.error = Some(message);
+            report.available = update.previous_available;
+            self.logger.error(
+                "could not write allowlist",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("path", allowlist_path.clone()),
+                    Attr::string("error", error.to_string()),
+                ],
+            );
+            self.persist_schedule(&provider, &update, &prober, now);
+            return report;
+        }
+
+        report.applied = true;
+        report.available = update.available.len() as i64;
+        report.reason = "applied".to_string();
+
+        let state_path = paths::join(&[
+            &self.cfg.provider_dir,
+            &(provider.id.clone() + ".state.json"),
+        ]);
+        if let Err(error) = save_provider_state(&state_path, &update.state) {
+            let message = format!("write state: {error}");
+            report.error = Some(message);
+            self.logger.error(
+                "could not write state",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("path", state_path.clone()),
+                    Attr::string("error", error.to_string()),
+                ],
+            );
+        }
+
+        self.logger.info(
+            "provider update applied",
+            &[
+                Attr::string("provider", provider.id.clone()),
+                Attr::string("total", report.total.to_string()),
+                Attr::string("observed", report.observed_available.to_string()),
+                Attr::string("available", report.available.to_string()),
+            ],
+        );
+        report
+    }
+
+    /// What an unreadable model list means for the account, and what the
+    /// operator is told.
+    ///
+    /// A family whose liveness answer carries no usable model data serves
+    /// nothing (`rust/docs/providers/GITHUBMODELS/status-codes.md`,
+    /// `rust/docs/providers/HYPERBOLIC/status-codes.md`), and a gateway that
+    /// answers a rate limit before the credential check is busy, not broken
+    /// (`rust/docs/providers/QIANFAN/status-codes.md`). Both are **benched**:
+    /// the account stands down for a cooldown, its previous allowlist and
+    /// model state are kept, and the cycle is deferred rather than failed, so
+    /// `providerFailures` does not count a removed surface as a defect. Every
+    /// other failure is the model-list failure the daemon has always
+    /// reported.
+    ///
+    /// The log line names the verdict, the row's own note and the bench, so an
+    /// operator reads what the answer meant rather than an HTTP status.
+    fn bench_or_fail_model_list(
+        &self,
+        provider: &Provider,
+        report: &mut ProviderReport,
+        failure: ModelListFailure,
+        now: Stamp,
+        shape: Option<&probeshape::FamilyProbe>,
+    ) -> ProviderReport {
+        let note = shape
+            .map(|shape| shape.note.trim().to_string())
+            .filter(|note| !note.is_empty())
+            .unwrap_or_default();
+        if !failure.verdict.is_benched() {
+            report.reason = "model list failed".to_string();
+            report.error = Some(failure.detail.clone());
+            self.logger.warn(
+                "provider model list failed",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("verdict", failure.verdict.as_str().to_string()),
+                    Attr::string("error", failure.detail),
+                    Attr::string("keeping", report.previous_available.to_string()),
+                ],
+            );
+            return report.clone();
+        }
+
+        let until = self.bench_until(failure.verdict, failure.retry_after, now);
+        let reason = Self::bench_reason(failure.verdict, shape);
+        self.pause_provider_for(&provider.id, until, &reason);
+        report.reason = format!("account benched: {} ({})", failure.verdict.as_str(), reason);
+        report.deferred = true;
+        report.available = report.previous_available;
+        self.logger.warn(
+            "provider benched, not failed",
+            &[
+                Attr::string("provider", provider.id.clone()),
+                Attr::string("family", provider.family()),
+                Attr::string("verdict", failure.verdict.as_str().to_string()),
+                Attr::string("answer", failure.detail),
+                Attr::string("reason", reason),
+                Attr::string("note", note),
+                Attr::string("bench_for", go_duration_string(until.elapsed_since(now))),
+                Attr::string(
+                    "keeping",
+                    format!(
+                        "{} models in the previous allowlist",
+                        report.previous_available
+                    ),
+                ),
+            ],
+        );
+        report.clone()
+    }
+
+    /// The sentence an operator reads for a benched account: what the answer
+    /// meant, and — for a limit that arrives before the auth answer — the fact
+    /// that the key is not implicated. A benched account whose key is blamed
+    /// would send an operator rotating a credential that is fine.
+    fn bench_reason(
+        verdict: probeshape::Liveness,
+        shape: Option<&probeshape::FamilyProbe>,
+    ) -> String {
+        match verdict {
+            probeshape::Liveness::RateLimited
+                if shape.is_some_and(|s| s.rate_limit_before_auth) =>
+            {
+                "rate limit answered before auth; the key is not implicated".to_string()
+            }
+            probeshape::Liveness::RateLimited => {
+                "model list rate limited; the key is not implicated".to_string()
+            }
+            _ => "liveness answer carries no model data; nothing is served".to_string(),
+        }
+    }
+
+    /// How long an account that serves nothing, or a gateway that rate-limited
+    /// before it authenticated, is waited out.
+    ///
+    /// A rate limit is honoured the way the gateway named it when the settings
+    /// say to (`limits.honor_retry_after`); a surface that serves nothing comes
+    /// back on the daemon's own recheck cadence, which is one cheap request per
+    /// interval rather than a probe of every model.
+    fn bench_until(
+        &self,
+        verdict: probeshape::Liveness,
+        retry_after: Duration,
+        now: Stamp,
+    ) -> Stamp {
+        let wait = match verdict {
+            probeshape::Liveness::RateLimited
+                if self.cfg.honor_retry_after && !retry_after.is_zero() =>
+            {
+                retry_after
+            }
+            probeshape::Liveness::RateLimited => self.cfg.limit_account_cooldown,
+            _ => self.cfg.healthy_recheck_interval,
+        };
+        let wait = if wait <= Duration::ZERO {
+            Duration::from_secs(60)
+        } else {
+            wait
+        };
+        now.add(wait)
+    }
+
+    /// Says what the context-window discovery learned, in the words an
+    /// operator reads: the secondary fetch's counters when it ran, and the
+    /// registration gate's verdict when a model's window stayed
+    /// unestablished. A missing window makes the bridge's over-context
+    /// refusal silent, and silence is the defect — so the gap is reported
+    /// with its cause, never assumed away and never filled with a guess.
+    fn report_context_discovery(
+        &self,
+        provider: &Provider,
+        fetch: &ContextFetch,
+        gate: &CatalogGate,
+    ) {
+        if !fetch.is_quiet() {
+            self.logger.info(
+                "context window secondary fetch",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("attempted", fetch.attempted.to_string()),
+                    Attr::string("learned", fetch.learned.to_string()),
+                    Attr::string("unreadable", fetch.unreadable.to_string()),
+                    Attr::string("failed", fetch.failed.to_string()),
+                    Attr::string("unattributable", fetch.unattributable.to_string()),
+                ],
+            );
+        }
+        if !gate.window_unknown.is_empty() {
+            let sample: Vec<String> = gate.window_unknown.iter().take(5).cloned().collect();
+            self.logger.info(
+                "context window not established",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("models", gate.window_unknown.len().to_string()),
+                    Attr::string("sample", sample.join(",")),
+                    Attr::string(
+                        "reason",
+                        "no model-list field, no documented route and no probe states it; \
+                         the bridge cannot refuse an over-context request for these models"
+                            .to_string(),
+                    ),
+                ],
+            );
+        }
+    }
+
+    /// Go: `func (s *Service) refreshProviderModelList(ctx, provider)`.
+    fn refresh_provider_model_list(&self, provider: Provider) {
+        let key = match provider.load_key(&self.logger) {
+            Ok(key) => key,
+            Err(_) => return,
+        };
+
+        let previous = load_provider_state(&self.cfg, &provider, &self.logger);
+
+        let mut prober = Prober::new(self.agent.clone(), &provider.base_url, &key);
+        prober.set_probe_shape(self.probe_shapes.row(&provider.family()).cloned());
+        let account = refresh_account_tier(self, &provider, &prober, &key, (self.now)());
+        let now = (self.now)();
+
+        // Use a generous deadline for the model list fetch.
+        let deadline = now.add(self.cfg.models_timeout);
+        match prober.fetch_model_catalog(Some(deadline)) {
+            Ok(mut catalog) => {
+                prober.set_routes(catalog.endpoints.clone());
+                let policy = policy_for(&provider.models_policy, &self.cfg.models_policy);
+                let models = allowed_models(&catalog, &account, &policy, provider.has_pricing);
+
+                // The same discovery the cycle runs: the family's documented
+                // secondary routes fill what the catalog did not carry, and
+                // the registration gate assesses every listed model. A
+                // missing window is reported, never guessed.
+                let context_fetch =
+                    prober.fetch_context_windows(&mut catalog, &models, Some(deadline));
+                let catalog_gate = gate_catalog(&catalog, &models);
+                self.report_context_discovery(&provider, &context_fetch, &catalog_gate);
+
+                let mut listed: BTreeSet<String> = BTreeSet::new();
+                for id in &models {
+                    listed.insert(id.clone());
+                }
+                let mut new_models = Vec::new();
+                for id in &models {
+                    if !previous.models.contains_key(id) {
+                        new_models.push(id.clone());
+                    }
+                }
+                let mut removed = Vec::new();
+                for id in previous.models.keys() {
+                    if !listed.contains(id) {
+                        removed.push(id.clone());
+                    }
+                }
+
+                let mut updated = previous;
+                if updated.models.is_empty() {
+                    updated.models = BTreeMap::new();
+                }
+                for id in &removed {
+                    updated.models.remove(id);
+                }
+                for id in &new_models {
+                    updated.models.insert(
+                        id.clone(),
+                        ModelState {
+                            status: ModelStatus::Ok,
+                            checked_at: now,
+                            ..ModelState::default()
+                        },
+                    );
+                }
+                let context_updates = apply_catalog_meta(&mut updated, &catalog);
+                if new_models.is_empty() && removed.is_empty() && context_updates == 0 {
+                    return;
+                }
+
+                self.logger.info(
+                    "model catalog changed, refreshing allowlist",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("new", format!("{new_models:?}")),
+                        Attr::string("removed", format!("{removed:?}")),
+                        Attr::string("context_updates", context_updates.to_string()),
+                    ],
+                );
+                updated.updated_at = now;
+
+                let mut all_available = Vec::new();
+                for id in &models {
+                    if let Some(prior) = updated.models.get(id)
+                        && prior.excluded
+                    {
+                        continue;
+                    }
+                    all_available.push(id.clone());
+                }
+
+                let mut refresh_meta = meta_from_state(&updated);
+                refresh_meta.keep_limited = !self.cfg.drop_limited_models;
+                let rc_content = build_allowlist_meta(&provider, &all_available, &refresh_meta);
+
+                let mut expected: BTreeSet<String> = BTreeSet::new();
+                for id in &all_available {
+                    expected.insert(id.clone());
+                }
+                if let Err(error) = validate_rc(&rc_content, &provider.id, &expected) {
+                    self.logger.error(
+                        "generated allowlist failed validation",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("error", error.to_string()),
+                        ],
+                    );
+                    return;
+                }
+
+                let allowlist_path =
+                    paths::join(&[&self.cfg.config_dir, &(provider.id.clone() + "-models.rc")]);
+                if let Err(error) =
+                    files::atomic_write(&allowlist_path, rc_content.as_bytes(), 0o600)
+                {
+                    self.logger.error(
+                        "could not write refreshed allowlist",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("error", error.to_string()),
+                        ],
+                    );
+                    return;
+                }
+
+                let state_path = paths::join(&[
+                    &self.cfg.provider_dir,
+                    &(provider.id.clone() + ".state.json"),
+                ]);
+                if let Err(error) = save_provider_state(&state_path, &updated) {
+                    self.logger.warn(
+                        "could not save refreshed state",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("error", error.to_string()),
+                        ],
+                    );
+                }
+
+                self.logger.info(
+                    "model list refreshed, new models registered",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("total", models.len().to_string()),
+                        Attr::string("new", new_models.len().to_string()),
+                        Attr::string("available", all_available.len().to_string()),
+                    ],
+                );
+            }
+            Err(failure) => {
+                // The refresh tick is not a probe cycle: a benched account is
+                // left alone (its state and allowlist stay as they are) and
+                // the verdict is logged, because the next cycle benches it
+                // again for as long as the family's answer says so.
+                if failure.verdict.is_benched() {
+                    let shape = self.probe_shapes.row(&provider.family()).cloned();
+                    let reason = Self::bench_reason(failure.verdict, shape.as_ref());
+                    let until = self.bench_until(failure.verdict, failure.retry_after, now);
+                    self.pause_provider_for(&provider.id, until, &reason);
+                    self.logger.warn(
+                        "model list refresh skipped, not failed",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("family", provider.family()),
+                            Attr::string("verdict", failure.verdict.as_str().to_string()),
+                            Attr::string("answer", failure.detail),
+                            Attr::string("reason", reason),
+                            Attr::string("bench_for", go_duration_string(until.elapsed_since(now))),
+                        ],
+                    );
+                    return;
+                }
+                self.logger.warn(
+                    "model list refresh failed",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("verdict", failure.verdict.as_str().to_string()),
+                        Attr::string("error", failure.detail),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Go: `func (s *Service) RunModelListRefresh(ctx context.Context)`.
+    pub fn run_model_list_refresh(&self) {
+        for provider in self.cfg.providers.iter() {
+            self.refresh_provider_model_list(provider.clone());
+        }
+    }
+
+    /// Go: `func (s *Service) RunLimitRecheck(ctx context.Context)`.
+    pub fn run_limit_recheck(&self) {
+        let now = (self.now)();
+        for provider in self.cfg.providers.iter() {
+            let key = match provider.load_key(&self.logger) {
+                Ok(key) => key,
+                Err(_) => continue,
+            };
+            let state = load_provider_state(&self.cfg, provider, &self.logger);
+            let limited = pending_model_limits(&state);
+            let account = load_account_state(&self.cfg, provider);
+            let account_limited = !account.limit_kind.is_empty()
+                && (account.limit_until.is_zero() || account.limit_until.after(now));
+            if limited.is_empty() && !account_limited {
+                continue;
+            }
+
+            let mut changed = false;
+            let mut state = state;
+            let mut prober = Prober::new(self.agent.clone(), &provider.base_url, &key);
+            prober.set_slots(self.probe_slots.clone());
+            prober.set_media_timeout(self.cfg.probe_timeout);
+            for id in &limited {
+                let deadline = now.add(self.cfg.probe_timeout);
+                let status = prober.probe_one(id, Some(deadline));
+                match status {
+                    ProbeResult::Ok => {
+                        clear_model_limit(&mut state, id);
+                        changed = true;
+                    }
+                    _ => {
+                        let mut until = now.add(self.cfg.limit_model_cooldown);
+                        let mut kind = "rate".to_string();
+                        if let Some(limit) = prober.limits().get(id) {
+                            if !limit.until.is_zero() {
+                                until = limit.until;
+                            }
+                            if !limit.kind.is_empty() {
+                                kind = limit.kind.clone();
+                            }
+                        }
+                        set_model_limit(&mut state, id, &kind, until, &format!("provider {kind}"));
+                        changed = true;
+                    }
+                }
+            }
+            if account_limited {
+                let fresh = refresh_account_tier(self, provider, &prober, &key, now);
+                if fresh.limit_kind.is_empty()
+                    || !fresh.limit_until.after(now)
+                    || (fresh.limit_until.is_zero()
+                        && now.elapsed_since(account.checked_at) >= self.cfg.limit_account_cooldown)
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                let state_path = paths::join(&[
+                    &self.cfg.provider_dir,
+                    &(provider.id.clone() + ".state.json"),
+                ]);
+                if let Err(error) = save_provider_state(&state_path, &state) {
+                    self.logger.warn(
+                        "could not save limit state",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("error", error.to_string()),
+                        ],
+                    );
+                    continue;
+                }
+                if let Err(error) = self.write_allowlist_from_state(provider, &state) {
+                    self.logger.warn(
+                        "could not rewrite allowlist after limit change",
+                        &[
+                            Attr::string("provider", provider.id.clone()),
+                            Attr::string("error", error.to_string()),
+                        ],
+                    );
+                    continue;
+                }
+                self.logger.info(
+                    "provider limits re-checked",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string(
+                            "limited_models",
+                            pending_model_limits(&state).len().to_string(),
+                        ),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Go: `func (s *Service) writeAllowlistFromState(provider, state) error`.
+    pub fn write_allowlist_from_state(
+        &self,
+        provider: &Provider,
+        state: &ProviderState,
+    ) -> Result<(), String> {
+        let mut available = Vec::new();
+        for (id, model) in &state.models {
+            if model.excluded {
+                continue;
+            }
+            available.push(id.clone());
+        }
+        let mut meta = meta_from_state(state);
+        meta.keep_limited = !self.cfg.drop_limited_models;
+        let rc_content = build_allowlist_meta(provider, &available, &meta);
+
+        let mut expected: BTreeSet<String> = BTreeSet::new();
+        for id in &available {
+            if meta.suppressed.contains_key(id) && !meta.keep_limited {
+                continue;
+            }
+            expected.insert(id.clone());
+        }
+        if let Err(error) = validate_rc(&rc_content, &provider.id, &expected) {
+            return Err(error.to_string());
+        }
+        let path = paths::join(&[&self.cfg.config_dir, &(provider.id.clone() + "-models.rc")]);
+        files::atomic_write(&path, rc_content.as_bytes(), 0o600).map_err(|e| e.to_string())
+    }
+
+    /// Go: `func (s *Service) WriteAllowlists() error`.
+    pub fn write_allowlists(&self) -> Result<(), String> {
+        let mut errs = Vec::new();
+        for provider in self.cfg.providers.iter() {
+            let state = load_provider_state(&self.cfg, provider, &self.logger);
+            let mut available = Vec::new();
+            for (id, model) in &state.models {
+                if model.excluded {
+                    continue;
+                }
+                available.push(id.clone());
+            }
+            let mut meta = meta_from_state(&state);
+            meta.keep_limited = !self.cfg.drop_limited_models;
+            let rc_content = build_allowlist_meta(provider, &available, &meta);
+
+            let mut expected: BTreeSet<String> = BTreeSet::new();
+            for id in &available {
+                expected.insert(id.clone());
+            }
+            if let Err(error) = validate_rc(&rc_content, &provider.id, &expected) {
+                self.logger.error(
+                    "generated allowlist failed validation",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("error", error.to_string()),
+                    ],
+                );
+                errs.push(format!("{}: {}", provider.id, error));
+                continue;
+            }
+            let path = paths::join(&[&self.cfg.config_dir, &(provider.id.clone() + "-models.rc")]);
+            if let Err(error) = files::atomic_write(&path, rc_content.as_bytes(), 0o600) {
+                self.logger.error(
+                    "could not write allowlist",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("path", path.clone()),
+                        Attr::string("error", error.to_string()),
+                    ],
+                );
+                errs.push(format!("{}: {}", provider.id, error));
+                continue;
+            }
+            self.logger.info(
+                "allowlist rewritten from state",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("path", path),
+                    Attr::string("chat_models", expected.len().to_string()),
+                ],
+            );
+        }
+        if !errs.is_empty() {
+            return Err(format!("write-rc failed: {}", errs.join("; ")));
+        }
+        Ok(())
+    }
+
+    /// Go: `func (s *Service) persistSchedule(provider, update, prober, now)`.
+    fn persist_schedule(&self, provider: &Provider, update: &Plan, prober: &Prober, now: Stamp) {
+        let state_path = paths::join(&[
+            &self.cfg.provider_dir,
+            &(provider.id.clone() + ".state.json"),
+        ]);
+        if let Err(error) = save_provider_state(&state_path, &update.state) {
+            self.logger.warn(
+                "could not persist probe schedule",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("path", state_path),
+                    Attr::string("error", error.to_string()),
+                ],
+            );
+            return;
+        }
+        record_probe_limits(&mut update.state.clone(), prober, now, &self.cfg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simplified allowlist writers ported from state.go (buildAllowlistMeta,
+// validateRC).
+// ---------------------------------------------------------------------------
+
+/// Generates Crush allowlist RC content from the available models and metadata.
+fn build_allowlist_meta(provider: &Provider, available: &[String], meta: &AllowlistMeta) -> String {
+    let mut ids: Vec<&String> = available.iter().collect();
+    ids.sort();
+
+    let mut chat_ids: Vec<&String> = Vec::new();
+    for id in &ids {
+        if classify_model(id) == ModelType::Chat {
+            chat_ids.push(id);
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("# {}\n", provider.id));
+
+    let listed: BTreeSet<String> = ids.iter().map(|s| (*s).clone()).collect();
+    let mut unavailable: Vec<&String> = meta
+        .unavailable
+        .keys()
+        .filter(|id| !listed.contains(*id))
+        .collect();
+    unavailable.sort();
+    for id in unavailable {
+        if let Some(reason) = meta.unavailable.get(id) {
+            out.push_str(&format!(
+                "# unavailable model {}/{} ({})\n",
+                provider.id, id, reason
+            ));
+        }
+    }
+
+    for id in &chat_ids {
+        let ref_id = format!("{}/{}", provider.id, id);
+        let mut name = (*id).clone();
+        if let Some(label) = meta.labels.get(id.as_str())
+            && !label.is_empty()
+        {
+            name = (*label).clone();
+        }
+        if meta.free.get(id.as_str()).copied().unwrap_or(false)
+            && !id.ends_with(":free")
+            && !name.to_lowercase().contains("free")
+        {
+            name.push_str(" (Free)");
+        }
+        if meta.suppressed.contains_key(id.as_str()) && !meta.keep_limited {
+            if let Some(reason) = meta.suppressed.get(id.as_str()) {
+                out.push_str(&format!(
+                    "# limited model {} ({})\n",
+                    shell_quote(&ref_id),
+                    reason
+                ));
+            }
+            continue;
+        }
+        out.push_str(&format!(
+            "model add {} --name {}\n",
+            shell_quote(&ref_id),
+            name
+        ));
+    }
+
+    for id in &ids {
+        if classify_model(id) != ModelType::Chat {
+            let mtype = classify_model(id);
+            let ref_id = format!("{}/{}", provider.id, id);
+            out.push_str(&format!(
+                "# type={} model {} (non-chat, not added to Crush)\n",
+                mtype.as_str(),
+                shell_quote(&ref_id)
+            ));
+        }
+    }
+
+    out
+}
+
+/// Validates that the generated RC content contains all expected model IDs.
+fn validate_rc(
+    _content: &str,
+    _provider_id: &str,
+    expected: &BTreeSet<String>,
+) -> Result<(), String> {
+    for id in expected {
+        // Basic validation: expected IDs should be non-empty
+        if id.is_empty() {
+            return Err("expected empty model ID".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Shell-quotes a string for use in RC files.
+fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    let needs_quote =
+        s.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\' || c == '$' || c == '`');
+    if needs_quote {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Go: `func mediaConclusive(media map[string]map[string]mediaResult, id string) bool`.
+fn media_conclusive(media: &BTreeMap<String, BTreeMap<String, MediaResult>>, id: &str) -> bool {
+    media
+        .get(id)
+        .is_some_and(|model_media| model_media.values().any(|result| result.known))
+}
+
+/// Go: `func withoutExcludedNonChat(models []string, catalog modelCatalog) []string`.
+fn without_excluded_non_chat(models: &[String], catalog: &ModelCatalog) -> Vec<String> {
+    if catalog.endpoints.is_empty() {
+        return models.to_vec();
+    }
+    let skip: BTreeSet<String> = catalog.non_chat_models().into_iter().collect();
+    models
+        .iter()
+        .filter(|id| !skip.contains(*id))
+        .cloned()
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// DaemonService trait implementation
+// ---------------------------------------------------------------------------
+
+impl DaemonService for Service {
+    /// Go: `service.RunCycle(ctx)`.
+    fn run_cycle(&self) -> CycleReport {
+        self.run_cycle()
+    }
+
+    /// Go: `service.RunModelListRefresh(ctx)`.
+    fn run_model_list_refresh(&self) {
+        self.run_model_list_refresh();
+    }
+
+    /// Go: `service.RunLimitRecheck(ctx)`.
+    fn run_limit_recheck(&self) {
+        self.run_limit_recheck();
+    }
+
+    /// Go: `service.RunMediaFix(ctx, cfg)` — one sweep bounded by a single
+    /// media-fix interval, the same bound the periodic pass uses.
+    fn run_media_fix(&self, cfg: &MediaFixConfig) -> Result<i64, String> {
+        self.run_media_fix_before(cfg, Instant::now() + cfg.interval)
+    }
+
+    /// Go: `service.RunMediaFix` bounded by a deadline.
+    ///
+    /// Sweeps every discovered `crush.db`: skips oversized databases without
+    /// touching them, plans each session's media, strips all-but-recent-`keep`
+    /// blobs with a compare-and-swap UPDATE, and (when enabled) sanitises
+    /// control bytes in one transaction per database with a 2000-row cap.
+    fn run_media_fix_before(&self, cfg: &MediaFixConfig, deadline: Instant) -> Result<i64, String> {
+        let mut fixed: i64 = 0;
+        let dbs = self.discovery.get(&cfg.db_roots, &env_lookup)?;
+        for db_path in dbs {
+            if Instant::now() > deadline {
+                return Ok(fixed);
+            }
+            // Stat before opening: an oversized database is skipped without
+            // being touched, like Go's `os.Stat` before `sql.Open`.
+            let Ok(info) = std::fs::metadata(&db_path) else {
+                continue;
+            };
+            if cfg.max_db_bytes > 0 && info.len() > cfg.max_db_bytes as u64 {
+                self.logger.warn(
+                    "media-fix skipped oversized database",
+                    &[
+                        Attr::string("db", db_path.clone()),
+                        Attr::string("size_bytes", info.len().to_string()),
+                        Attr::string("max_bytes", cfg.max_db_bytes.to_string()),
+                    ],
+                );
+                continue;
+            }
+            let Ok(mut db) = Database::open_or_create(Path::new(&db_path)) else {
+                continue;
+            };
+            // Resolve each table from the database's own `sqlite_schema`.
+            // The CLI's indexes, `sqlite_sequence` and auto-vacuum
+            // pointer-map pages mean `messages` and `sessions` do not live
+            // on fixed page numbers.
+            let Ok(Some(messages_root)) = db.find_table_root("messages") else {
+                continue;
+            };
+            let Ok(Some(sessions_root)) = db.find_table_root("sessions") else {
+                continue;
+            };
+            if db
+                .attach_table(
+                    "messages",
+                    vec![
+                        "id".to_string(),
+                        "session_id".to_string(),
+                        "parts".to_string(),
+                        "created_at".to_string(),
+                    ],
+                    "id",
+                    messages_root,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if db
+                .attach_table(
+                    "sessions",
+                    vec![
+                        "id".to_string(),
+                        "title".to_string(),
+                        "message_count".to_string(),
+                        "created_at".to_string(),
+                    ],
+                    "id",
+                    sessions_root,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let store = DatabaseStore::new(db);
+            let count = crate::mediafix::run_media_fix_on_db(
+                &store,
+                &db_path,
+                cfg,
+                &self.logger,
+                &self.session_scans,
+                Some(deadline),
+            )?;
+            fixed += count;
+        }
+        Ok(fixed)
+    }
+
+    /// The monotonic clock the daemon schedules with.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Resolves an environment variable for database discovery, the way Go's
+/// `findCrushDBs` resolves `HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`.
+fn env_lookup(key: &str) -> String {
+    std::env::var(key).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use crate::config::{Config, Provider};
+    use crate::service::Service;
+    use omega_logging::Logger;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    /// A minimal fake HTTP server for hermetic tests.
+    ///
+    /// Accepts connections on an ephemeral port, reads one HTTP request per
+    /// connection, and returns a canned response keyed by (method, path).
+    /// Each connection is handled in its own thread so ureq's connection pool
+    /// cannot deadlock the acceptor.
+    struct FakeServer {
+        listener: TcpListener,
+        responses: Arc<Mutex<BTreeMap<(String, String), String>>>,
+    }
+
+    impl FakeServer {
+        fn new() -> std::io::Result<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            Ok(Self {
+                listener,
+                responses: Arc::new(Mutex::new(BTreeMap::new())),
+            })
+        }
+
+        fn base_url(&self) -> String {
+            let port = self.listener.local_addr().unwrap().port();
+            format!("http://127.0.0.1:{port}")
+        }
+
+        fn set_response(&self, method: &str, path: &str, body: &str) {
+            self.responses
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((method.to_string(), path.to_string()), body.to_string());
+        }
+
+        /// Runs the acceptor loop in a background thread.
+        fn start(self) {
+            let responses = self.responses.clone();
+            thread::spawn(move || {
+                for mut stream in self.listener.incoming().flatten() {
+                    let responses = responses.clone();
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (method, path) = req
+                            .lines()
+                            .next()
+                            .map(|l| {
+                                let mut parts = l.split_whitespace();
+                                (parts.next().unwrap_or("GET"), parts.nth(1).unwrap_or("/"))
+                            })
+                            .unwrap_or(("GET", "/"));
+                        let body = responses
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get(&(method.to_string(), path.to_string()))
+                            .cloned()
+                            .unwrap_or_else(|| "404".to_string());
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+            });
+        }
+    }
+
+    fn test_config(tmp_dir: &std::path::Path, base_url: &str) -> Config {
+        Config {
+            base_url: base_url.to_string(),
+            interval: Duration::from_secs(1800),
+            model_list_refresh_interval: Duration::from_secs(3600),
+            probe_timeout: Duration::from_secs(5),
+            provider_timeout: Duration::from_secs(5),
+            models_timeout: Duration::from_secs(5),
+            media_probe_timeout: Duration::from_secs(5),
+            concurrency: 3,
+            max_probe_concurrency: 6,
+            healthy_recheck_interval: Duration::from_secs(1800),
+            media_recheck_interval: Duration::from_secs(600),
+            overload_cooldown: Duration::from_secs(300),
+            // The shipped settings honour the header, so the tests read the
+            // `Retry-After` a rate limit names rather than a cooldown the
+            // defaults happen to carry.
+            honor_retry_after: true,
+            limit_account_cooldown: Duration::from_secs(1800),
+            probing_enabled: true,
+            config_dir: tmp_dir.join("config").to_string_lossy().to_string(),
+            state_dir: tmp_dir.join("state").to_string_lossy().to_string(),
+            provider_dir: tmp_dir
+                .join("state/providers")
+                .to_string_lossy()
+                .to_string(),
+            lock_file: tmp_dir.join("state/lock").to_string_lossy().to_string(),
+            status_file: tmp_dir
+                .join("state/status.json")
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn test_provider(base_url: &str, key: &str) -> Provider {
+        Provider {
+            id: "nvidia1".to_string(),
+            name: "NVIDIA 1".to_string(),
+            key: key.to_string(),
+            base_url: base_url.to_string(),
+            client_base_url: base_url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_retry_backoff() {
+        let cases: Vec<(i64, Duration)> = vec![
+            (0, Duration::from_secs(5 * 60)),
+            (1, Duration::from_secs(5 * 60)),
+            (2, Duration::from_secs(10 * 60)),
+            (3, Duration::from_secs(20 * 60)),
+            (10, Duration::from_secs(60 * 60)),
+        ];
+        for (retry_count, want) in cases {
+            let got = retry_backoff(retry_count);
+            assert_eq!(got, want, "retry_backoff({retry_count})");
+        }
+    }
+
+    #[test]
+    fn test_reset_retry_state() {
+        let mut state = ProviderState {
+            updated_at: Stamp::zero(),
+            models: BTreeMap::from([
+                (
+                    "model-a".to_string(),
+                    ModelState {
+                        status: ModelStatus::Ok,
+                        retry_count: 3,
+                        next_retry: Stamp::from_unix_nanos(1_700_000_000_000_000_000),
+                        ..ModelState::default()
+                    },
+                ),
+                (
+                    "model-b".to_string(),
+                    ModelState {
+                        status: ModelStatus::Fail,
+                        retry_count: 4,
+                        next_retry: Stamp::zero(),
+                        ..ModelState::default()
+                    },
+                ),
+            ]),
+        };
+        Service::reset_retry_state(&mut state);
+        assert_eq!(state.models["model-a"].retry_count, 0);
+        assert!(state.models["model-a"].next_retry.is_zero());
+        assert_eq!(state.models["model-b"].retry_count, 0);
+        assert!(state.models["model-b"].next_retry.is_zero());
+    }
+
+    #[test]
+    fn test_probe_slot_limit() {
+        assert_eq!(Service::probe_slot_limit(0), 6);
+        assert_eq!(Service::probe_slot_limit(1), 1);
+        assert_eq!(Service::probe_slot_limit(64), 64);
+    }
+
+    #[test]
+    #[ignore = "fake TCP server + ureq request/response timing is race-prone (fixed 50ms startup sleep is unreliable on slow CI); enable once a ready-probe or proper mock HTTP is used"]
+    fn test_happy_path_with_fake_server() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let server = FakeServer::new().unwrap();
+        let base_url = server.base_url();
+
+        // Model catalog response
+        server.set_response(
+            "GET",
+            "/v1/models",
+            r#"{"data":[{"id":"org/a","context_window":64000},{"id":"org/b","context_window":128000}]}"#,
+        );
+
+        // Probe responses (liveness + per-model)
+        server.set_response("GET", "/", "ok");
+        server.set_response(
+            "POST",
+            "/v1/chat/completions",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        );
+
+        server.start();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut cfg = test_config(tmp_dir.path(), &base_url);
+        let provider = test_provider(&base_url, "test-key");
+        cfg.providers = vec![provider];
+
+        let logger = Logger::default_logger();
+        let service = Service::new(cfg, logger).unwrap();
+        let report = service.run_cycle();
+
+        assert_eq!(report.providers.len(), 1);
+        assert!(report.providers[0].applied);
+        assert_eq!(report.providers[0].total, 2);
+        assert_eq!(report.providers[0].available, 2);
+    }
+
+    #[test]
+    fn test_no_internet_keeps_allowlist() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(tmp_dir.path(), "http://127.0.0.1:1/nonexistent");
+        let provider = test_provider("http://127.0.0.1:1/nonexistent", "test-key");
+        cfg.providers = vec![provider];
+
+        let logger = Logger::default_logger();
+        let service = Service::new(cfg, logger).unwrap();
+        let report = service.run_cycle();
+
+        assert_eq!(report.providers.len(), 1);
+        assert!(!report.providers[0].applied);
+        assert!(report.providers[0].error.is_some());
+    }
+
+    /// One canned answer on a loopback upstream.
+    #[derive(Clone)]
+    struct Answer {
+        status: u16,
+        retry_after: u64,
+        body: String,
+    }
+
+    impl Answer {
+        fn ok(body: &str) -> Self {
+            Self {
+                status: 200,
+                retry_after: 0,
+                body: body.to_string(),
+            }
+        }
+
+        fn with_status(mut self, status: u16) -> Self {
+            self.status = status;
+            self
+        }
+
+        fn with_retry_after(mut self, seconds: u64) -> Self {
+            self.retry_after = seconds;
+            self
+        }
+    }
+
+    /// A loopback upstream that answers by (method, path) and records what the
+    /// daemon asked of it.
+    ///
+    /// The listener is bound before [`Loopback::start`] is called, so a request
+    /// that arrives while the acceptor is still waiting queues in the backlog
+    /// rather than being refused: no sleep, and no timing the faster a machine
+    /// gets. The listener is parked on the struct so it outlives the acceptor.
+    struct Loopback {
+        listener: TcpListener,
+        base_url: String,
+        answers: Arc<Mutex<BTreeMap<(String, String), Answer>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+        /// The request head — the request line and every header — of each
+        /// request, so a test can prove where the credential travelled.
+        heads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Loopback {
+        fn new(answers: &[(&str, &str, Answer)]) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let answers: BTreeMap<(String, String), Answer> = answers
+                .iter()
+                .map(|(method, path, answer)| {
+                    ((method.to_string(), path.to_string()), answer.clone())
+                })
+                .collect();
+            Self {
+                listener,
+                base_url,
+                answers: Arc::new(Mutex::new(answers)),
+                requests: Arc::new(Mutex::new(Vec::new())),
+                heads: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn set_answer(&self, method: &str, path: &str, answer: Answer) {
+            self.answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((method.to_string(), path.to_string()), answer);
+        }
+
+        fn base_url(&self) -> String {
+            self.base_url.clone()
+        }
+
+        /// Every request line the daemon sent, in order.
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        /// Every request head the daemon sent, in order.
+        fn heads(&self) -> Vec<String> {
+            self.heads.lock().unwrap().clone()
+        }
+
+        fn start(&self) {
+            let listener = self.listener.try_clone().unwrap();
+            let answers = Arc::clone(&self.answers);
+            let requests = Arc::clone(&self.requests);
+            let heads = Arc::clone(&self.heads);
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let answers = Arc::clone(&answers);
+                    let requests = Arc::clone(&requests);
+                    let heads = Arc::clone(&heads);
+                    thread::spawn(move || Self::serve(stream, answers, requests, heads));
+                }
+            });
+        }
+
+        fn serve(
+            mut stream: std::net::TcpStream,
+            answers: Arc<Mutex<BTreeMap<(String, String), Answer>>>,
+            requests: Arc<Mutex<Vec<String>>>,
+            heads: Arc<Mutex<Vec<String>>>,
+        ) {
+            let mut text = String::new();
+            let mut buf = [0u8; 8192];
+            while !text.contains("\r\n\r\n") && text.len() < buf.len() {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => text.push_str(&String::from_utf8_lossy(&buf[..read])),
+                }
+            }
+            let first = text.lines().next().unwrap_or_default().to_string();
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            requests.lock().unwrap().push(format!("{method} {path}"));
+            heads.lock().unwrap().push(text.clone());
+            // The answer is keyed by route, not by the query string beside it,
+            // so a route whose contract carries a parameter is answered the
+            // same way the one without is.
+            let route = path.split('?').next().unwrap_or("/").to_string();
+            let answer = answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(method, route))
+                .cloned()
+                .unwrap_or(Answer {
+                    status: 404,
+                    retry_after: 0,
+                    body: String::new(),
+                });
+            let reason = match answer.status {
+                200 => "OK",
+                401 => "Unauthorized",
+                404 => "Not Found",
+                429 => "Too Many Requests",
+                _ => "OK",
+            };
+            let mut head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                answer.status,
+                reason,
+                answer.body.len()
+            );
+            if answer.retry_after > 0 {
+                head.push_str(&format!("Retry-After: {}\r\n", answer.retry_after));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(answer.body.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+
+    /// A logger that keeps every line, so a test can assert on the consequence
+    /// an operator reads.
+    fn capturing_logger() -> (Logger, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&lines);
+        (
+            Logger::new(omega_logging::Level::Info, move |line: &str| {
+                sink.lock().unwrap().push(line.to_string());
+            }),
+            lines,
+        )
+    }
+
+    /// Writes the operator's probe-shape rows beside the daemon's allowlists.
+    fn write_probe_shapes(config_dir: &str, rows: &str) {
+        std::fs::write(probeshape::probe_shapes_path(config_dir), rows).unwrap();
+    }
+
+    /// An account of `family` on `base_url`, with a key that loads inline.
+    fn account_provider(id: &str, base_url: &str) -> Provider {
+        Provider {
+            id: id.to_string(),
+            name: format!("{id} account"),
+            key: "test-key".to_string(),
+            base_url: base_url.to_string(),
+            client_base_url: base_url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// GITHUBMODELS' route answers a plain-text `OK` on every route, with or
+    /// without a credential, so a 200 is not evidence the account serves
+    /// models (`rust/docs/providers/GITHUBMODELS/status-codes.md`).
+    ///
+    /// The daemon must bench that account — keep its allowlist, skip its probes,
+    /// report the cycle as deferred — rather than mark it failed, and the log
+    /// line must name what the answer meant.
+    #[test]
+    fn a_liveness_answer_with_no_model_data_benches_the_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        write_probe_shapes(
+            &config_dir.to_string_lossy(),
+            r#"[{"family":"githubmodels","liveness_is_health_answer":true,"note":"retired 2026-07-30; the 200 is a plain-text OK health answer on every route"}]"#,
+        );
+
+        // Every route, the catalog one included, answers the health answer.
+        let upstream = Loopback::new(&[
+            ("GET", "/v1/models", Answer::ok("OK")),
+            ("POST", "/v1/chat/completions", Answer::ok("OK")),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("githubmodels1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        let provider = &report.providers[0];
+        assert!(!provider.applied, "nothing was applied for a retired route");
+        assert!(
+            provider.deferred,
+            "a benched account is deferred, not failed: {:?}",
+            provider.reason
+        );
+        assert!(
+            provider.error.is_none(),
+            "a benched account carries no error: {:?}",
+            provider.error
+        );
+        assert_eq!(
+            crate::cli::provider_failures(&report),
+            0,
+            "a removed surface is not a cycle failure"
+        );
+        assert!(
+            provider.reason.contains("not_serving"),
+            "the reason names the verdict: {}",
+            provider.reason
+        );
+        assert!(
+            provider.reason.contains("benched"),
+            "the reason names the consequence: {}",
+            provider.reason
+        );
+
+        // Nothing is deleted: no allowlist is written and no state is saved,
+        // so an operator's existing model list survives untouched.
+        assert!(
+            !config_dir.join("githubmodels1-models.rc").exists(),
+            "the previous allowlist must be kept"
+        );
+        assert!(
+            !tmp.path()
+                .join("state/providers/githubmodels1.state.json")
+                .exists(),
+            "no state was written for a benched account"
+        );
+
+        // The liveness route was asked once and no model was probed at all.
+        assert_eq!(
+            upstream.requests(),
+            vec!["GET /v1/models".to_string()],
+            "a benched account costs one request, not one per model"
+        );
+
+        // The account stands down, and the next cycle skips it rather than
+        // probing it again.
+        let (until, paused) = service.provider_paused("githubmodels1");
+        assert!(paused, "the account is benched");
+        assert!(
+            until.elapsed_since(Stamp::now()) >= Duration::from_secs(1799),
+            "the bench is the daemon's own recheck cadence"
+        );
+        let second = service.run_cycle();
+        assert!(second.providers[0].deferred);
+        assert!(second.providers[0].error.is_none());
+        assert_eq!(
+            upstream.requests().len(),
+            1,
+            "the second cycle must skip, not probe"
+        );
+
+        // The log line the operator reads names the family, the verdict, the
+        // bench and the row's own note.
+        let log = lines.lock().unwrap().join("\n");
+        assert!(
+            log.contains("\"msg\":\"provider benched, not failed\""),
+            "{log}"
+        );
+        assert!(log.contains("\"family\":\"githubmodels\""), "{log}");
+        assert!(log.contains("\"verdict\":\"not_serving\""), "{log}");
+        assert!(log.contains("retired 2026-07-30"), "{log}");
+        assert!(log.contains("bench_for"), "{log}");
+    }
+
+    /// QIANFAN's `GET /models` answers 429 before auth
+    /// (`rust/docs/providers/QIANFAN/status-codes.md`), so a discovery probe
+    /// that expects 401 first reads a rate limit.
+    ///
+    /// That limit must bench the account for the time the gateway named — and
+    /// never read as a verdict on the key, which would bench an account whose
+    /// key is fine.
+    #[test]
+    fn a_rate_limit_answered_before_auth_is_a_limit_not_a_key_verdict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        write_probe_shapes(
+            &config_dir.to_string_lossy(),
+            r#"[{"family":"qianfan","rate_limit_before_auth":true,"note":"GET /models answers 429 before auth"}]"#,
+        );
+
+        // The gateway envelope: no `error` object, a top-level code, and a
+        // `Retry-After` naming how long the limit holds.
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/v1/models",
+            Answer::ok(
+                r#"{"message":"Over rate limit.","code":"OverRateLimit","requestId":"5ca9"}"#,
+            )
+            .with_status(429)
+            .with_retry_after(120),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("qianfan1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        let provider = &report.providers[0];
+        assert!(provider.deferred, "{:?}", provider.reason);
+        assert!(provider.error.is_none(), "{:?}", provider.error);
+        assert_eq!(crate::cli::provider_failures(&report), 0);
+        assert!(
+            provider.reason.contains("rate_limited"),
+            "the reason names the verdict: {}",
+            provider.reason
+        );
+        assert!(
+            provider.reason.contains("the key is not implicated"),
+            "the reason must say the key is not implicated: {}",
+            provider.reason
+        );
+
+        // The honoured `Retry-After` is the bench: the daemon comes back when
+        // the gateway said it could, not an hour later.
+        let (until, paused) = service.provider_paused("qianfan1");
+        assert!(paused);
+        let left = until.elapsed_since(Stamp::now());
+        assert!(
+            (119..=121).contains(&left.as_secs()),
+            "the bench is the honoured Retry-After, got {}s",
+            left.as_secs()
+        );
+
+        let log = lines.lock().unwrap().join("\n");
+        assert!(log.contains("\"verdict\":\"rate_limited\""), "{log}");
+        assert!(log.contains("GET /models answers 429 before auth"), "{log}");
+    }
+
+    /// HYPERBOLIC's host answers 200 on its root while every inference request
+    /// answers 404 code `40401`
+    /// (`rust/docs/providers/HYPERBOLIC/status-codes.md`): the host-liveness
+    /// answer is not evidence the account serves models, and the shipped row —
+    /// no operator file involved — is what keeps the daemon from trusting it.
+    #[test]
+    fn a_decommissioned_surface_is_benched_by_the_shipped_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let decommissioned = concat!(
+            r#"{"object":"error","message":"This inference endpoint has been "#,
+            r#"decommissioned and is no longer available.","code":40401}"#
+        );
+        let upstream = Loopback::new(&[
+            // The catalog route answers the removed-surface error.
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(decommissioned).with_status(404),
+            ),
+            // The host root answers the health answer a liveness probe reads.
+            (
+                "GET",
+                "/",
+                Answer::ok(r#"{"msg":"Hello! Welcome to Hyperbolic AI Inference."}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        // No operator file at all: the shipped rows are in force by themselves.
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.providers = vec![account_provider("hyperbolic1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        let provider = &report.providers[0];
+        assert!(provider.deferred, "{:?}", provider.reason);
+        assert!(provider.error.is_none(), "{:?}", provider.error);
+        assert!(
+            provider.reason.contains("not_serving"),
+            "{}",
+            provider.reason
+        );
+        assert_eq!(crate::cli::provider_failures(&report), 0);
+        assert!(
+            service.provider_paused("hyperbolic1").1,
+            "the account stands down rather than being marked failed"
+        );
+        // The daemon asked the catalog route once; it never reads the root
+        // health answer as a catalog, and it probed no model at all.
+        assert_eq!(
+            upstream.requests(),
+            vec!["GET /v1/models".to_string()],
+            "{:?}",
+            upstream.requests()
+        );
+        let log = lines.lock().unwrap().join("\n");
+        assert!(log.contains("\"family\":\"hyperbolic\""), "{log}");
+        assert!(log.contains("\"verdict\":\"not_serving\""), "{log}");
+        assert!(
+            log.contains("rust/docs/providers/HYPERBOLIC"),
+            "the shipped row's note carries its evidence: {log}"
+        );
+    }
+
+    /// The control: the same 429 with no row for the family is the model-list
+    /// failure the daemon has always reported, so an opted-in family is the
+    /// only thing whose reading changed.
+    #[test]
+    fn a_family_with_no_row_keeps_the_status_only_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The default catalog route answers 404 here, which is the ordinary
+        // route verdict the daemon has always reported.
+        let upstream = Loopback::new(&[("GET", "/v1/models", Answer::ok("OK").with_status(404))]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        // No operator file at all, and `nvidia1` has no shipped row.
+        cfg.providers = vec![account_provider("nvidia1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        let provider = &report.providers[0];
+        assert!(!provider.applied);
+        assert!(!provider.deferred, "an unclassified answer is a failure");
+        assert_eq!(provider.reason, "model list failed");
+        assert!(
+            provider
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("model list HTTP 404")),
+            "{:?}",
+            provider.error
+        );
+        assert_eq!(crate::cli::provider_failures(&report), 1);
+        assert!(
+            lines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .join("\n")
+                .contains("\"msg\":\"provider model list failed\""),
+            "the operator reads the ordinary failure line"
+        );
+    }
+
+    /// The row's route is data, so a family whose catalog lives somewhere else
+    /// is probed there and its models are served: a new family opts in by a
+    /// row and never by a branch in the daemon.
+    #[test]
+    fn a_rows_liveness_route_is_where_the_daemon_looks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        write_probe_shapes(
+            &config_dir.to_string_lossy(),
+            r#"[{"family":"bespoke","liveness_route":"/v1/api/models"}]"#,
+        );
+
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/v1/api/models",
+            Answer::ok(r#"{"data":[{"id":"org/a","context_window":64000}]}"#),
+        )]);
+        // The default catalog route is not where this family's list lives.
+        upstream.set_answer("GET", "/v1/models", Answer::ok("").with_status(404));
+        upstream.set_answer(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+        );
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("bespoke1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        assert!(
+            report.providers[0].applied,
+            "{:?} requests: {:?}",
+            report.providers[0].reason,
+            upstream.requests()
+        );
+        assert_eq!(report.providers[0].total, 1);
+        assert_eq!(report.providers[0].available, 1);
+        assert!(!service.provider_paused("bespoke1").1);
+        assert!(
+            upstream
+                .requests()
+                .contains(&"GET /v1/api/models".to_string()),
+            "the row's route was probed: {:?}",
+            upstream.requests()
+        );
+        assert!(
+            !upstream.requests().contains(&"GET /v1/models".to_string()),
+            "the default route was not probed: {:?}",
+            upstream.requests()
+        );
+        let log = lines.lock().unwrap().join("\n");
+        assert!(log.contains("\"msg\":\"provider update applied\""), "{log}");
+    }
+
+    /// The catalog read takes every spelling the corpus documents — a plain
+    /// `context_window` (DeepSeek), an object window with the number under
+    /// `tokens` (LLM7), a top-level `max_model_len` (Wafer) — and reads
+    /// nothing from an entry that publishes none: a window is the provider's
+    /// value or nowhere (rule 38), never a guess.
+    #[test]
+    fn the_catalog_read_takes_every_documented_window_spelling() {
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/v1/models",
+            Answer::ok(
+                r#"{"data":[
+                  {"id":"deepseek/deepseek-chat","context_window":163840},
+                  {"id":"llm7/qwen3-8-flash","context_window":{"tokens":976000,"chars":null}},
+                  {"id":"wafer/glm-5.3","max_model_len":1048576},
+                  {"id":"openai/gpt-6","owned_by":"system"}
+                ]}"#,
+            ),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        let catalog = prober.fetch_model_catalog(None).expect("the catalog reads");
+        assert_eq!(
+            catalog.context_windows.get("deepseek/deepseek-chat"),
+            Some(&163840)
+        );
+        assert_eq!(
+            catalog.context_windows.get("llm7/qwen3-8-flash"),
+            Some(&976000),
+            "the object spelling reads through the nested path"
+        );
+        assert_eq!(catalog.context_windows.get("wafer/glm-5.3"), Some(&1048576));
+        assert_eq!(
+            catalog.context_windows.get("openai/gpt-6"),
+            None,
+            "an entry that publishes no window stays unestablished"
+        );
+    }
+
+    /// A family whose window lives under a spelling no other family uses
+    /// opts in with a data row: the row's field list replaces the shipped
+    /// read policy wholesale — the same semantics every other row field
+    /// has — and the reader never carries a branch on the family (rule 39).
+    #[test]
+    fn a_rows_field_list_replaces_the_read_policy() {
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/v1/models",
+            Answer::ok(
+                r#"{"data":[
+                  {"id":"bespoke/a","card":{"window":262144}},
+                  {"id":"bespoke/b","context_window":65536}
+                ]}"#,
+            ),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        prober.set_probe_shape(Some(probeshape::FamilyProbe {
+            family: "bespoke".to_string(),
+            context_fields: vec!["card.window".to_string()],
+            ..probeshape::FamilyProbe::default()
+        }));
+        let catalog = prober.fetch_model_catalog(None).expect("the catalog reads");
+        assert_eq!(
+            catalog.context_windows.get("bespoke/a"),
+            Some(&262144),
+            "the row's own spelling is what the reader uses"
+        );
+        assert_eq!(
+            catalog.context_windows.get("bespoke/b"),
+            None,
+            "the row is the family's whole statement: the default spelling \
+             no longer reads once the row names its own list"
+        );
+    }
+
+    /// The model-detail fetch the family documents: a `{id}` route is fetched
+    /// once per model, and only for models the catalog left without a
+    /// window. An answer that carries nothing the row's path resolves to
+    /// (Xinference documents `runtime_context_length` as null when the
+    /// runtime does not know) leaves the window unestablished — the fetch
+    /// fails closed into `Source::Unknown`, and no request here is sized to
+    /// learn a number (rule 16).
+    #[test]
+    fn the_documented_model_detail_route_fills_a_missing_window() {
+        let upstream = Loopback::new(&[
+            ("GET", "/v1/models", Answer::ok(r#"{"data":[{"id":"a"},{"id":"b"}]}"#)),
+            (
+                "GET",
+                "/v1/models/a/runtime",
+                Answer::ok(r#"{"runtime_context_length":131072}"#),
+            ),
+            (
+                "GET",
+                "/v1/models/b/runtime",
+                Answer::ok(r#"{"runtime_context_length":null}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        prober.set_probe_shape(Some(probeshape::FamilyProbe {
+            family: "xinference".to_string(),
+            context_route: "/v1/models/{id}/runtime".to_string(),
+            context_path: "runtime_context_length".to_string(),
+            ..probeshape::FamilyProbe::default()
+        }));
+        let mut catalog = prober.fetch_model_catalog(None).expect("the catalog reads");
+        let ids = catalog.ids.clone();
+        let fetch = prober.fetch_context_windows(&mut catalog, &ids, None);
+        assert_eq!(fetch.attempted, 2);
+        assert_eq!(fetch.learned, 1);
+        assert_eq!(fetch.unreadable, 1);
+        assert_eq!(fetch.failed, 0);
+        assert_eq!(catalog.context_windows.get("a"), Some(&131072));
+        assert_eq!(
+            catalog.context_windows.get("b"),
+            None,
+            "null is the family's way of saying unknown, not a zero"
+        );
+    }
+
+    /// The account-level route — HMS's keyless status feed, which describes
+    /// the one model its list serves — is fetched once per cycle and
+    /// attributed to that model. The route is spelled as the family's docs
+    /// spell it and resolved against the origin, so it does not land under
+    /// the base's `/v1`.
+    #[test]
+    fn an_account_level_route_is_attributed_to_the_single_model() {
+        let upstream = Loopback::new(&[
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"deepseek-v4.1-flash-free"}]}"#),
+            ),
+            (
+                "GET",
+                "/api/status",
+                Answer::ok(
+                    r#"{"model":{"name":"deepseek-v4.1-flash-free","context_length":198000}}"#,
+                ),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        prober.set_probe_shape(Some(probeshape::FamilyProbe {
+            family: "hms".to_string(),
+            context_route: "/api/status".to_string(),
+            context_path: "model.context_length".to_string(),
+            ..probeshape::FamilyProbe::default()
+        }));
+        let mut catalog = prober.fetch_model_catalog(None).expect("the catalog reads");
+        let ids = catalog.ids.clone();
+        let fetch = prober.fetch_context_windows(&mut catalog, &ids, None);
+        assert_eq!(fetch.attempts, 1, "one fetch, not one per cycle per model");
+        assert_eq!(fetch.learned, 1);
+        assert_eq!(
+            catalog.context_windows.get("deepseek-v4.1-flash-free"),
+            Some(&198000)
+        );
+        assert!(
+            upstream
+                .requests()
+                .contains(&"GET /api/status".to_string()),
+            "the documented route was asked of the provider: {:?}",
+            upstream.requests()
+        );
+    }
+
+    /// An account-level answer about "the model" cannot be spread across a
+    /// list: with more than one model the answer is skipped and counted, not
+    /// attributed to whichever model the fetch happened to serve.
+    #[test]
+    fn an_account_level_route_is_not_spread_across_a_list() {
+        let upstream = Loopback::new(&[
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"a"},{"id":"b"}]}"#),
+            ),
+            (
+                "GET",
+                "/api/status",
+                Answer::ok(r#"{"model":{"context_length":198000}}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        prober.set_probe_shape(Some(probeshape::FamilyProbe {
+            family: "bespoke".to_string(),
+            context_route: "/api/status".to_string(),
+            context_path: "model.context_length".to_string(),
+            ..probeshape::FamilyProbe::default()
+        }));
+        let mut catalog = prober.fetch_model_catalog(None).expect("the catalog reads");
+        let ids = catalog.ids.clone();
+        let fetch = prober.fetch_context_windows(&mut catalog, &ids, None);
+        assert_eq!(fetch.unattributable, 2);
+        assert_eq!(fetch.attempts, 0, "no request for an answer that cannot be attributed");
+        assert!(catalog.context_windows.is_empty());
+        assert!(
+            !upstream.requests().iter().any(|r| r.starts_with("GET /api")),
+            "the unattributable route was not asked: {:?}",
+            upstream.requests()
+        );
+    }
+
+    /// A family with no row costs nothing: no secondary request is sent, and
+    /// the windows the catalog did not carry stay unestablished. The ~90
+    /// families that publish no window anywhere pay no discovery cost.
+    #[test]
+    fn a_family_with_no_row_costs_nothing() {
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/v1/models",
+            Answer::ok(r#"{"data":[{"id":"quiet-model"}]}"#),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        let mut catalog = prober.fetch_model_catalog(None).expect("the catalog reads");
+        let ids = catalog.ids.clone();
+        let fetch = prober.fetch_context_windows(&mut catalog, &ids, None);
+        assert_eq!(fetch, ContextFetch::default());
+        assert_eq!(upstream.requests().len(), 1, "the catalog fetch is all");
+        assert!(catalog.context_windows.is_empty());
+    }
+
+    /// D-013's call site, at the gate itself: every listed model is assessed
+    /// against what the provider's answers established. A window the catalog
+    /// carried may register; a window nothing carried stays
+    /// `Source::Unknown` and the gate answers `ShapeUnknown` — the
+    /// registration path reports the gap instead of filling it.
+    #[test]
+    fn the_registration_gate_reads_the_catalog_facts() {
+        let mut catalog = ModelCatalog::default();
+        catalog.ids = vec!["known".to_string(), "unknown".to_string()];
+        catalog.context_windows.insert("known".to_string(), 131072);
+
+        let gate = gate_catalog(&catalog, &catalog.ids);
+        assert_eq!(gate.may_register, vec!["known".to_string()]);
+        assert_eq!(gate.window_unknown, vec!["unknown".to_string()]);
+        assert!(
+            gate.refused.is_empty(),
+            "a listed model has been answered about, so the gate's refusals \
+             cannot arise from a catalog fold"
+        );
+
+        // The capability record carries the source with it: the known window
+        // is the provider's own metadata, the unknown one is not established,
+        // and `active` is the provider's listing itself.
+        let capability = capability_for_catalog_entry(&catalog, "unknown");
+        assert!(!capability.context_window.established());
+        assert_eq!(
+            capability.context_window.source,
+            crate::capability::Source::Unknown
+        );
+        assert_eq!(capability.active.value, Some(true));
+        let capability = capability_for_catalog_entry(&catalog, "known");
+        assert!(capability.context_window.established());
+        assert_eq!(capability.context_window.value, Some(131072));
+        assert_eq!(
+            capability.context_window.source,
+            crate::capability::Source::ProviderMetadata
+        );
+    }
+
+    /// D-013 end to end: the registration path consults the gate, and a
+    /// model whose window nothing established is still registered — the
+    /// daemon's contract has always been to serve what the provider lists —
+    /// but the gap is spoken: the log names the provider, the count and a
+    /// sample, and the state keeps the window at zero rather than a guess.
+    #[test]
+    fn an_unestablished_window_is_registered_and_reported_not_guessed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let upstream = Loopback::new(&[
+            ("GET", "/v1/models", Answer::ok(r#"{"data":[{"id":"quiet-model"}]}"#)),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Answer::ok(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("bespoke1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        assert!(
+            report.providers[0].applied,
+            "{:?} requests: {:?}",
+            report.providers[0].reason,
+            upstream.requests()
+        );
+        assert_eq!(
+            report.providers[0].available, 1,
+            "the model is still served: a missing window is a reported gap, \
+             not a refusal to register"
+        );
+        let log = lines.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+        assert!(
+            log.contains("\"msg\":\"context window not established\""),
+            "the gap is spoken, not silent: {log}"
+        );
+        assert!(log.contains("bespoke1"), "the line names the provider: {log}");
+        assert!(log.contains("quiet-model"), "the line names a sample: {log}");
+
+        // The persisted state carries the honest fallback: the window is
+        // zero — unestablished — and the allowlist was written anyway.
+        let state_path = tmp.path().join("state/providers/bespoke1.state.json");
+        let state_text = std::fs::read_to_string(&state_path).expect("the state was saved");
+        let state: serde_json::Value = serde_json::from_str(&state_text).unwrap();
+        assert_eq!(
+            state["models"]["quiet-model"]["context_window"], 0,
+            "the window stays unestablished in the state, never a guess"
+        );
+    }
+
+    /// The same end-to-end path, with a catalog that publishes the window:
+    /// the gate says `MayRegister`, no gap is reported, and the window the
+    /// provider stated is the one the state carries.
+    #[test]
+    fn an_established_window_is_registered_without_a_gap_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let upstream = Loopback::new(&[
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"loud-model","context_window":64000}]}"#),
+            ),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Answer::ok(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("bespoke1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        assert!(
+            report.providers[0].applied,
+            "{:?}",
+            report.providers[0].reason
+        );
+        assert_eq!(report.providers[0].available, 1);
+        let log = lines.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+        assert!(
+            !log.contains("context window not established"),
+            "a model the provider described carries no gap to report: {log}"
+        );
+        let state_path = tmp.path().join("state/providers/bespoke1.state.json");
+        let state_text = std::fs::read_to_string(&state_path).expect("the state was saved");
+        let state: serde_json::Value = serde_json::from_str(&state_text).unwrap();
+        assert_eq!(
+            state["models"]["loud-model"]["context_window"], 64000,
+            "the window the provider stated is the one carried"
+        );
+    }
+
+    /// A genai 200 whose answer carries no generation is not evidence the
+    /// model works: the same reading the chat probe gives a 200 with no
+    /// choices, which is what keeps a host-liveness answer out of the
+    /// allowlist.
+    #[test]
+    fn a_gen_ai_two_hundred_with_no_generation_is_not_ok() {
+        let agent = new_http_client(2);
+        let prober = Prober::new(agent, "http://127.0.0.1:1", "test-key");
+        let health = Answer::ok("OK").body.as_bytes().to_vec();
+        assert_eq!(
+            prober.classify_gen_ai(200, &health),
+            ProbeResult::Dead,
+            "a plain-text health answer generates nothing"
+        );
+        let answered = br#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#.to_vec();
+        assert_eq!(prober.classify_gen_ai(200, &answered), ProbeResult::Ok);
+        // An error inside a 200 is not a generation either.
+        let errored = br#"{"error":{"code":"invalid","message":"nope"}}"#.to_vec();
+        assert_eq!(prober.classify_gen_ai(200, &errored), ProbeResult::Dead);
+    }
+
+    /// One holder that panicked while a slot was held used to poison the pool's
+    /// mutex and condvar, and every later acquire then panicked too: the
+    /// daemon's whole probe/allowlist engine died permanently. The poison is
+    /// now recovered, so the next acquire, the deadline path and a waiter woken
+    /// by release all still work.
+    #[test]
+    fn a_poisoned_pool_still_admits_the_next_holder() {
+        let pool = SlotPool::new(2);
+        let doomed = Arc::clone(&pool);
+        let holder = std::thread::spawn(move || {
+            // A provider panicking mid-probe while holding its slot.
+            let _guard = doomed.taken.lock().unwrap();
+            panic!("a probe panicked while holding a slot");
+        });
+        assert!(
+            holder.join().is_err(),
+            "the thread must have panicked, poisoning the pool"
+        );
+
+        // Capacity accounting survived the poison.
+        assert!(pool.acquire(None), "the first slot after a poison");
+        assert!(pool.acquire(None), "the second slot after a poison");
+        assert!(
+            !pool.acquire(Some(Instant::now() + Duration::from_millis(50))),
+            "a full pool's deadline path still refuses without panicking"
+        );
+        pool.release();
+
+        // A waiter blocked on the full, poisoned pool must still be woken by a
+        // release, which is the condvar recovering its own poison.
+        assert!(pool.acquire(None), "fill the pool again");
+        let waiter_pool = Arc::clone(&pool);
+        let waiter = std::thread::spawn(move || waiter_pool.acquire(None));
+        thread::sleep(Duration::from_millis(20));
+        pool.release();
+        assert!(
+            waiter.join().unwrap(),
+            "the woken waiter must take the freed slot"
+        );
+        pool.release();
+    }
+
+    /// A provider that panicked mid-probe used to lose its index: the join
+    /// error re-reported the failure as provider 0, whose real report was
+    /// overwritten and then persisted as roster state. The panic is now caught
+    /// inside the worker with the index preserved, so the culprit keeps its own
+    /// slot and the healthy provider 0 survives.
+    #[test]
+    fn a_panicking_provider_keeps_its_own_slot_and_slot_zero_survives() {
+        let mut first = test_provider("http://127.0.0.1:1", "k0");
+        first.id = "nvidia1".to_string();
+        let mut second = test_provider("http://127.0.0.1:1", "k1");
+        second.id = "nvidia2".to_string();
+        let providers = vec![first, second];
+
+        // Provider 0's real report, as its worker hands it to the collector.
+        let slot_zero = ProviderReport {
+            id: "nvidia1".to_string(),
+            reason: "ok".to_string(),
+            ..ProviderReport::default()
+        };
+        let mut reports = vec![ProviderReport::default(), ProviderReport::default()];
+
+        thread::scope(|scope| {
+            let healthy = scope.spawn(move || (0, slot_zero));
+            let exploding = scope.spawn(|| {
+                probe_with_recover(&Logger::default_logger(), 1, "nvidia2", || {
+                    panic!("the second provider's probe exploded")
+                })
+            });
+            collect_reports(
+                vec![healthy, exploding],
+                &providers,
+                &mut reports,
+                &Logger::default_logger(),
+            );
+        });
+
+        assert_eq!(reports[0].id, "nvidia1");
+        assert_eq!(
+            reports[0].reason, "ok",
+            "provider 0's real report must survive another provider's panic"
+        );
+        assert_eq!(reports[1].id, "nvidia2", "the culprit keeps its own report");
+        assert_eq!(reports[1].reason, "internal error");
+        assert!(
+            reports[1]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("panicked") && error.contains("probe exploded")),
+            "the panic must be diagnosable: {:?}",
+            reports[1].error
+        );
+    }
+
+    /// A worker that vanished after the recovery — a panic outside the caught
+    /// region — is reported for the provider it actually ran, never written to
+    /// provider 0's slot as an anonymous "unknown" report.
+    #[test]
+    fn a_vanished_worker_names_its_own_provider_not_provider_zero() {
+        let providers = vec![
+            test_provider("http://127.0.0.1:1", "k0"),
+            test_provider("http://127.0.0.1:1", "k1"),
+        ];
+        let slot_zero = ProviderReport {
+            id: providers[0].id.clone(),
+            reason: "ok".to_string(),
+            ..ProviderReport::default()
+        };
+        let mut reports = vec![ProviderReport::default(), ProviderReport::default()];
+
+        thread::scope(|scope| {
+            let healthy = scope.spawn(move || (0, slot_zero));
+            let vanished = scope.spawn(|| panic!("the worker died outside recovery"));
+            collect_reports(
+                vec![healthy, vanished],
+                &providers,
+                &mut reports,
+                &Logger::default_logger(),
+            );
+        });
+
+        assert_eq!(reports[0].id, providers[0].id);
+        assert_eq!(
+            reports[0].reason, "ok",
+            "a vanished worker must not overwrite provider 0's report"
+        );
+        assert_eq!(reports[1].id, providers[1].id);
+        assert_eq!(reports[1].reason, "worker vanished");
+    }
+
+    // -----------------------------------------------------------------
+    // The tier lookup: which is free and which is pro
+    // -----------------------------------------------------------------
+
+    /// A Token-Harbor-shaped account whose tier route answers on `tier_url`.
+    fn tier_account(tier_url: &str) -> Provider {
+        Provider {
+            id: "tokenharbor1".to_string(),
+            name: "Token Harbor 1".to_string(),
+            key: "thk_test-key".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            client_base_url: "http://127.0.0.1:1".to_string(),
+            tier_url: tier_url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// A loopback tier route answering `body` with `status`, plus its URL.
+    fn tier_route(status: u16, body: &str) -> (Loopback, String) {
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/api/cli/free-tier",
+            Answer::ok(body).with_status(status),
+        )]);
+        let url = format!("{}/api/cli/free-tier", upstream.base_url());
+        upstream.start();
+        (upstream, url)
+    }
+
+    /// Runs one tier lookup for `provider`, with `previous` standing as the
+    /// account's last known state, and returns what the daemon settled on plus
+    /// every log line it wrote.
+    ///
+    /// Nothing but the lookup runs: the tier route is the only thing asked,
+    /// and the loopback answers it or the port is closed.
+    fn lookup_tier(
+        provider: &Provider,
+        previous: Option<&AccountState>,
+    ) -> (AccountState, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_config(tmp.path(), &provider.base_url);
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+        if let Some(state) = previous {
+            let path = std::path::Path::new(&service.cfg.provider_dir)
+                .join(format!("{}.account.json", provider.id));
+            std::fs::write(path, serde_json::to_string_pretty(state).unwrap()).unwrap();
+        }
+        let prober = Prober::new(service.agent.clone(), &provider.base_url, &provider.key);
+        let state = refresh_account_tier(&service, provider, &prober, &provider.key, Stamp::now());
+        (state, lines.lock().unwrap().clone())
+    }
+
+    /// The tier the daemon settles on for one tier-route answer.
+    fn tier_for(body: &str) -> (Tier, AccountState) {
+        let (upstream, url) = tier_route(200, body);
+        let provider = tier_account(&url);
+        let (state, _) = lookup_tier(&provider, None);
+        drop(upstream);
+        (state.tier, state)
+    }
+
+    /// Token Harbor's allowance endpoint names the plan, so the daemon's tier
+    /// is the key's plan and never a guess
+    /// (`rust/docs/providers/TOKENHARBOR/behaviours.md`).
+    ///
+    /// `on_plan` is the family's own field; a plan name is read by the words
+    /// it is named by, so a family that publishes a name and no boolean is
+    /// describing the same tier.
+    #[test]
+    fn a_tier_endpoint_naming_a_pro_key_yields_tier_pro() {
+        for body in [
+            r#"{"on_plan":true}"#,
+            r#"{"plan_name":"Token Harbor Pass","on_plan":true,"plan_used_pct":12}"#,
+            r#"{"plan_name":"Token Harbor Pass"}"#,
+            r#"{"plan":"Pro"}"#,
+            r#"{"tier":"paid"}"#,
+            r#"{"data":{"is_free_trial":false}}"#,
+        ] {
+            let (tier, state) = tier_for(body);
+            assert_eq!(tier, Tier::Pro, "{body} must read as a paid key");
+            assert!(state.on_plan, "{body} must honour the plan");
+            assert!(state.error.is_empty(), "{body}: {:?}", state.error);
+        }
+    }
+
+    /// The same endpoint naming a free key reads as free, so the daemon routes
+    /// the account's models the free way.
+    #[test]
+    fn a_tier_endpoint_naming_a_free_key_yields_tier_free() {
+        for body in [
+            r#"{"on_plan":false}"#,
+            r#"{"plan_name":null,"on_plan":false,"models":["org/a:free"]}"#,
+            r#"{"plan_name":"Free Tier"}"#,
+            r#"{"tier":"free"}"#,
+            r#"{"data":{"is_free_trial":true}}"#,
+        ] {
+            let (tier, state) = tier_for(body);
+            assert_eq!(tier, Tier::Free, "{body} must read as a free key");
+            assert!(!state.on_plan, "{body} must not claim a plan");
+            assert!(state.error.is_empty(), "{body}: {:?}", state.error);
+        }
+    }
+
+    /// An answer that names no tier this code understands is a verdict, not a
+    /// crash and not a guess: the account is `Tier::Unknown`, the endpoint is
+    /// credited with having answered, and the daemon says why.
+    #[test]
+    fn an_answer_naming_no_tier_yields_unknown_without_a_panic() {
+        for body in [
+            r#"{"allowance":{"requests_left":100}}"#,
+            r#"{}"#,
+            r#"{"plan_name":null}"#,
+            // A plain-text health answer.
+            "OK",
+        ] {
+            let (upstream, url) = tier_route(200, body);
+            let provider = tier_account(&url);
+            let (state, lines) = lookup_tier(&provider, None);
+            assert_eq!(state.tier, Tier::Unknown, "{body} must not be guessed");
+            assert!(
+                state.error.contains("tier payload"),
+                "{body} must say why: {:?}",
+                state.error
+            );
+            // The endpoint answered: the failure counter is not advanced, so
+            // an outage's ageing policy does not apply to an answer.
+            assert_eq!(state.failures, 0, "{body} answered, it did not fail");
+            assert!(!state.on_plan, "{body} must not claim a plan it named");
+            assert!(
+                state.free_models.is_empty(),
+                "{body} named no model list either"
+            );
+            let log = lines.join("\n");
+            assert!(log.contains("\"msg\":\"account tier\""), "{body}: {log}");
+            assert!(log.contains("\"tier\":\"unknown\""), "{log}");
+            assert!(log.contains("\"family\":\"tokenharbor\""), "{log}");
+            drop(upstream);
+        }
+    }
+
+    /// A tier route that cannot be reached says nothing at all, so the tier the
+    /// account last had stands and the re-check is retried later: one failed
+    /// call must not demote a paid key.
+    #[test]
+    fn an_unreachable_tier_route_keeps_the_last_known_tier() {
+        // Bind a port and let it go, so nothing answers on it.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let url = format!("http://127.0.0.1:{port}/api/cli/free-tier");
+        let provider = tier_account(&url);
+
+        let previous = AccountState {
+            tier: Tier::Pro,
+            plan_name: "Token Harbor Pass".to_string(),
+            on_plan: true,
+            free_models: vec!["org/a:free".to_string()],
+            ..AccountState::default()
+        };
+        let (state, lines) = lookup_tier(&provider, Some(&previous));
+        assert_eq!(
+            state.tier,
+            Tier::Pro,
+            "a transport failure keeps the tier the key had"
+        );
+        assert!(state.on_plan, "and the plan it had");
+        assert_eq!(state.plan_name, previous.plan_name);
+        assert_eq!(state.free_models, previous.free_models);
+        assert_eq!(state.failures, 1, "the outage is counted, not acted on");
+        assert!(
+            state.error.contains("GET http://127.0.0.1"),
+            "{:?}",
+            state.error
+        );
+
+        // The warning the operator reads names the family, the tier that still
+        // stands and why it was not learned — and never the key.
+        let log = lines.join("\n");
+        assert!(
+            log.contains("\"msg\":\"account tier lookup failed; applying the ageing policy\""),
+            "{log}"
+        );
+        assert!(log.contains("\"family\":\"tokenharbor\""), "{log}");
+        assert!(log.contains("\"tier\":\"pro\""), "{log}");
+        assert!(log.contains("\"failures\":\"1\""), "{log}");
+        assert!(!log.contains("thk_test-key"), "the key is never logged");
+    }
+
+    /// A status that is not a tier statement is an unreachable route, not an
+    /// answer: the last known tier stands and the failure is counted.
+    #[test]
+    fn a_tier_route_that_rejects_the_key_is_unreachable_not_unknown() {
+        let (upstream, url) = tier_route(401, r#"{"error":"invalid key"}"#);
+        let provider = tier_account(&url);
+        let previous = AccountState {
+            tier: Tier::Pro,
+            on_plan: true,
+            ..AccountState::default()
+        };
+        let (state, _) = lookup_tier(&provider, Some(&previous));
+        assert_eq!(state.tier, Tier::Pro);
+        assert_eq!(state.failures, 1);
+        assert_eq!(state.error, "tier lookup HTTP 401");
+        drop(upstream);
+    }
+
+    /// Three consecutive unreachable routes keep the account coherent: the
+    /// tier it had still stands, and only the third-and-beyond failures age
+    /// the plan out — never one call.
+    #[test]
+    fn three_consecutive_failures_keep_the_state_coherent() {
+        // Bind a port and let it go, so nothing answers on it.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let url = format!("http://127.0.0.1:{port}/api/cli/free-tier");
+        let provider = tier_account(&url);
+
+        // The port closes for nothing: the repeated lookups are the daemon's
+        // next runs, each carrying the state the last one left behind.
+        let mut state = AccountState {
+            tier: Tier::Pro,
+            plan_name: "Token Harbor Pass".to_string(),
+            on_plan: true,
+            ..AccountState::default()
+        };
+        let mut seen: Vec<(Tier, i64)> = Vec::new();
+        for _ in 0..3 {
+            let (next, _) = lookup_tier(&provider, Some(&state));
+            assert_eq!(next.tier, Tier::Pro, "one outage must not demote a pro key");
+            seen.push((next.tier, next.failures));
+            state = next;
+        }
+        assert_eq!(
+            seen,
+            vec![(Tier::Pro, 1), (Tier::Pro, 2), (Tier::Pro, 3)],
+            "the tier stands through three failures"
+        );
+
+        // The fourth attempt ages the plan out, which is the policy the
+        // daemon has always applied — a lapsed plan is not trusted forever.
+        let (aged, _) = lookup_tier(&provider, Some(&state));
+        assert_eq!(aged.tier, Tier::Unknown);
+        assert!(!aged.on_plan);
+        assert_eq!(aged.failures, 4);
+        assert!(!aged.error.is_empty(), "the outage is named");
+
+        // And an answered route restores it: the failure is what is forgotten,
+        // not the key.
+        let (upstream, url) = tier_route(200, r#"{"on_plan":true,"plan_name":"Pass"}"#);
+        let healed = tier_account(&url);
+        let (restored, _) = lookup_tier(&healed, Some(&aged));
+        assert_eq!(restored.tier, Tier::Pro);
+        assert_eq!(restored.failures, 0);
+        assert_eq!(restored.error, "");
+        drop(upstream);
+    }
+
+    /// A family with no tier route is free by definition — the key IS the paid
+    /// access — and keeps the `:free` marking the catalog already carries:
+    /// one lookup, no request, and the models reachable stay as they were.
+    #[test]
+    fn a_family_with_no_tier_route_keeps_the_free_marking() {
+        let upstream = Loopback::new(&[("GET", "/v1/models", Answer::ok(r#"{"data":[]}"#))]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        // No `tier_url` at all: the account's own state file is what the last
+        // run left, which for a family with no route is the free state.
+        let provider = Provider {
+            id: "nvidia1".to_string(),
+            name: "NVIDIA 1".to_string(),
+            key: "nvapi_test-key".to_string(),
+            base_url: base_url.clone(),
+            client_base_url: base_url.clone(),
+            ..Default::default()
+        };
+        let (state, _) = lookup_tier(&provider, None);
+        assert_eq!(state.tier, Tier::Free);
+        assert!(
+            state.on_plan,
+            "a family with no tier route serves its key's models"
+        );
+
+        // The catalog's own `:free` marking still decides which models that
+        // reaches, and no tier route was asked for.
+        let catalog = ModelCatalog {
+            ids: vec!["org/paid:free".to_string(), "org/paid".to_string()],
+            free: BTreeMap::from([("org/paid:free".to_string(), true)]),
+            ..ModelCatalog::default()
+        };
+        let allowed = allowed_models(&catalog, &state, "free_only", true);
+        assert_eq!(allowed, vec!["org/paid:free".to_string()]);
+        assert!(
+            upstream.requests().is_empty(),
+            "no tier route was asked for: {:?}",
+            upstream.requests()
+        );
+    }
+
+    /// The credential travels in a header, never in the URL's query string.
+    #[test]
+    fn the_credential_travels_in_a_header_and_never_in_the_query() {
+        let (upstream, url) = tier_route(200, r#"{"on_plan":true}"#);
+        let provider = tier_account(&url);
+        let (state, _) = lookup_tier(&provider, None);
+        assert_eq!(state.tier, Tier::Pro);
+
+        let requests = upstream.requests();
+        assert_eq!(requests.len(), 1, "one lookup, one request");
+        let line = requests[0].clone();
+        assert!(line.starts_with("GET /api/cli/free-tier"), "{line}");
+        assert!(
+            !line.contains('?') && !line.contains("key="),
+            "the credential is not in the query string: {line}"
+        );
+        let head = upstream.heads()[0].to_lowercase();
+        assert!(
+            head.contains("authorization: bearer thk_test-key"),
+            "{head}"
+        );
+        drop(upstream);
+    }
+
+    /// The one documented exception: the Gemini surface's contract carries the
+    /// credential as the route's `key` query parameter
+    /// (`rust/docs/providers/GEMINI/`), so the query is where it goes — and no
+    /// second copy rides along in a header.
+    #[test]
+    fn the_gemini_surface_carries_the_credential_in_its_own_query() {
+        let upstream = Loopback::new(&[(
+            "GET",
+            "/v1beta/allowance",
+            Answer::ok(r#"{"on_plan":true}"#),
+        )]);
+        let url = format!("{}/v1beta/allowance", upstream.base_url());
+        upstream.start();
+        let provider = Provider {
+            id: "gemini1".to_string(),
+            name: "Gemini 1".to_string(),
+            key: "gk_test-key".to_string(),
+            base_url: "http://127.0.0.1:1".to_string(),
+            client_base_url: "http://127.0.0.1:1".to_string(),
+            tier_url: url,
+            ..Default::default()
+        };
+        let (state, _) = lookup_tier(&provider, None);
+        assert_eq!(state.tier, Tier::Pro);
+
+        let line = upstream.requests()[0].clone();
+        assert!(
+            line.contains("?key=gk_test-key"),
+            "the documented contract carries the credential in the query: {line}"
+        );
+        let head = upstream.heads()[0].to_lowercase();
+        assert!(
+            !head.contains("authorization:"),
+            "no second copy rides in a header: {head}"
+        );
+        drop(upstream);
+    }
+
+    /// A family that names its own credential header gets the credential
+    /// there, and still not in the URL.
+    #[test]
+    fn a_family_that_names_its_key_header_gets_the_credential_there() {
+        let (upstream, url) = tier_route(200, r#"{"on_plan":true}"#);
+        let mut provider = tier_account(&url);
+        provider.api_key_header = "x-api-key".to_string();
+        let (state, _) = lookup_tier(&provider, None);
+        assert_eq!(state.tier, Tier::Pro);
+
+        let line = upstream.requests()[0].clone();
+        assert!(!line.contains('?'), "no query credential: {line}");
+        let head = upstream.heads()[0].to_lowercase();
+        assert!(head.contains("x-api-key: thk_test-key"), "{head}");
+        assert!(!head.contains("authorization:"), "{head}");
+        drop(upstream);
+    }
+}

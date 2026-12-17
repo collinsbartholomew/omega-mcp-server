@@ -11,5 +11,5 @@ name = "omega-update"
 path = "src/main.rs"
 
 [dependencies]
-omega-autosvc = { path = "../omega-autosvc" }
+omega-agent-studio = { path = "../omega-agent-studio" }
 omega-logging = { path = "../omega-logging" }

@@ -191,12 +191,31 @@ fn is_nvapi_char(byte: u8) -> bool {
 
 /// Finds the leftmost `password=`/`secret=` match with a non-empty value.
 ///
+/// The byte length of the character beginning at `index`, so a scan that walks
+/// a `str` can step one character at a time instead of one byte. An index that
+/// is not a character boundary yields 1 rather than panicking: the caller uses
+/// it only to advance, and every index this function is handed began as a
+/// boundary, so reaching a non-boundary means the walk already went wrong and
+/// making progress matters more than reporting it.
+fn next_char_len(haystack: &str, index: usize) -> usize {
+    haystack[index..]
+        .chars()
+        .next()
+        .map_or(1, |character| character.len_utf8())
+}
+
 /// Go: `dsnRe` — `(password|secret)=[^ &\n]+`. The value stops at the first
 /// space, `&` or newline, so a query string masks each pair separately.
 fn find_dsn(haystack: &str) -> Option<Match> {
     const SPELLINGS: [&str; 2] = ["password", "secret"];
     let bytes = haystack.as_bytes();
 
+    // Advance by whole characters, never by a single byte. `haystack[start..]`
+    // slices a `str` at a character boundary and panics anywhere else, and
+    // `start += 1` walked the buffer one byte at a time — so a two-byte `§`, or
+    // any character beyond ASCII, sitting where the next step landed inside it
+    // took the redactor down mid-line. The redactor runs on every log line, so
+    // that was a crash on ordinary input rather than an edge case.
     let mut start = 0;
     while start < bytes.len() {
         let matched = SPELLINGS.iter().find_map(|spelling| {
@@ -206,12 +225,12 @@ fn find_dsn(haystack: &str) -> Option<Match> {
         });
 
         let Some((spelling, value_start)) = matched else {
-            start += 1;
+            start += next_char_len(haystack, start);
             continue;
         };
         // Go's `=` must follow the spelling and the value must be non-empty.
         if bytes.get(value_start) != Some(&b'=') {
-            start += 1;
+            start += next_char_len(haystack, start);
             continue;
         }
         let mut end = value_start + 1;
@@ -228,7 +247,7 @@ fn find_dsn(haystack: &str) -> Option<Match> {
                 },
             });
         }
-        start += 1;
+        start += next_char_len(haystack, start);
     }
     None
 }

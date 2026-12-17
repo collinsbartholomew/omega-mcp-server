@@ -2,7 +2,7 @@
 
 **Slot in the inventory:** no row in `rust/configs/software.40.md` — goose is the
 writer-bearing OSS client of the port (`WriteGooseConfig` in
-`rust/crates/omega-autosvc/src/clients.rs`, ported from
+`rust/crates/omega-agent-studio/src/clients.rs`, ported from
 `omega/internal/autosvc/goose.go`); this folder was created on 2026-12-13 to hold
 its status/message/behaviour documents.
 **Verification date:** 2026-12-13 · **Method:** goose source repository (GitHub

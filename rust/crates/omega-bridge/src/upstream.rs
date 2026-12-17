@@ -15,15 +15,21 @@ use std::time::Duration;
 /// Cap on a buffered upstream response the bridge relays or annotates.
 const MAX_BUFFERED_BODY: u64 = 32 << 20;
 
-/// What a provider status says about *what* it limits, which decides what the
 /// The scope a status benches. The upstreams (NVIDIA first of all) rate-limit
 /// per model, so a 429 on one model leaves the account eligible for every
 /// other model and every other account eligible for that one; only a failure
 /// of the key itself (auth rejected, payment required, the endpoint not
 /// answering) stops the whole account. Only these statuses rotate; 4xx the
 /// caller must fix (400, 413, 422) is passed through untouched.
+///
+/// This is the DEFAULT half of the classification: a status with no body and
+/// no headers is all it can see. Anything the corpus decides by a body field
+/// or a header is decided by `crate::verdict::classify`, which reads the
+/// request-side observation and the family rows first (OpenRouter's transient
+/// 402 is the canonical case: this table files it account-wide because the
+/// discriminator lives in a body it never reads).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LimitScope {
+pub enum LimitScope {
     /// Not a limit at all (or a caller error): no rotation.
     None,
     /// The key itself is limited or unreachable: bench every model on it.
@@ -41,6 +47,21 @@ pub(crate) fn limit_scope(status: u16) -> LimitScope {
         // the key will answer while that holds. Decided by the auth-failure
         // classification, so a status is judged the same way whether the body
         // that carried it was JSON, plain text, or nothing a reader can parse.
+        //
+        // This arm also covers 402 (payment required) as its DEFAULT, and the
+        // corpus falsifies reading that default as a fact:
+        // OPENROUTER/status-codes.md splits the same 402 by
+        // `error.metadata.limit_source` into a TRANSIENT overload
+        // (`openrouter_in_flight_budget`, which "carries Retry-After") and two
+        // permanent cases (`openrouter_credits`, `openrouter_key_limit`), and
+        // says outright that "a 402 without the header is not a
+        // wait-and-retry case". The bare table cannot read a body or a header,
+        // so the split belongs to the classification layer
+        // (`crate::verdict::classify`), whose rows fire before this table; a
+        // family with no row keeps this account-scope default, which is the
+        // right read for the families that use 402 without further information
+        // (Venice answers a missing credential as an x402 challenge, the rest
+        // an insufficient balance; rust/docs/providers/VENICE/status-codes.md).
         status if is_auth_failure(&[], status) => LimitScope::Account,
         // Everything below is per model. The upstreams limit per model, so a
         // model's limit must leave that account serving every other model and
@@ -58,13 +79,6 @@ pub(crate) fn limit_scope(status: u16) -> LimitScope {
         // model is out of reach on this key until the configuration changes;
         // the rest of the account is unaffected, which makes it a model-scope
         // bench. Documented in rust/docs/providers/SCALEWAY/status-codes.md.
-        //
-        // Payment required needs no arm: the auth-failure classification above
-        // covers it, which is the right scope for it. Every provider that uses
-        // the status means something the account cannot get past (Venice
-        // answers it as *missing credentials* via an x402 challenge, the rest
-        // as an insufficient balance), so no model on the key answers while it
-        // holds. Documented in rust/docs/providers/VENICE/status-codes.md.
         423 => LimitScope::Model,
         // Provider trouble (a busy queue or a plain 500) is the queue depth of
         // that model's endpoint, so it benches that pair for the short
@@ -79,10 +93,22 @@ pub(crate) fn limit_scope(status: u16) -> LimitScope {
 }
 
 /// Whether a provider-side failure is the provider's own trouble rather than
-/// a limit on the key: the endpoint is busy (503/502/504) or broke outright
-/// (500). Neither may bench an account for the whole configured cooldown.
+/// a limit on the key: the endpoint is busy (503/502/504), broke outright
+/// (500), or the platform itself is carrying too much traffic (529). Neither
+/// may bench an account for the whole configured cooldown.
+///
+/// 529 joined the set on D-018's evidence: IONOS documents
+/// `server_overloaded` as "Capacity is currently exhausted across the entire
+/// service… Unlike a `429` response, a `529` response does not mean your
+/// contract has exceeded its quota" — "exactly the case the bridge's short
+/// overload stand-down is for"
+/// (`rust/docs/providers/IONOS/status-codes.md`) — and ANTHROPIC's 529
+/// (`overloaded_error`) is "the benchmarkable overload signal for this
+/// provider" (`rust/docs/providers/ANTHROPIC/status-codes.md`). `limit_scope`
+/// already called 529 "that model's queue depth"; the stand-down length now
+/// agrees with the scope.
 pub(crate) fn is_provider_trouble(status: u16) -> bool {
-    matches!(status, 500 | 502 | 503 | 504)
+    matches!(status, 500 | 502 | 503 | 504 | 529)
 }
 
 /// [`limit_scope`] with the answer's body available, which is the only thing
@@ -96,11 +122,19 @@ pub(crate) fn is_provider_trouble(status: u16) -> bool {
 /// benching, and offer the same dead key the next request — the rotation stops
 /// on an account whose credential is gone.
 ///
-/// Only a status the bare table calls `None` is worth reading a body for.
-/// Everything the table already decides (a limit, an overload, an unroutable
-/// model) decides without one, so a large answer body is never copied to be
-/// parsed, and a genuinely malformed request — whose 400 body names the body,
-/// not the credential — still benches nothing.
+/// This is the generic table's body-consult and it is deliberately narrow: it
+/// fires only where the bare table says `None`, because everything the table
+/// already decides (a limit, an overload, an unroutable model) decides without
+/// a body, and a genuinely malformed request — whose 400 body names the body,
+/// not the credential — must still bench nothing.
+///
+/// The ROTATION does not read that narrowness into the whole of the
+/// classification. `crate::verdict::classify` consults the family rows and the
+/// generic rows on EVERY non-2xx before this table is reached, because the
+/// corpus's discriminators (Anthropic's spend-cap `error_code` with no
+/// `retry-after`, OpenRouter's `limit_source`, COARENA's `x-should-retry: false`)
+/// sit on statuses this table resolves without reading a word of the body —
+/// the body-gating flaw D-018 recorded.
 pub(crate) fn limit_scope_with_body(status: u16, body: &[u8]) -> LimitScope {
     let by_status = limit_scope(status);
     if by_status != LimitScope::None {
@@ -121,6 +155,24 @@ pub(crate) fn short_stand_down(after: Duration, bench: Duration) -> Duration {
     } else {
         bench
     }
+}
+
+/// How long a real limit benches for: the configured cooldown, or the
+/// provider's own `Retry-After` when the provider asked for longer.
+///
+/// The cooldown is the floor and the hint is honoured upward. A `Retry-After`
+/// the corpus documents is the provider telling the bridge exactly when the
+/// pair may be offered again — HMS's `daily_quota_exceeded` answers
+/// `Retry-After: 30512` for a spent free grant
+/// (`rust/docs/providers/HMS/status-codes.md`), and a 30-second bench against
+/// an 8.5-hour window is one thousand re-offers of a request the provider has
+/// already refused. The old arithmetic ignored the hint for every status that
+/// is not provider trouble (`bench = cooldown`), which is the same rule-16
+/// defect the preflight layer exists to close: after the first answer the
+/// bridge *knows* the pair cannot be served, and re-hitting it on a timer
+/// burns a call the bridge can predict will be refused.
+pub(crate) fn limit_stand_down(after: Duration, cooldown: Duration) -> Duration {
+    if after > cooldown { after } else { cooldown }
 }
 
 /// Seconds to put in a Retry-After header; 0 means "no hint to send".
@@ -158,7 +210,16 @@ pub(crate) fn retry_after_from(headers: &[(String, String)]) -> Duration {
 
 /// Parses the IMF-fixdate form (`Sun, 06 Nov 1994 08:49:37 GMT`), the only
 /// date form HTTP requires Retry-After to carry.
-fn parse_http_date(raw: &str) -> Option<u64> {
+///
+/// A date the arithmetic cannot represent reads as no hint rather than as a
+/// wrapped one. A pre-1970 date is the case that matters: `days_from_civil`
+/// returns a negative day count for it, and casting that `i64` `as u64`
+/// multiplies it by 86,400 into a value near 2^64 — which in a debug build
+/// OVERFLOWS and panics, and in a release build relays a garbage wait to the
+/// client as an enormous `Retry-After`. A hostile or malformed `Retry-After`
+/// date reaches this function from the wire, so both directions (before the
+/// epoch, and absurdly far after it) are refused here.
+pub(crate) fn parse_http_date(raw: &str) -> Option<u64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -166,15 +227,29 @@ fn parse_http_date(raw: &str) -> Option<u64> {
     let _weekday = parts.next()?;
     let day: u64 = parts.next()?.parse().ok()?;
     let month_name = parts.next()?;
-    let month = MONTHS.iter().position(|m| *m == month_name)? as u64 + 1;
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u32 + 1;
     let year: i64 = parts.next()?.parse().ok()?;
     let time = parts.next()?;
     let mut hms = time.split(':');
     let hour: u64 = hms.next()?.parse().ok()?;
     let minute: u64 = hms.next()?.parse().ok()?;
     let second: u64 = hms.next()?.parse().ok()?;
-    let days = days_from_civil(year, month as u32, day as u32);
-    Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second)
+    // The IMF-fixdate grammar bounds every component; a value outside it is a
+    // malformed date, and a malformed date is no hint at all.
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day as u32);
+    // Ten millennia past the epoch is already an absurd Retry-After, and the
+    // bound is what keeps the multiply below: a date the calendar cannot
+    // express reads as no hint instead of as a wrapped one.
+    if !(0..=3_652_500).contains(&days) {
+        return None;
+    }
+    let seconds = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    Some(seconds)
 }
 
 /// Days since the epoch, Howard Hinnant's algorithm (same one the catalog
@@ -532,23 +607,11 @@ impl<R: Read> SseLines<R> {
     }
 }
 
-/// Reads the message out of an error body in every shape the provider
-/// documentation established, because a reader keyed to one envelope silently
-/// drops the others:
-///
-/// * `{"error":{"message":…}}` — the OpenAI envelope, and the one ARK,
-///   Qianfan and Helicone's gateway-level errors use.
-/// * `{"message":…,"code":…,"requestId":…}` — Qianfan's *second*, gateway-level
-///   envelope, which has no `error` object at all.
-/// * `{"status":"failure","message":…,"error":{"message":…,"code":"03"}}` —
-///   Portkey's inference envelope, which carries the words twice.
-/// * a `detail` field instead of `message` — W&B's parameter-validation
-///   article: "Some layers return a `detail` field instead. Read whichever
-///   field the response includes."
-///
-/// Anything else (a message that is not a string, a body that is not an object
-/// at all) reads as no message, and the caller relays the raw text instead.
-fn error_message_of(value: &crate::catalog::JsonValue) -> Option<String> {
+/// The provider's own error message, out of an error body: the message from
+/// whichever envelope carried it when the body parses as an object, or the raw
+/// text otherwise. Exposed to the classification layer (crate-internal), which
+/// matches a family row on the words a provider used.
+pub(crate) fn error_message_of(value: &crate::catalog::JsonValue) -> Option<String> {
     let nested = value.get("error").and_then(|error| {
         error
             .get("message")
@@ -577,7 +640,10 @@ fn error_message_of(value: &crate::catalog::JsonValue) -> Option<String> {
 /// answers `"code":403`, and a reader typed to one shape misparses the other.
 /// The number is rendered the way the provider writes it — `403`, not
 /// `403.0` — so it matches the string form of the same code.
-fn error_label(body: &[u8], key: &str) -> Option<String> {
+///
+/// Exposed to the classification layer (crate-internal), which reads the
+/// documented discriminators out of the paths the corpus names.
+pub(crate) fn error_label(body: &[u8], key: &str) -> Option<String> {
     let value = crate::catalog::parse_json_value(body)?;
     let field = value
         .get("error")
@@ -597,6 +663,48 @@ fn number_as_written(number: f64) -> String {
         format!("{}", number as i64)
     } else {
         format!("{number}")
+    }
+}
+
+/// The provider's own error code, read out of every path the corpus names for
+/// it, as one lowercase string — or its error `type` when a code is absent.
+///
+/// The paths are the documented discriminators, not a guess: Anthropic's
+/// spend cap nests its code under `error.details.error_code`
+/// (`rust/docs/providers/ANTHROPIC/status-codes.md`: "the one 429 that is not
+/// overload"), OpenRouter's 402 split lives at
+/// `error.metadata.limit_source`, Helicone's gateway envelope and ZenMux's
+/// both write the code as `error.code` (or a top-level `code`, which is
+/// Qianfan's second envelope). A reader keyed to one path silently drops the
+/// rest, which is how a documented hard block came to be classified as a rate
+/// limit.
+///
+/// OpenRouter's typed error codes join the same chain
+/// (`rust/docs/providers/OPENROUTER/status-codes.md`: the canonical
+/// `error_type` is "carried in `error.metadata.error_type` (or
+/// `error.error_type` / top-level `error_type` on the other two skins)" and
+/// is "stable across all three API skins even when the native protocol code
+/// is lossy") — the metadata and nested forms are read BEFORE a plain
+/// `code`, because the native code on those skins can be lossy, and the
+/// top-level form joins `code` as the last-resort envelope.
+pub(crate) fn error_code_of(body: &[u8]) -> Option<String> {
+    let value = crate::catalog::parse_json_value(body)?;
+    let nested = value.get("error").and_then(|error| {
+        error
+            .get("details")
+            .and_then(|details| details.get("error_code"))
+            .or_else(|| error.get("metadata").and_then(|m| m.get("limit_source")))
+            .or_else(|| error.get("metadata").and_then(|m| m.get("error_type")))
+            .or_else(|| error.get("error_code"))
+            .or_else(|| error.get("error_type"))
+            .or_else(|| error.get("code"))
+            .or_else(|| error.get("type"))
+    });
+    let field = nested.or_else(|| value.get("code")).or_else(|| value.get("error_type"))?;
+    match field {
+        crate::catalog::JsonValue::String(text) => Some(text.trim().to_ascii_lowercase()),
+        crate::catalog::JsonValue::Number(number) => Some(number_as_written(*number)),
+        _ => None,
     }
 }
 
@@ -841,10 +949,23 @@ mod tests {
         // Statuses the provider docs proved exist and that mean something
         // specific, each cited in rust/docs/providers/.
         //
-        // 402 is payment required, and every provider that uses it means
-        // something the account cannot get past (Venice: missing credentials
-        // as an x402 challenge; the rest: insufficient balance), so it benches
-        // the account rather than nothing.
+        // 402 is payment required, and ACCOUNT scope is the bare table's
+        // DEFAULT: no header and no body is all this table can see, and the
+        // families that use the status without further information mean
+        // something the account cannot get past (Venice answers a missing
+        // credential as an x402 challenge, the rest an insufficient balance —
+        // rust/docs/providers/VENICE/status-codes.md).
+        //
+        // It is only the default. OPENROUTER/status-codes.md splits the same
+        // 402 by `error.metadata.limit_source` into a TRANSIENT overload
+        // (`openrouter_in_flight_budget`, "carries Retry-After") and two
+        // permanent cases, and says outright that "a 402 without the header is
+        // not a wait-and-retry case". The discriminator is a body field on a
+        // path this table cannot read, so the split belongs to the
+        // classification layer (`crate::verdict::classify`), whose OpenRouter
+        // rows are asserted in scenario_tests
+        // (`openrouters_in_flight_budget_402_benches_the_pair_and_honours_retry_after`).
+        // A family with no row keeps this account-scope default.
         assert_eq!(limit_scope(402), LimitScope::Account, "payment required");
         // 423 is Scaleway's model-locked-by-quota-config: not transient, not
         // the caller's, and specific to that model.
@@ -1133,9 +1254,64 @@ mod tests {
             "a credits failure is not a credential refusal"
         );
         assert_eq!(error_label(credits, "code").as_deref(), Some("429"));
-        // The bench still reads the status: a 429 benches that model, never
-        // the whole account.
+        // The generic table still reads the status alone: a 429 benches that
+        // model, never the whole account. What the table cannot say — WHO
+        // clears it — is the row layer's job: Helicone's credits 429 ("Insufficient
+        // credits … Add credits OR configure provider keys") is an Operator hard
+        // block at the classify layer (`verdict.rs — AUDITED_FACTS`), and the
+        // rows fire BEFORE this table on every non-2xx (D-018's body-gating
+        // flaw). This arm pins the generic layer the rows stand on, not the
+        // final verdict for a Helicone answer.
         assert_eq!(limit_scope(429), LimitScope::Model);
+    }
+
+    /// OpenRouter's typed error codes are read from every skin the corpus
+    /// names them on: `error.metadata.error_type`, `error.error_type`, and a
+    /// top-level `error_type`. The metadata and nested forms outrank a plain
+    /// `code` (the native protocol code on those skins can be lossy), and
+    /// `error.metadata.limit_source` still wins over everything else — the
+    /// OpenRouter 402 rows key on it.
+    #[test]
+    fn openroutes_typed_error_type_is_read_from_every_skin() {
+        // Skin one: the canonical metadata placement.
+        assert_eq!(
+            error_code_of(
+                br#"{"error":{"message":"A token budget enforced by OpenRouter (e.g. credit-based cap) was exceeded.","metadata":{"error_type":"token_limit_exceeded"}}}"#
+            )
+            .as_deref(),
+            Some("token_limit_exceeded")
+        );
+        // Skin two: the nested placement.
+        assert_eq!(
+            error_code_of(
+                br#"{"error":{"error_type":"image_too_large","message":"An image exceeds the provider's maximum file size or pixel dimensions."}}"#
+            )
+            .as_deref(),
+            Some("image_too_large")
+        );
+        // Skin three: the top-level placement.
+        assert_eq!(
+            error_code_of(
+                br#"{"error_type":"unexpected_tool_call","message":"unexpected tool call"}"#
+            )
+            .as_deref(),
+            Some("unexpected_tool_call")
+        );
+        // limit_source still outranks error_type when both sit in metadata:
+        // the OpenRouter 402 split keys on limit_source.
+        assert_eq!(
+            error_code_of(
+                br#"{"error":{"metadata":{"limit_source":"openrouter_in_flight_budget","error_type":"rate_limit"}}}"#
+            )
+            .as_deref(),
+            Some("openrouter_in_flight_budget")
+        );
+        // A plain code still reads when no error_type is present — the shapes
+        // every other family's envelope uses are untouched.
+        assert_eq!(
+            error_code_of(br#"{"error":{"code":"invalid_api_key"}}"#).as_deref(),
+            Some("invalid_api_key")
+        );
     }
 
     /// An unparseable provider error is still relayed: the provider's status

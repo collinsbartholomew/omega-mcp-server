@@ -92,6 +92,8 @@ fn main() {
 
     let orchestrator_clone = Arc::new(orchestrator);
     let api_keys = api_keys_clone;
+    let server_read_timeout = cfg.server.read_timeout;
+    let server_write_timeout = cfg.server.write_timeout;
 
     // Main accept loop with graceful shutdown
     loop {
@@ -105,6 +107,18 @@ fn main() {
             Ok((stream, _addr)) => {
                 let orchestrator = Arc::clone(&orchestrator_clone);
                 let keys = Arc::clone(&api_keys);
+
+                // `server.read_timeout`/`server.write_timeout` become the socket
+                // deadlines, the way Go's `http.Server` reads them: a client that
+                // opens a connection and then stalls no longer holds this
+                // worker thread forever. Zero means "no deadline", which is the
+                // behaviour a settings file that leaves them unset used to get.
+                if server_read_timeout > Duration::ZERO {
+                    let _ = stream.set_read_timeout(Some(server_read_timeout));
+                }
+                if server_write_timeout > Duration::ZERO {
+                    let _ = stream.set_write_timeout(Some(server_write_timeout));
+                }
 
                 thread::spawn(move || {
                     handle_request(stream, orchestrator, keys);

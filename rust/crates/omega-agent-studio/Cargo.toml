@@ -1,0 +1,42 @@
+[package]
+name = "omega-agent-studio"
+description = "Rust port of Go package omega/internal/autosvc (see RUST-PORT-PLAN.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "omega_agent_studio"
+path = "src/lib.rs"
+
+[dependencies]
+omega-settings = { path = "../omega-settings" }
+omega-logging = { path = "../omega-logging" }
+omega-fsx = { path = "../omega-fsx" }
+omega-fslock = { path = "../omega-fslock" }
+omega-updater = { path = "../omega-updater" }
+omega-version = { path = "../omega-version" }
+omega-installer = { path = "../omega-installer" }
+omega-database = { path = "../omega-database" }
+# The model feed the `feed` command serves, and the std HTTP/1.1 layer it
+# answers over (the same omega-bridge::http the feed crate itself uses).
+omega-feed = { path = "../omega-feed" }
+omega-bridge = { path = "../omega-bridge" }
+# The bridge's `mcp` subcommand: the JSON-RPC framing, the tool registry, the
+# dispatch and the sanitising middleware the one multithreaded instance serves
+# with (crates/omega-agent-studio/src/bridgemcp.rs). No second JSON-RPC parser.
+omega-mcp = { path = "../omega-mcp" }
+# The memory ledger the MCP tools serve from: the crate was an island with no
+# consumer, so the PROGRESS/context tools the contract names had nothing to
+# read. Wiring it here is what makes them real rather than documented.
+omega-memory = { path = "../omega-memory" }
+ureq = { version = "3.3.0", default-features = true }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_yaml = "0.9"
+
+[dev-dependencies]
+tempfile = "3.0"
+tar = { version = "0.4", default-features = false }
+flate2 = "1.1"

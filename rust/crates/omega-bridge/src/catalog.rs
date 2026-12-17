@@ -561,13 +561,9 @@ fn parse_account(value: &JsonValue) -> Option<PersistedAccount> {
                     .collect()
             })
             .unwrap_or_default(),
-        reset_at: object_get(map, "reset_at")
-            .and_then(|v| v.as_string())
-            .and_then(parse_rfc3339),
+        reset_at: object_get(map, "reset_at").and_then(parse_timestamp),
         limit_kind: str_field("limit_kind"),
-        limit_until: object_get(map, "limit_until")
-            .and_then(|v| v.as_string())
-            .and_then(parse_rfc3339),
+        limit_until: object_get(map, "limit_until").and_then(parse_timestamp),
     })
 }
 
@@ -610,6 +606,48 @@ fn parse_provider(value: &JsonValue) -> Option<PersistedProvider> {
 }
 
 /// parse_rfc3339 reads the subset Go's time.Time marshals: RFC3339Nano with
+/// A timestamp field, in either of the two shapes the daemon and the Go
+/// original write. The daemon serialises `Stamp` as a JSON **integer of Unix
+/// nanoseconds** (`stamp_serde` in the daemon's `service.rs`,
+/// `serializer.serialize_i64`); the Go original, and this file's own test
+/// fixtures, use an **RFC3339 string**. Reading only the string form made
+/// every limit the daemon wrote parse as `None`, and `account_gated` /
+/// `model_gated` treat a non-empty `limit_kind` with a `None` `limit_until` as
+/// *still in force* — so a rate-limited account or model stayed gated
+/// indefinitely instead of expiring at its own `limit_until`. That is
+/// over-blocking: the opposite of the contract, which is that a limit clears
+/// when it says it clears.
+///
+/// A negative number is the daemon's `Stamp::zero()` — a cleared limit — and
+/// reads as `None` here, which the gating treats as "no limit in force". That
+/// is the correct reading of a cleared limit, and it also papers over the
+/// daemon's own `i128`-does-not-fit-`i64` wrap for that sentinel.
+fn parse_timestamp(value: &JsonValue) -> Option<SystemTime> {
+    match value {
+        JsonValue::Number(number) => {
+            // The daemon writes Unix nanoseconds as an i64; this parser's JSON
+            // value holds an f64, so the integer arrives as a float. Current
+            // dates in nanoseconds (~1.7e18) exceed f64's exact-integer
+            // range (2^53 ≈ 9e15), so the low-order digits are not guaranteed
+            // — but a limit timestamp only needs second resolution to decide
+            // "has this expired", and the sub-second loss is immaterial to
+            // that question. A value that is not finite, or that lands at or
+            // before the epoch, reads as None: the daemon's cleared-limit
+            // sentinel is non-positive, and "no limit in force" is the right
+            // reading of it.
+            if !number.is_finite() || *number <= 0.0 {
+                return None;
+            }
+            let nanos = *number as i128;
+            let secs = nanos / 1_000_000_000;
+            let subs = (nanos % 1_000_000_000) as u32;
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::new(secs as u64, subs))
+        }
+        JsonValue::String(text) => parse_rfc3339(text),
+        _ => None,
+    }
+}
+
 /// the Z or an offset. Unparseable timestamps read as None rather than
 /// poisoning the whole record.
 fn parse_rfc3339(text: &str) -> Option<SystemTime> {

@@ -13,12 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::{JsonValue, object_get, parse_json_value};
 use crate::gemini::responses_error;
-use crate::http::{MAX_REQUEST_BODY, Request, Response};
+use crate::http::{Request, Response};
 use crate::server::{
-    ChatChunk, ChatUsage, ForwardError, Server, limit_message, reader_of, retry_after_header,
+    ChatChunk, ChatUsage, ForwardError, Server, blocked_message, limit_message_with_reason, reader_of, retry_after_header,
     take_body,
 };
 use crate::upstream::{random_token, relayable_body, upstream_error_message};
+use crate::verdict::StreamTap;
 
 /// The subset of POST /v1/responses the bridge translates. Unknown fields
 /// (store details, include, prompt_cache_key, text, ...) are ignored by the
@@ -1015,10 +1016,11 @@ impl Server {
                 .push(("Allow".to_string(), "POST".to_string()));
             return response;
         }
-        // Check body size before parsing JSON, matching Go's readChatBody
-        // which applies the 32 MiB cap so an oversized body gets 413
-        // instead of a JSON parse error.
-        if request.body.len() as u64 > MAX_REQUEST_BODY {
+        // Check body size before parsing JSON, matching Go's readChatBody.
+        // The cap is DATA (the corpus documents Anthropic's Messages API at
+        // 128 MB — rust/docs/providers/ANTHROPIC/status-codes.md), not the
+        // compiled mirror of the Go constant.
+        if request.body.len() as u64 > self.max_request_body() {
             return responses_error(
                 413,
                 "request body too large",
@@ -1075,13 +1077,38 @@ impl Server {
         };
         let (account, upstream) = match self.forward_chat(&call, &request.headers) {
             Ok(forwarded) => forwarded,
-            Err(ForwardError::Limited { retry_after }) => {
+            Err(ForwardError::Limited { retry_after, reason }) => {
                 return responses_error(
                     429,
-                    &limit_message(retry_after),
+                    &limit_message_with_reason(retry_after, &reason),
                     "rate_limit_error",
                     "rate_limit_exceeded",
                     retry_after_header(retry_after).unwrap_or_default(),
+                );
+            }
+            Err(ForwardError::Blocked {
+                account,
+                reason,
+                action,
+                ..
+            }) => {
+                // A hard block never wears a retryable shape: 503, no
+                // Retry-After, the operator's action named in the message.
+                return responses_error(
+                    503,
+                    &blocked_message(&call.model, &account, &reason, action.as_deref(), None),
+                    "server_error",
+                    "hard_block",
+                    0,
+                );
+            }
+            Err(ForwardError::Caller(reason)) => {
+                return responses_error(
+                    400,
+                    &reason,
+                    "invalid_request_error",
+                    "payload_rejected",
+                    0,
                 );
             }
             Err(ForwardError::Unavailable(message)) => {
@@ -1110,6 +1137,12 @@ impl Server {
         // one, gets the stream either way.
         let streaming = call.stream || upstream.is_event_stream();
         if streaming {
+            // The record-only tap rides UNDER the translator: the provider's
+            // own frames are read as they pass (never rewritten) so a
+            // mid-stream error frame — NanoGPT's `finish_reason: "error"`,
+            // which keeps its 200 — reaches the record and the bench decision
+            // instead of being invisible to every defence.
+            let tapped = StreamTap::new(reader_of(upstream.body), self.stream_outcome_watch(&account, &call.model));
             return Response::streaming(
                 200,
                 vec![
@@ -1119,10 +1152,7 @@ impl Server {
                     // stream.
                     ("X-Accel-Buffering".to_string(), "no".to_string()),
                 ],
-                Box::new(StreamResponses::new(
-                    reader_of(upstream.body),
-                    parsed.model.clone(),
-                )),
+                Box::new(StreamResponses::new(Box::new(tapped), parsed.model.clone())),
             );
         }
         Response::json(
@@ -1160,7 +1190,13 @@ mod tests {
             label: String::new(),
             context: 0,
             max_output: 0,
-            modalities: vec!["text".to_string()],
+            // The request this test sends carries an image part, and the
+            // bridge now checks a model's advertised modalities before it
+            // spends a provider call on a payload the provider would refuse
+            // ("image sent to a model without multimodal support" — every
+            // family that documents the check). A catalog entry that serves
+            // images must say so.
+            modalities: vec!["text".to_string(), "image".to_string()],
         }]);
         server
     }

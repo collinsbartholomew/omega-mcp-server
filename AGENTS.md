@@ -336,8 +336,8 @@ change that violates a rule below is wrong even if its tests pass.
     *Enforced by:* the status corpus that exists — `rust/docs/providers/**`
     (100 families) and `rust/docs/software/**` (42 clients), synthesised by
     `rust/verify/research/SOFTWARE-REPAIR-SURFACE.md` and the recovery registry
-    in `rust/crates/omega-autosvc/src/recovery/` — and the central MCP surface
-    in `rust/crates/omega-autosvc/src/bridgemcp.rs` as the delivery mechanism.
+    in `rust/crates/omega-agent-studio/src/recovery/` — and the central MCP surface
+    in `rust/crates/omega-agent-studio/src/bridgemcp.rs` as the delivery mechanism.
     *(The 2026-12-16 doc-truth audit removed a citation to
     `rust/verify/research/ACTIONABLE-STATUS-TABLE.md`, a file that was never
     written; the corpus named here is the one that exists.)*
@@ -364,3 +364,16 @@ change that violates a rule below is wrong even if its tests pass.
     `rust/crates` and `omega/internal`); it is a named code gap
     (`rust/verify/audit/DOC-TRUTH-AUDIT.md` CD-6), not a mechanism to point
     at.*
+59. **The MCP surface is daemon-hosted, and a client-launched instance serves
+    its own stdio.** The daemon binds the MCP port and hosts the one instance
+    for its whole life, so every client's `bridge mcp` joins a long-lived
+    surface instead of starting one that dies with its launcher — the lifetime
+    defect that made the first agent's MCP calls hang. With no daemon running,
+    the client-launched instance serves the launching client's own stdin/stdout
+    beside its TCP accept loop, so a standalone `bridge mcp` answers its
+    launcher. *Enforced by:* `start_mcp_surface`/`StartedMcp` and
+    `serve_launcher_stdio` in `rust/crates/omega-agent-studio/src/bridgemcp.rs`,
+    wired beside `start_bridge` in the daemon's `run` path; ruled by the
+    operator 2026-12-16 (DISPUTED.MD X-001). A documented uniqueness case
+    against Go's per-client stdio server (rule 6): the shared instance is what
+    lets one catalog and rotation state serve every client.*

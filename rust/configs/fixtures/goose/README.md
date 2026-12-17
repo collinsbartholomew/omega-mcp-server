@@ -28,7 +28,7 @@ Upstream file hashes at the reference above:
 
 ## Where the port stands
 
-The port ships a writer for this client (`goose config` in `omega_autosvc::clients::client_writers()`), and `rust/crates/omega-autosvc/tests/client_config_fixtures.rs` runs the generated config through these fixtures: the valid example's shape, the invalid example's refusal, the Linux path the operator's inventory records, and the writer's idempotence and merge-only behaviour.
+The port ships a writer for this client (`goose config` in `omega_agent_studio::clients::client_writers()`), and `rust/crates/omega-agent-studio/tests/client_config_fixtures.rs` runs the generated config through these fixtures: the valid example's shape, the invalid example's refusal, the Linux path the operator's inventory records, and the writer's idempotence and merge-only behaviour.
 
 ## Linux path
 
