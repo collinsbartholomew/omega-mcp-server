@@ -1039,8 +1039,18 @@ fn run_daemon(
     let mut last_providers = current.provider_signature();
 
     // Go: the five tickers. Each is the next time it should fire.
-    let mut refresh_at = Instant::now() + current.model_list_refresh_interval;
-    let mut cycle_at = Instant::now() + current.interval;
+    //
+    // The catalog refresh and the model cycle start **due**, not a full
+    // interval out. Waiting `interval` before the first pass meant a restart
+    // served a stale allowlist for the whole interval: a model whose context
+    // window had just been learned, a provider whose list had changed, or a
+    // config the operator had just edited all waited up to ten minutes to
+    // reach a client. Rule 36 makes startup instant and this makes the first
+    // pass instant with it — the bridge still binds before any of this runs,
+    // so nothing here delays a request. The intervals below still govern how
+    // often the work repeats; only the first firing moves.
+    let mut refresh_at = Instant::now();
+    let mut cycle_at = Instant::now();
     let mut media_at = Instant::now() + current.media_fix.interval;
     let mut limit_at = Instant::now() + current.limit_interval_or();
     let mut update_at = Instant::now() + current.update_interval_or(Duration::from_secs(6 * 3600));

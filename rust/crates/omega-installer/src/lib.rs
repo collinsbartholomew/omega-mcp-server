@@ -509,7 +509,6 @@ Restart=always
 RestartSec=5
 %sWatchdogSec=0
 UMask=0077
-Environment=OMEGA_PROBING_ENABLED=%s
 SyslogIdentifier=%s
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 MemoryMax=512M
@@ -599,7 +598,6 @@ fn linux_install_plan(o: Options) -> Result<Plan, String> {
     } else {
         "multi-user.target"
     };
-    let probing = "false";
     let scope: Vec<&str> = if o.user { vec!["--user"] } else { vec![] };
     let service_path = Path::new(&dir)
         .join(format!("{}.service", o.unit_name))
@@ -625,7 +623,6 @@ fn linux_install_plan(o: Options) -> Result<Plan, String> {
         content: service_unit_content(
             &o,
             &unit_identity(o.user, &user_name, &user_group, &user_home),
-            probing,
             target,
             &user_home,
         ),
@@ -788,7 +785,6 @@ fn unit_dir(user: bool) -> String {
 fn service_unit_content(
     o: &Options,
     identity: &str,
-    probing: &str,
     target: &str,
     home: &str,
 ) -> String {
@@ -796,7 +792,6 @@ fn service_unit_content(
         .replacen("%s", &o.unit_name, 1)
         .replacen("%s", &o.binary_path, 1)
         .replacen("%s", identity, 1)
-        .replacen("%s", probing, 1)
         .replacen("%s", &o.unit_name, 1)
         .replacen("%s", home, 1)
         .replacen("%s", home, 1)
@@ -1924,7 +1919,6 @@ mod tests {
         let content = service_unit_content(
             &options(),
             &identity,
-            "false",
             "multi-user.target",
             "/home/omega",
         );
@@ -1933,7 +1927,6 @@ mod tests {
             "ExecStart=/usr/bin/omega-auto-services run",
             "User=omega",
             "Environment=HOME=/home/omega",
-            "Environment=OMEGA_PROBING_ENABLED=false",
             "MemoryMax=512M",
             "ReadWritePaths=/home/omega/.local/state/omega-auto-services /home/omega/.config/omega",
             "OnFailure=omega-auto-services-config-recovery.service",

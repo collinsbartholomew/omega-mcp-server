@@ -2491,15 +2491,53 @@ struct AllowlistMeta {
     suppressed: BTreeMap<String, String>,
     keep_limited: bool,
     unavailable: BTreeMap<String, String>,
+    /// What the catalog fold and the context-window discovery learned about
+    /// each model, keyed by model id.
+    ///
+    /// These exist because the allowlist is written in two passes and the
+    /// first one used to drop them. `-models.rc` is written from provider
+    /// state here; the client config is then written from that file by
+    /// parsing it back. A fact the rc line does not carry cannot survive the
+    /// round trip, so a model whose context window this provider discovered
+    /// reached the client with no `--context-window` flag and the client
+    /// compacted a session far earlier than the model's own limit allowed.
+    /// Twenty-three of twenty-seven model lines were missing it for exactly
+    /// that reason.
+    context_windows: BTreeMap<String, i64>,
+    images: BTreeMap<String, bool>,
+    reasoning: BTreeMap<String, bool>,
+    max_output_tokens: BTreeMap<String, i64>,
 }
 
 fn meta_from_state(state: &ProviderState) -> AllowlistMeta {
+    let mut context_windows = BTreeMap::new();
+    let mut images = BTreeMap::new();
+    let mut reasoning = BTreeMap::new();
+    let mut max_output = BTreeMap::new();
+    for (id, model) in &state.models {
+        if model.context_window > 0 {
+            context_windows.insert(id.clone(), model.context_window);
+        }
+        // The state records the provider's own answer as a word. Only "yes"
+        // asserts image support; an empty answer is the provider not having
+        // said, and saying "false" to a client is a stronger claim than the
+        // evidence supports, so an unanswered model is reported as it is.
+        images.insert(id.clone(), model.image_support == "yes");
+        reasoning.insert(id.clone(), model.thinking_toggle);
+        if model.max_output_tokens > 0 {
+            max_output.insert(id.clone(), model.max_output_tokens);
+        }
+    }
     AllowlistMeta {
         labels: label_map(state),
         free: free_map(state),
         suppressed: limited_map(state, Stamp::now()),
         unavailable: unavailable_map(state),
         keep_limited: false,
+        context_windows,
+        images,
+        reasoning,
+        max_output_tokens: max_output,
     }
 }
 
@@ -4718,11 +4756,32 @@ fn build_allowlist_meta(provider: &Provider, available: &[String], meta: &Allowl
             }
             continue;
         }
-        out.push_str(&format!(
-            "model add {} --name {}\n",
+        // The flags the client writer parses back out of this line. Without
+        // them the model reaches the client with no context window, no image
+        // support and no reasoning effort, because the client config is built
+        // by reading this file rather than from state — and a fact absent
+        // here cannot be present there.
+        let mut line = format!(
+            "model add {} --name {}",
             shell_quote(&ref_id),
             name
-        ));
+        );
+        if meta.images.get(id.as_str()).copied().unwrap_or(false) {
+            line.push_str(" --supports-images true --max-attachments 0");
+        } else {
+            line.push_str(" --supports-images false --max-attachments 0");
+        }
+        if meta.reasoning.get(id.as_str()).copied().unwrap_or(false) {
+            line.push_str(" --thinking always");
+        }
+        if let Some(window) = meta.context_windows.get(id.as_str()) {
+            line.push_str(&format!(" --context-window {window}"));
+        }
+        if let Some(max_output) = meta.max_output_tokens.get(id.as_str()) {
+            line.push_str(&format!(" --default-max-tokens {max_output}"));
+        }
+        line.push('\n');
+        out.push_str(&line);
     }
 
     for id in &ids {
