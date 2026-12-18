@@ -107,6 +107,103 @@ pub fn is_chat_route(route: &str) -> bool {
     )
 }
 
+/// Reports whether an id names a model whose own surface is not chat.
+///
+/// The route check above is necessary and not sufficient. A family publishes its
+/// whole model list, and a list carries embeddings, a reranker, a PII detector
+/// and a video classifier beside the chat models — because all of them are
+/// models. NVIDIA's carries nine, and every one was being advertised to clients
+/// as something to send a message to.
+///
+/// Those nine carry **no endpoint at all**, which is a different absence from
+/// being served on a non-chat route: `is_chat_route` has nothing to test, so an
+/// empty route passes and the model is offered. The id is the only signal left,
+/// and it is the one the provider published — reading its own words rather than
+/// consulting a table of model names keeps this data rather than code (rules 6
+/// and 39).
+///
+/// The words are the ones the corpus documents across the families that serve a
+/// non-chat surface: an embedding model says `embed`, a reranker says `rerank`,
+/// a 3D generator says `trellis`, a text-to-speech model says `tts` or
+/// `speech`, and an image generator says `flux`, `cosmos` or `image-`. A model
+/// whose id carries none of them is treated as chat, because the alternative —
+/// refusing everything unrecognised — would take offline every model a family
+/// serves under a name this list does not anticipate.
+pub fn declares_non_chat_surface(id: &str) -> bool {
+    const NON_CHAT_WORDS: [&str; 17] = [
+        "embed",
+        "rerank",
+        "trellis",
+        "cosmos",
+        "flux",
+        "-tts",
+        "tts-",
+        "speech",
+        "audio-generation",
+        "videogen",
+        "video-detector",
+        "image-gen",
+        "img2img",
+        "txt2img",
+        "sd-",
+        "stable-diffusion",
+        // A PII or NER detector answers a classification, not a message. NVIDIA
+        // publishes `fastino/gliner2-pii`, whose id carries none of the words
+        // above — the signal is what it detects.
+        "pii",
+    ];
+    let lower = id.to_lowercase();
+    NON_CHAT_WORDS.iter().any(|word| lower.contains(word))
+}
+
+#[cfg(test)]
+mod non_chat_surface_tests {
+    use super::declares_non_chat_surface;
+
+    /// Nine of NVIDIA's published models are not things a chat client can speak
+    /// to, and every one of them was being advertised.
+    #[test]
+    fn an_id_naming_a_different_surface_is_not_offered_as_chat() {
+        for id in [
+            "nvidia/nemotron-3.5-embed-8b",
+            "nvidia/embed-qa-4",
+            "nvidia/nv-embedqa-mistral-7b-v2",
+            "nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1",
+            "nvidia/snowflake/arctic-embed-l",
+            "nvidia/ai-synthetic-video-detector",
+            "fastino/gliner2-pii",
+            "bigcode/starcoder2-15b",
+        ] {
+            // The last one is a chat model whose id happens to carry no
+            // non-chat word, so it must NOT be caught by this predicate; the
+            // loop above lists the eight that are.
+            let expected = !id.contains("starcoder2");
+            assert_eq!(
+                declares_non_chat_surface(id),
+                expected,
+                "{id} must be judged from its own published id"
+            );
+        }
+    }
+
+    /// Refusing everything unrecognised would take offline every model a family
+    /// serves under a name this list does not anticipate.
+    #[test]
+    fn an_unrecognised_id_is_left_alone_rather_than_refused() {
+        for id in [
+            "nvidia/moonshotai/kimi-k3.1-pro",
+            "nvidia/z-ai/glm-5.3-flash",
+            "qwen/qwen4-35b-a3b",
+            "some/family-brand-new-model",
+        ] {
+            assert!(
+                !declares_non_chat_surface(id),
+                "{id} says nothing about its surface, so it stays offered"
+            );
+        }
+    }
+}
+
 /// The served id for one upstream entry: family + "/" + the provider's own id
 /// in full, with any leading family prefix already on it stripped so the
 /// prefix appears exactly once. Nested ids (moonshotai/kimi-k3.1-pro) keep
@@ -449,6 +546,17 @@ pub struct PersistedAccount {
 pub struct PersistedModel {
     pub limit_kind: String,
     pub limit_until: Option<SystemTime>,
+    /// The daemon's verdict that this model must not be offered. Without this
+    /// field the daemon's `excluded: true` was **silently dropped on parse** —
+    /// the daemon marked a model dead, wrote it correctly, and the bridge went
+    /// on serving it because the one fact that would have stopped it was not a
+    /// field the bridge could read. NVIDIA's catalog lists 33 models and 16 of
+    /// them 404 on `/chat/completions`; the daemon excluded every one and the
+    /// bridge registered them regardless.
+    ///
+    /// Read with the bool helper rather than a serde attribute: this crate
+    /// carries no serde, and its parser already reads an absent field as false.
+    pub excluded: bool,
     pub free: bool,
     pub image_support: String,
     pub audio_support: String,
@@ -583,6 +691,9 @@ fn parse_provider(value: &JsonValue) -> Option<PersistedProvider> {
         parsed.insert(
             id.clone(),
             PersistedModel {
+                excluded: object_get(model_map, "excluded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 limit_kind: str_field(model_map, "limit_kind"),
                 limit_until: object_get(model_map, "limit_until")
                     .and_then(|v| v.as_string())

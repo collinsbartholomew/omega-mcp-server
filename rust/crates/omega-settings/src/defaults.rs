@@ -216,10 +216,21 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         port: 8091,
         rotation: "least_used".to_string(),
         cooldown: crate::duration::Duration(2 * 60 * 1_000_000_000),
-        // The nine tunables carry the bridge's own code defaults, so an
-        // operator who writes none of them gets exactly the behaviour the
-        // bridge has always had.
+        // The tunables carry the bridge's own code defaults, so an operator who
+        // writes none of them gets exactly the behaviour the bridge has always had.
         call_timeout: crate::duration::Duration(5 * 60 * 1_000_000_000),
+        // How long ONE attempt may take to receive response headers. Distinct
+        // from `call_timeout`, which bounds the whole request: a model asked for
+        // 8,192 tokens on a slow upstream legitimately takes minutes to finish a
+        // body, and that is not the same question as "is anything answering".
+        //
+        // Without this bound a single hung account consumed the entire five
+        // minutes while the client waited, and with rotation across accounts the
+        // wait compounded — which is what the operator saw as the bridge taking
+        // minutes to serve. Headers arrive in single-digit seconds on every
+        // provider the tool serves; thirty seconds is generous for the question
+        // and it caps what one dead account can cost before rotation moves on.
+        header_timeout: crate::duration::Duration(30 * 1_000_000_000),
         warmup_budget: crate::duration::Duration(30 * 1_000_000_000),
         overload_bench: crate::duration::Duration(30 * 1_000_000_000),
         // The rate-limit queue: the operator's measurement is that the

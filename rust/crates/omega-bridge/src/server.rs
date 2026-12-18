@@ -9,8 +9,8 @@
 
 use crate::catalog::{
     CatalogEntry, JsonValue, PersistedAccount, PersistedModel, StateFileCache, UpstreamEntry,
-    entry_for, free_variants, is_chat_route, mark_free, parse_json_value, parse_model_list,
-    served_id,
+    declares_non_chat_surface, entry_for, free_variants, is_chat_route, mark_free,
+    parse_json_value, parse_model_list, served_id,
 };
 use crate::gemini::{anthropic_error, responses_error};
 use crate::http::{self, Request, Response};
@@ -36,6 +36,24 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct BridgeTunables {
     /// How long a non-streaming upstream call may take before it is abandoned.
     pub call_timeout: Duration,
+    /// How long one attempt may take to receive response HEADERS. This is the
+    /// bound that keeps a hung account from costing the whole call budget, and
+    /// it is a different question from `call_timeout` in a way the code got
+    /// wrong.
+    ///
+    /// `call_timeout` is the operator's budget for the request: a model asked
+    /// for 8,192 tokens on a slow upstream legitimately takes minutes to finish
+    /// a body. Time-to-headers is not that. A provider that accepts a connection
+    /// and then answers nothing has a dead account, and waiting `call_timeout`
+    /// for it means one bad account costs a client five minutes before the
+    /// bridge even tries another one — and with rotation across accounts the
+    /// wait compounds.
+    ///
+    /// The distinction the fix turns on: headers arriving promptly while the
+    /// body streams is a live model worth waiting for; no headers at all is a
+    /// dead account worth rotating away from. Only the second one should be
+    /// allowed to consume the operator's budget.
+    pub header_timeout: Duration,
     /// The per-account warmup budget: connect plus one cheap answer.
     pub warmup_budget: Duration,
     /// Short stand-down after an overload (busy queue): 30s, the operator's
@@ -98,6 +116,13 @@ impl BridgeTunables {
     fn defaults() -> Self {
         Self {
             call_timeout: Duration::from_secs(300),
+            // Thirty seconds for headers. Every provider the bridge serves
+            // answers them in single-digit seconds — the measured first-request
+            // times on the live system were 1.4s to 15s end to end, and that
+            // includes TLS, routing and generation — so thirty seconds is
+            // generous for "is anything answering", and it caps what one dead
+            // account can cost before the rotation moves on.
+            header_timeout: Duration::from_secs(30),
             warmup_budget: Duration::from_secs(30),
             overload_bench: Duration::from_secs(30),
             // The operator's measurement: the provider's rate-limit gate opens
@@ -1252,7 +1277,7 @@ impl Server {
             slots
         };
 
-        let now = SystemTime::new();
+        let now = SystemTime::now();
         // The operator's model policy, carried on the Config rather than
         // assumed: "all" serves every tier-eligible model, "free_only" serves
         // the free ones, and the daemon resolves "inherit" against
@@ -1283,6 +1308,14 @@ impl Server {
                         if !route.is_empty() && !is_chat_route(route) {
                             continue;
                         }
+                        // And one whose own id declares a different surface is not
+                        // a chat model either. The route test above cannot catch
+                        // these: an embedding model carries no endpoint at all, so
+                        // the guard's `!route.is_empty()` lets it through and it is
+                        // advertised to clients that had no way to know.
+                        if declares_non_chat_surface(&entry.id) {
+                            continue;
+                        }
                         // Families without a free/paid split (NVIDIA) are free by
                         // definition even when their catalog carries no pricing.
                         let free = entry.free() || !account.free_suffix;
@@ -1292,10 +1325,20 @@ impl Server {
                         if account_gated(state.as_ref(), now) {
                             continue;
                         }
-                        if let Some(ms) = self.load_model_state(&account.id, &entry.id)
-                            && model_gated(&ms, now)
-                        {
-                            continue;
+                        if let Some(ms) = self.load_model_state(&account.id, &entry.id) {
+                            // The daemon's own verdict outranks the provider's
+                            // listing. A catalog says what a family publishes;
+                            // it does not say what this account can reach, and
+                            // the daemon has probed exactly that. Excluding here
+                            // is what makes rule 38a hold at the point a client
+                            // asks: a model that answers nothing validly is not
+                            // offered, whatever the catalog lists.
+                            if ms.excluded {
+                                continue;
+                            }
+                            if model_gated(&ms, now) {
+                                continue;
+                            }
                         }
                         // The provider's own id may already carry the family prefix
                         // (NVIDIA reports nvidia/nemotron-...). The served id carries
@@ -1329,6 +1372,31 @@ impl Server {
                                 max_output = ms.max_output_tokens;
                             }
                         }
+                        // Merging here rather than at the dedup above, because the
+                        // dedup runs before this account's facts are read. What the
+                        // accounts know about a model differs, and a fact one of
+                        // them established belongs to the model rather than to the
+                        // credential that learned it.
+                        //
+                        // The defect this replaces was live: `nvidia/nemotron-
+                        // 3.5-super-vl-120b-a12b` is a vision-language model, the
+                        // media probe established `image_support: yes` on nvidia4
+                        // and empty on the other seven, and whichever account won
+                        // the dedup decided what a client was told. Unless it was
+                        // nvidia4 the bridge advertised `["text"]` for a model that
+                        // takes images, and the client was told, wrongly, that it
+                        // could not send one.
+                        if let Some(existing) = by_id.get_mut(&id) {
+                            merge_established(existing, &modalities);
+                            if context > existing.context {
+                                existing.context = context;
+                            }
+                            if max_output > existing.max_output {
+                                existing.max_output = max_output;
+                            }
+                            continue;
+                        }
+
                         let catalog_entry = CatalogEntry {
                             seen_at: None,
                             id: id.clone(),
@@ -2150,6 +2218,20 @@ impl Server {
         // retry walk that finds no eligible account still relays the limit
         // the provider really answered instead of a bare bridge envelope.
         let mut carry: Option<UpstreamResponse> = None;
+        // The unix instant the request first reached the rotation: the anchor
+        // every pair-scoped throttle is benched back to the COOLDOWN from when
+        // the queue gives up (the rotation path's own pause, "as before"), so a
+        // gate that never opens leaves the pair stood down for the configured
+        // cooldown rather than the sub-second gate it was optimistically held
+        // for — and a cooldown measured from the first throttle is never
+        // doubled by the seconds the queue waited.
+        let queue_base = now_secs();
+        // Every account pair the queue actually HELD this request — a gate that
+        // fit the deadline — across its walks: the set re-benched to the
+        // configured cooldown when the queue gives up and relays the limit. A
+        // pair whose stated window does not fit the deadline is never held, so
+        // it is not here; it keeps the long bench the walk already wrote.
+        let mut gated_accounts: HashSet<String> = HashSet::new();
         loop {
             let outcome = self.forward_chat_attempt(
                 call,
@@ -2177,7 +2259,7 @@ impl Server {
                     });
                 }
                 WalkOutcome::Limited {
-                    last,
+                    mut last,
                     limited,
                     limited_reason,
                     cap_reason,
@@ -2200,12 +2282,19 @@ impl Server {
                     let budget_left = tunables.limit_queue.saturating_sub(queued_at.elapsed());
                     // The earliest gate that still fits the deadline: a
                     // request is held for the pair that recovers first, and
-                    // never past the budget it was given.
-                    let ready_at = queueable
-                        .values()
-                        .copied()
-                        .filter(|ready| ready.saturating_sub(now_secs()) <= budget_left.as_secs())
-                        .min();
+                    // never past the budget it was given. A pair whose gate
+                    // fits is recorded in `gated_accounts` for the cooldown
+                    // re-bench below; a pair whose stated window is longer than
+                    // the deadline is left on its own through — it was never
+                    // held, so it keeps the bench the walk wrote for it.
+                    let deadline_now = now_secs();
+                    let mut ready_at: Option<u64> = None;
+                    for (id, &ready) in &queueable {
+                        if ready.saturating_sub(deadline_now) <= budget_left.as_secs() {
+                            gated_accounts.insert(id.clone());
+                            ready_at = Some(ready_at.map_or(ready, |earliest| earliest.min(ready)));
+                        }
+                    }
                     let can_queue = ready_at.is_some()
                         && retries < tunables.limit_queue_retries
                         && !budget_left.is_zero()
@@ -2242,6 +2331,31 @@ impl Server {
                         // every claim it took stands for a request that
                         // account really carried.
                         claims_keep(&mut claims);
+                        // The queue is exhausted, full, or out of deadline, so
+                        // "the rotation path answers as before": the rotation
+                        // path benches a pair-scoped throttle for the configured
+                        // COOLDOWN, not the sub-second gate the queue
+                        // optimistically held it for. Bring every pair the
+                        // queue HELD back to that cooldown floor, ANCHORED at
+                        // the request's FIRST throttle, so the pause is exactly
+                        // the configured cooldown and nothing doubles it by the
+                        // seconds the queue waited.
+                        let cooldown_until = queue_base + self.config.cooldown.as_secs();
+                        for account_id in &gated_accounts {
+                            let account_state = {
+                                read_guard(&self.account_index).get(account_id).cloned()
+                            };
+                            if let Some(state) = account_state {
+                                // SET, not extend: the cooldown floor is the
+                                // whole pause, so a gate bench the queue let
+                                // drift past it under load is corrected back to
+                                // exactly the configured cooldown. Keyed on the
+                                // served id — the one key the walk writes and
+                                // `account_cooling` reads, every spelling alike.
+                                write_guard(&state.model_benches)
+                                    .insert(served_model.clone(), cooldown_until);
+                            }
+                        }
                         // The widest Retry-After across the rotation: a
                         // client that backs off should wait for the account
                         // that recovers last.
@@ -2417,6 +2531,7 @@ impl Server {
                 // The operator's budget, not a module constant: the daemon's
                 // behaviour is what Config::tunables says it is.
                 self.config.tunables.call_timeout,
+                self.config.tunables.header_timeout,
             ) {
                 Ok(response) => response,
                 // A transport failure is the host not answering at all. Its
@@ -2553,7 +2668,7 @@ impl Server {
                     verdict.reason.as_deref().unwrap_or("degraded"),
                     clock_time(now_secs() + bench.as_secs()),
                 );
-                claims_keep(&mut claims);
+                claims_keep(&mut *claims);
                 return WalkOutcome::Served(String::new(), response);
             }
             match scope {
@@ -2612,7 +2727,7 @@ impl Server {
                             }),
                         });
                     }
-                    claims_keep(&mut claims);
+                    claims_keep(&mut *claims);
                     return WalkOutcome::Served(account.account.id.clone(), response);
                 }
                 scope => {
@@ -2786,7 +2901,7 @@ impl Server {
             // them. The queue never holds a blocked request — this outcome
             // returns before the queue arm sees it — because a condition only
             // the operator clears is never something a five-second wait fixes.
-            claims_keep(&mut claims);
+            claims_keep(&mut *claims);
             return WalkOutcome::Blocked {
                 account: blocked_account,
                 verdict: block,
@@ -2964,14 +3079,38 @@ impl Server {
         scope: LimitScope,
         bench: Duration,
     ) -> u64 {
-        if scope == LimitScope::None {
-            return 0;
-        }
         // Whole seconds, rounded UP: a sub-second stand-down (the operator
         // may set a 500 ms gate) still benches for the next second rather
         // than truncating to no bench at all, and a whole-second bench is
         // unchanged. The Retry-After renderer rounds the same way.
         let until = now_secs() + bench.as_secs() + u64::from(bench.subsec_nanos() > 0);
+        self.bench_scope_until(account_id, model, scope, until)
+    }
+
+    /// Writes a stand-down that lifts at the absolute unix instant `until`,
+    /// EXTENDING an existing bench rather than overwriting it: the LONGER of
+    /// the two wins. `bench_scope` computes `until` from a duration; a caller
+    /// that already holds the instant it wants writes it directly here — the
+    /// queue's cooldown floor, anchored at the request's first throttle.
+    ///
+    /// Returns the unix instant the bench now holds — the value actually
+    /// written, not a second reading of the clock — so a caller that must also
+    /// schedule against it (the rate-limit queue) waits for the instant the
+    /// pair really lifts. The queue re-benches one pair across its re-offers;
+    /// a first-write-wins entry would freeze the stored bench at the FIRST
+    /// re-offer's short gate, which has already lapsed by the time a gate that
+    /// never opens exhausts the queue, so the pair slips back into rotation the
+    /// instant the request is answered.
+    fn bench_scope_until(
+        &self,
+        account_id: &str,
+        model: &str,
+        scope: LimitScope,
+        until: u64,
+    ) -> u64 {
+        if scope == LimitScope::None {
+            return 0;
+        }
         // The key is resolved BEFORE the bench lock is taken: bench_key reads
         // the catalog (the `inner` lock), and holding the model-bench write lock
         // across that would nest two locks for no reason.
@@ -2984,11 +3123,18 @@ impl Server {
             self.bench_key(model)
         };
         let account_state = { read_guard(&self.account_index).get(account_id).cloned() };
-        if let Some(state) = account_state {
-            let mut benches = write_guard(&state.model_benches);
-            benches.entry(key).or_insert(until);
+        let Some(state) = account_state else {
+            return until;
+        };
+        let mut benches = write_guard(&state.model_benches);
+        // Extend, never shorten: the longer of the held instant and the one
+        // asked for is what the pair stands down through, and the value held
+        // (not the one asked for) is what the caller reads back to schedule on.
+        let slot = benches.entry(key).or_insert(until);
+        if until > *slot {
+            *slot = until;
         }
-        until
+        *slot
     }
 
     /// Run serves until the listener closes or [`Server::stop`] is called.
@@ -3122,8 +3268,18 @@ impl Server {
 /// tier_eligible applies the same gating rules as Go's `tierEligible` to a
 /// catalog candidate: free vs paid tier exhaustion, the models_enabled flag
 /// and the models policy ("all" serves paid models; anything else serves only
-/// free). No persisted state means eligible.
+/// free). The models policy is the one gate that needs no persisted state — it
+/// is the operator's instruction about which TIER to serve — so it is applied
+/// before the state lookup; the exhaustion and availability gates that follow
+/// read the persisted state, and no persisted state means those are not in
+/// force (eligible).
 fn tier_eligible(state: Option<&PersistedAccount>, free: bool, models_policy: &str) -> bool {
+    // The operator's tier policy, applied first: "all" serves paid and free
+    // alike; any other policy ("free_only") serves ONLY the free tier, whether
+    // or not a persisted state exists to say more about the account.
+    if !free && !models_policy.eq_ignore_ascii_case("all") {
+        return false;
+    }
     let state = match state {
         Some(state) => state,
         None => return true,
@@ -3136,9 +3292,6 @@ fn tier_eligible(state: Option<&PersistedAccount>, free: bool, models_policy: &s
         return false;
     }
     if state.models_enabled_known && !state.models_enabled {
-        return false;
-    }
-    if !free && !models_policy.eq_ignore_ascii_case("all") {
         return false;
     }
     true
@@ -3271,21 +3424,161 @@ fn upstream_response(status: u16, headers: &[(String, String)], body: Vec<u8>) -
     }
 }
 
-/// The input modalities a persisted model advertises: the support fields the
-/// daemon records per model, with `text` as the floor for a chat model.
+/// The one support word a probe may answer that lets a modality be
+/// advertised. Go: `modalitiesOf` gates on `verdict.flag == "yes"`, and its
+/// comment states the reason — "anything the probe has not answered
+/// conclusively stays out, so a client never gets a modality the provider
+/// would reject". The word domain is four values: `"yes"`, `"no"` (the probe
+/// refused the bytes), `"unclear"` (the bytes were accepted and the answer
+/// never showed the media was read) and `""` (never probed), so only `"yes"`
+/// is a verdict that may reach a client. Testing for a NON-EMPTY word instead
+/// advertised `image` to every model the probe had explicitly rejected.
+const MEDIA_SUPPORT_YES: &str = "yes";
+
+#[cfg(test)]
+mod media_support_tests {
+    //! The support words the daemon's media probe writes are four-valued —
+    //! `"yes"`, `"no"`, `"unclear"` and the empty word meaning "never probed".
+    //! These tests pin that the bridge reads the conclusive one and nothing
+    //! else, because a consumer that tested "is not empty" advertised an image
+    //! modality for a model the probe had **rejected**, and the preflight then
+    //! let the image request through to a model the probe proved refuses it.
+    //! That is the defect these pin shut.
+
+    use super::*;
+    use crate::catalog::{CatalogEntry, PersistedModel};
+
+    fn persisted(image: &str, audio: &str, video: &str) -> PersistedModel {
+        PersistedModel {
+            excluded: false,
+            limit_kind: String::new(),
+            limit_until: None,
+            free: false,
+            image_support: image.to_string(),
+            audio_support: audio.to_string(),
+            video_support: video.to_string(),
+            context_window: 0,
+            max_output_tokens: 0,
+        }
+    }
+
+    /// A model the probe REJECTED must not carry the modality, and the
+    /// preflight must refuse an image to it. This fails against the old
+    /// `!is_empty()` gate, which advertised the modality for `"no"`.
+    #[test]
+    fn a_probe_rejected_modality_is_not_advertised_and_an_image_is_refused() {
+        let model = persisted("no", "", "");
+        let modalities = model_modalities(&model);
+        assert!(
+            !modalities.iter().any(|m| m == "image"),
+            "a model the probe rejected must not advertise image, got {modalities:?}"
+        );
+
+        // And the refusal the preflight owes, with the probe named as its source
+        // (rule 43: the operator acts differently on "the probe established no"
+        // than on "we never asked").
+        let entry = CatalogEntry {
+            seen_at: None,
+            id: "nvidia/vision-blind".to_string(),
+            family: "nvidia".to_string(),
+            model: "vision-blind".to_string(),
+            free: false,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: modalities.clone(),
+        };
+        let facts = PayloadFacts {
+            images: 1,
+            image_bytes: 16,
+            text_estimate: 10,
+        };
+        let body = crate::catalog::parse_json_value(b"{}").unwrap();
+        let refusal = payload_violation(&body, &entry, &facts);
+        let message = refusal.expect("an image to a probe-rejected model must be refused");
+        assert!(
+            message.contains("media probe"),
+            "the refusal must name the probe as its source, got: {message}"
+        );
+    }
+
+    /// `"unclear"` means the probe accepted the bytes but could not read the
+    /// answer — the model may or may not take images. Go's rule excludes it, and
+    /// excluding is the safe direction: a false "no" costs a capability, a false
+    /// "yes" costs a failed request.
+    #[test]
+    fn an_unclear_verdict_is_not_advertised_either() {
+        let modalities = model_modalities(&persisted("unclear", "unclear", ""));
+        assert!(
+            !modalities.iter().any(|m| m == "image" || m == "audio"),
+            "an unclear verdict must not advertise, got {modalities:?}"
+        );
+        assert!(
+            modalities.iter().any(|m| m == "text"),
+            "the text floor must hold, got {modalities:?}"
+        );
+    }
+
+    /// Go always seeds `["text"]`. The port dropped the floor whenever any media
+    /// modality was present.
+    #[test]
+    fn the_text_floor_holds_alone_and_alongside_a_media_modality() {
+        let alone = model_modalities(&persisted("", "", ""));
+        assert_eq!(alone, vec!["text".to_string()], "no probe, text only");
+
+        let alongside = model_modalities(&persisted("yes", "", ""));
+        assert!(
+            alongside.iter().any(|m| m == "text") && alongside.iter().any(|m| m == "image"),
+            "text must survive next to image, got {alongside:?}"
+        );
+
+        let all = model_modalities(&persisted("yes", "yes", "yes"));
+        assert_eq!(all.len(), 4, "text plus three media, got {all:?}");
+    }
+}
+
+/// The input modalities a persisted model advertises: the daemon's media-probe
+/// verdicts, with `text` as the floor for a chat model.
+///
+/// Go's `modalitiesOf` seeds `["text"]` unconditionally and then appends a
+/// modality only for a `"yes"` verdict. The port must keep both halves: an
+/// unconditional floor (a chat model takes text whether or not it takes media,
+/// and a client that reads `modalities` to decide what it may send would
+/// otherwise be told a multimodal model is not a text model) and the
+/// conclusive-word gate.
+/// Folds one account's established media verdicts into a catalog entry that
+/// another account already produced.
+///
+/// Modality is a property of the model, not of the credential. Eight accounts
+/// serve the same upstream model, and a probe that sends real bytes learns
+/// something about the model — so a "yes" from any one of them is a fact about
+/// the model, and the entry a client sees must carry it whichever account
+/// happened to answer the catalog read first.
+///
+/// Only established verdicts fold in. An empty or unclear word adds nothing:
+/// silence from one account must not dilute an answer another account paid for.
+fn merge_established(entry: &mut CatalogEntry, modalities: &[String]) {
+    for name in modalities {
+        if name == "text" {
+            continue;
+        }
+        if !entry.modalities.iter().any(|have| have == name) {
+            entry.modalities.push(name.clone());
+        }
+    }
+    entry.modalities.sort();
+}
+
 fn model_modalities(model: &crate::catalog::PersistedModel) -> Vec<String> {
-    let mut modalities = Vec::new();
-    if !model.image_support.is_empty() {
-        modalities.push("image".to_string());
-    }
-    if !model.audio_support.is_empty() {
-        modalities.push("audio".to_string());
-    }
-    if !model.video_support.is_empty() {
-        modalities.push("video".to_string());
-    }
-    if modalities.is_empty() {
-        modalities.push("text".to_string());
+    let mut modalities = vec!["text".to_string()];
+    for (verdict, name) in [
+        (model.image_support.as_str(), "image"),
+        (model.audio_support.as_str(), "audio"),
+        (model.video_support.as_str(), "video"),
+    ] {
+        if verdict == MEDIA_SUPPORT_YES {
+            modalities.push(name.to_string());
+        }
     }
     modalities
 }
@@ -3651,13 +3944,22 @@ pub(crate) fn invalid_conversation(payload: &JsonValue) -> Option<String> {
 /// sent to a model without multimodal support", each with "Do not retry the
 /// same body").
 ///
-/// What is checked here is what the bridge KNOWS for certain: base64 that
-/// decodes, a `data:` URI whose media type is an image media type, a model
-/// whose advertised modalities include images, and a context window the
-/// estimated prompt actually fits. What it cannot know — this key's plan cap —
-/// is applied per account in the rotation from [`PayloadPolicy`], and a fact
-/// neither the catalog nor a policy states is left to the provider rather than
-/// guessed at.
+/// The modalities this arm reads are the daemon's media-probe verdicts, through
+/// [`model_modalities`]: a modality is in the list only when the probe
+/// answered `"yes"` for it. So a model whose list carries no image modality
+/// is a model the probe did NOT establish image support for — `"no"` (the
+/// bytes were refused), `"unclear"` (the bytes were accepted and the answer
+/// never showed the media was read) or `""` (never probed). The refusal names
+/// that probe as the authority rather than saying the model "lacks support",
+/// because rule 43 makes the cause the message: "model X lacks image support"
+/// tells a client nothing it can act on, while "the modality verdict the
+/// daemon's media probe recorded does not include images" tells it the refusal
+/// rests on a fact about the model and not on a guess about its request.
+///
+/// An entry with NO modalities at all is a different case: it is a model the
+/// bridge holds no persisted state for, so there is no verdict to read either
+/// way and the request is left to the provider rather than refused on a
+/// guess (Go does the same and omits `modalities` from `/v1/models` for it).
 ///
 /// The verdict is the caller's to fix, so nothing here benches an account
 /// (rules 14/41 extended: never bench an account for a condition the caller
@@ -3674,7 +3976,10 @@ pub(crate) fn payload_violation(
     }
     // A model that advertises no image modality does not accept images:
     // "image sent to a model without multimodal support" is a documented 400
-    // on every family that carries the check.
+    // on every family that carries the check, and the list it is read from is
+    // the probe's own verdicts. The message names the probe as the authority,
+    // not merely the absence of support, so the caller can see the refusal
+    // rests on a fact about the model.
     if facts.images > 0
         && !entry.modalities.is_empty()
         && !entry
@@ -3683,10 +3988,11 @@ pub(crate) fn payload_violation(
             .any(|modality| modality.eq_ignore_ascii_case("image"))
     {
         return Some(format!(
-            "this request carries {} image part(s) but model {} accepts {}; send text only",
+            "this request carries {} image part(s) but model {} accepts {}: the modality verdict the daemon's media probe recorded for {} does not include images; send text only",
             facts.images,
             entry.id,
-            entry.modalities.join(", ")
+            entry.modalities.join(", "),
+            entry.id
         ));
     }
     // A context window the bridge has learned, and a request that does not fit
@@ -6059,6 +6365,107 @@ mod tests {
         assert!(wide.quiet(), "an overflowed session costs no provider call");
     }
 
+    /// The modality list is the probe's verdict, not the presence of a word:
+    /// Go gates on `verdict.flag == "yes"`, so `"no"` (the probe refused the
+    /// bytes), `"unclear"` (the bytes were accepted and the answer never showed
+    /// the media was read) and `""` (never probed) all advertise no media
+    /// modality. Text is the floor either way — a chat model takes text whether
+    /// or not it takes media.
+    #[test]
+    fn only_a_conclusive_yes_verdict_advertises_a_modality() {
+        let with_image = |word: &str| crate::catalog::PersistedModel {
+            image_support: word.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            model_modalities(&with_image("yes")),
+            vec!["text".to_string(), "image".to_string()],
+            "a probe that read the image back advertises image"
+        );
+        for word in ["no", "unclear", ""] {
+            assert_eq!(
+                model_modalities(&with_image(word)),
+                vec!["text".to_string()],
+                "image_support={word:?} is not a conclusive yes and must not advertise image"
+            );
+        }
+        // Audio and video follow the same word, and the floor is unconditional:
+        // a model that takes audio and video still takes text.
+        let media = crate::catalog::PersistedModel {
+            audio_support: "yes".to_string(),
+            video_support: "unclear".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            model_modalities(&media),
+            vec!["text".to_string(), "audio".to_string()]
+        );
+        let refused = crate::catalog::PersistedModel {
+            image_support: "no".to_string(),
+            audio_support: "no".to_string(),
+            video_support: "no".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(model_modalities(&refused), vec!["text".to_string()]);
+        // A never-probed model is a text model, not a multimodal one.
+        assert_eq!(
+            model_modalities(&crate::catalog::PersistedModel::default()),
+            vec!["text".to_string()]
+        );
+    }
+
+    /// The probe's verdict is what the list carries, so a model whose verdict
+    /// is `text` only is refused for an image — and the refusal says the probe
+    /// is the authority, which is the only thing that makes it actionable.
+    #[test]
+    fn a_text_only_probe_verdict_refuses_an_image_by_naming_the_probe() {
+        let payload = parse_json_value(
+            br#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#,
+        )
+        .expect("payload");
+        let facts = measure_payload(&payload);
+        assert_eq!(facts.images, 1, "{facts:?}");
+        let entry = CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: model_modalities(&crate::catalog::PersistedModel {
+                image_support: "no".to_string(),
+                ..Default::default()
+            }),
+        };
+        let refusal = payload_violation(&payload, &entry, &facts).expect("refused");
+        assert!(
+            refusal.contains("media probe"),
+            "the refusal names the probe as the authority: {refusal}"
+        );
+        assert!(
+            refusal.contains("does not include images"),
+            "the refusal says the verdict excluded images: {refusal}"
+        );
+        assert!(
+            refusal.contains("model nvidia/m accepts text"),
+            "the refusal still names what the model does accept: {refusal}"
+        );
+        // The verdict that says YES passes the same payload.
+        let seeing = CatalogEntry {
+            modalities: model_modalities(&crate::catalog::PersistedModel {
+                image_support: "yes".to_string(),
+                ..Default::default()
+            }),
+            ..entry
+        };
+        assert!(
+            payload_violation(&payload, &seeing, &facts).is_none(),
+            "a probe that read the image back lets the image through"
+        );
+    }
+
     /// A per-account plan cap is applied to the ACCOUNT, not the family:
     /// Cerebras' Free Trial allows 2 images per request and Developer 10
     /// (rust/docs/providers/CEREBRAS/status-codes.md), so the caps live on the
@@ -6655,6 +7062,88 @@ mod tests {
     /// The :free marker follows Go's rule: mixed free/paid listing +
     /// account free_suffix + not already suffixed.
     #[test]
+    /// The daemon excluded a model and the bridge served it anyway, because the
+    /// one field that would have stopped it was not a field the bridge could
+    /// read. `PersistedModel` had no `excluded`, so `excluded: true` on disk was
+    /// dropped at parse and the provider's catalog listing decided alone — which
+    /// listed 33 NVIDIA models of which 16 answer 404.
+    #[test]
+    /// A fact one account established belongs to the model, not to the
+    /// credential that learned it. Eight accounts serve the same upstream model;
+    /// the media probe established `image_support: yes` for a vision-language
+    /// model on nvidia4 and empty on the other seven, and the dedup let whichever
+    /// account answered the catalog read first decide what a client was told.
+    /// Unless it was nvidia4 the bridge advertised `["text"]` for a model that
+    /// takes images.
+    #[test]
+    fn an_image_verdict_from_one_account_reaches_every_account_serving_that_model() {
+        let established = vec!["text".to_string(), "image".to_string()];
+        let mut entry = CatalogEntry {
+            seen_at: None,
+            id: "nvidia/vl-model".to_string(),
+            family: "nvidia".to_string(),
+            model: "nvidia/vl-model".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        };
+
+        merge_established(&mut entry, &established);
+
+        // Sorted, so the served list is stable across refreshes rather than
+        // varying with the order accounts happen to answer in.
+        assert_eq!(
+            entry.modalities,
+            vec!["image".to_string(), "text".to_string()],
+            "the verdict another account paid for must reach this entry"
+        );
+
+        // And it is idempotent, because several accounts establish the same fact
+        // and folding it in repeatedly must not advertise it twice.
+        merge_established(&mut entry, &established);
+        assert_eq!(entry.modalities.len(), 2, "a fact is not doubled");
+
+        // Silence from an account dilutes nothing.
+        merge_established(&mut entry, &["text".to_string()]);
+        assert_eq!(
+            entry.modalities,
+            vec!["image".to_string(), "text".to_string()],
+            "an account that learned nothing must not take a capability away"
+        );
+    }
+
+    fn a_model_the_daemon_excluded_is_not_served() {
+        let dir = std::env::temp_dir().join("omega-bridge-excluded-test");
+        std::fs::create_dir_all(&dir).expect("create the temp dir");
+        let path = dir.join("nvidia1.state.json");
+        std::fs::write(
+            &path,
+            br#"{"models":{"nvidia/dead":{"excluded":true,"status":"Fail",
+                "image_support":"","context_window":0}}}"#,
+        )
+        .expect("write the state file");
+
+        // Read through the same cache the fold uses, so the test exercises the
+        // real parse path rather than a parallel one.
+        let mut cache = crate::catalog::StateFileCache::default();
+        let provider = cache
+            .provider(&path)
+            .expect("the state file parses");
+        let model = provider
+            .models
+            .get("nvidia/dead")
+            .cloned()
+            .expect("the model is in the state");
+        assert!(
+            model.excluded,
+            "the daemon's verdict must survive the parse — it was silently dropped before"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
     fn refresh_catalog_free_marker_follows_go_rule() {
         let dir = std::env::temp_dir().join(format!("omega-bridge-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -7114,7 +7603,7 @@ mod tests {
     #[test]
     fn the_operators_model_policy_reaches_the_catalog() {
         let mixed = r#"{"data":[
-            {"id":"free-model","endpoint":"/v1/chat/completions"},
+            {"id":"free-model","endpoint":"/v1/chat/completions","pricing":{}},
             {"id":"paid-model","endpoint":"/v1/chat/completions","pricing":{"prompt":"0.000001","completion":"0.000002"}}
         ]}"#;
         let upstream = Loopback::json(mixed);
@@ -7133,7 +7622,7 @@ mod tests {
         // free_only: the paid entry is served by no account while a free one
         // is available. (No persisted state means no mixed-listing marker, so
         // the free entry keeps its plain served id.)
-        let s = bridge_with_accounts(vec![account.clone()]);
+        let mut s = bridge_with_accounts(vec![account.clone()]);
         s.config.models_policy = "free_only".to_string();
         s.refresh_catalog().expect("refresh");
         let catalog = s.catalog();
@@ -7141,8 +7630,14 @@ mod tests {
         assert_eq!(catalog[0].id, "tokenharbor/free-model");
 
         // all (the default): both entries serve, which is what every
-        // existing deployment already had.
-        let s = bridge_with_accounts(vec![account]);
+        // existing deployment already had. A FRESH upstream: the one-shot
+        // `Loopback` above has already answered its single connection, so a
+        // second refresh against it fails the fetch and retains the empty
+        // catalog a fresh server started with.
+        let upstream_all = Loopback::json(mixed);
+        let mut account_all = account;
+        account_all.base_url = upstream_all.url().to_string();
+        let s = bridge_with_accounts(vec![account_all]);
         s.refresh_catalog().expect("refresh");
         let catalog = s.catalog();
         assert_eq!(catalog.len(), 2, "catalog = {catalog:?}");

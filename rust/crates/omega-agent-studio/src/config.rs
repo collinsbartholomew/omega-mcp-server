@@ -597,6 +597,10 @@ pub struct Config {
     /// An unset file leaves each one where the bridge has always been,
     /// because the settings defaults carry exactly those numbers.
     pub bridge_call_timeout: Duration,
+    /// How long one attempt may take to receive response headers, bounded
+    /// separately from the whole-call budget so one hung account cannot consume
+    /// the request.
+    pub bridge_header_timeout: Duration,
     pub bridge_warmup_budget: Duration,
     pub bridge_overload_bench: Duration,
     pub bridge_accept_poll: Duration,
@@ -1000,6 +1004,7 @@ pub fn config_from_settings(
         bridge_rotation: settings.bridge.rotation.clone(),
         bridge_cooldown: duration(&settings.bridge.cooldown),
         bridge_call_timeout: duration(&settings.bridge.call_timeout),
+        bridge_header_timeout: duration(&settings.bridge.header_timeout),
         bridge_warmup_budget: duration(&settings.bridge.warmup_budget),
         bridge_overload_bench: duration(&settings.bridge.overload_bench),
         bridge_accept_poll: duration(&settings.bridge.accept_poll),

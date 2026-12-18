@@ -218,7 +218,6 @@ fn every_agreement_is_consistent_with_the_inventory() {
                     path.is_empty() || gui_or_absence,
                     "{}: 'no-writer' but the inventory carries the path {path} with verdict {}; the tool writes this client and the row must say where the reader is",
                     row.slug,
-                    path,
                     entry.mcp_verdict
                 );
             }
@@ -227,7 +226,6 @@ fn every_agreement_is_consistent_with_the_inventory() {
                     path.is_empty() || entry.mcp_verdict == "UNKNOWN",
                     "{}: 'unverified' but the inventory carries the established path {path} with verdict {}",
                     row.slug,
-                    path,
                     entry.mcp_verdict
                 );
             }

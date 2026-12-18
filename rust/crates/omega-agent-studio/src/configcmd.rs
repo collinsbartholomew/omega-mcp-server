@@ -1571,6 +1571,7 @@ mod tests {
     "rotation": "least_used",
     "cooldown": "2m0s",
     "call_timeout": "5m0s",
+    "header_timeout": "30s",
     "warmup_budget": "30s",
     "overload_bench": "30s",
     "throttle_gate": "5s",

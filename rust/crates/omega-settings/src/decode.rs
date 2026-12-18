@@ -1084,6 +1084,7 @@ fn decode_bridge(section: &mut Bridge, value: &Json) -> Result<(), String> {
                 "rotation",
                 "cooldown",
                 "call_timeout",
+                "header_timeout",
                 "warmup_budget",
                 "overload_bench",
                 "throttle_gate",
@@ -1114,6 +1115,7 @@ fn decode_bridge(section: &mut Bridge, value: &Json) -> Result<(), String> {
             set_string(&mut section.rotation, entries, path, "rotation")?;
             set_duration(&mut section.cooldown, get(entries, "cooldown"))?;
             set_duration(&mut section.call_timeout, get(entries, "call_timeout"))?;
+            set_duration(&mut section.header_timeout, get(entries, "header_timeout"))?;
             set_duration(&mut section.warmup_budget, get(entries, "warmup_budget"))?;
             set_duration(&mut section.overload_bench, get(entries, "overload_bench"))?;
             set_duration(&mut section.throttle_gate, get(entries, "throttle_gate"))?;

@@ -244,6 +244,7 @@ fn bridge_runtime(cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
 fn bridge_tunables(cfg: &Config) -> omega_bridge::BridgeTunables {
     omega_bridge::BridgeTunables {
         call_timeout: cfg.bridge_call_timeout,
+        header_timeout: cfg.bridge_header_timeout,
         warmup_budget: cfg.bridge_warmup_budget,
         overload_bench: cfg.bridge_overload_bench,
         // The rate-limit queue: the operator's sub-five-second gate, the

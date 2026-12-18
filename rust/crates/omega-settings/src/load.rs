@@ -367,6 +367,14 @@ pub fn normalize(settings: &mut Settings) {
     // spins, a zero ceiling refuses every connection. Two of them need more
     // than a floor and get it below.
     clamp_interval(&mut settings.bridge.call_timeout, 1_000_000_000);
+    // Clamped into the same second-granularity floor, and capped below
+    // `call_timeout`: a header bound longer than the whole call would let one
+    // attempt consume the request, which is the defect this bound exists to
+    // remove.
+    clamp_interval(&mut settings.bridge.header_timeout, 1_000_000_000);
+    if settings.bridge.header_timeout.0 > settings.bridge.call_timeout.0 {
+        settings.bridge.header_timeout = settings.bridge.call_timeout;
+    }
     clamp_interval(&mut settings.bridge.warmup_budget, 1_000_000_000);
     clamp_interval(&mut settings.bridge.overload_bench, 1_000_000_000);
     clamp_interval(&mut settings.bridge.models_timeout, 1_000_000_000);
@@ -1092,7 +1100,7 @@ mod tests {
         let loaded = load_with_file(
             &dir,
             r#"{"bridge":{"call_timeout":0,"warmup_budget":"-5s","overload_bench":"0s",
-              "throttle_gate":"0s","limit_queue":"0s",
+              "throttle_gate":"0s","limit_queue":"0s","limit_queue_capacity":0,"limit_queue_retries":0,
               "models_timeout":0,"read_timeout":0,"write_timeout":0,
               "roster_ttl":"1s","accept_poll":"1ms","max_connections":0}}"#,
         )

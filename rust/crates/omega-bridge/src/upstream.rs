@@ -347,6 +347,23 @@ pub(crate) struct UpstreamResponse {
     pub body: UpstreamBody,
 }
 
+/// Hand-written because a derived `Debug` cannot reach the body: `UpstreamBody`
+/// holds `Box<dyn Read + Send>`, a trait object with no `Debug`. The stream is
+/// named rather than read, so printing a response never consumes it — which
+/// also keeps this safe to call on a response the walk still has to relay.
+impl std::fmt::Debug for UpstreamResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body", &match &self.body {
+                UpstreamBody::Buffered(bytes) => format!("Buffered({} bytes)", bytes.len()),
+                UpstreamBody::Stream(_) => "Stream(not read)".to_string(),
+            })
+            .finish()
+    }
+}
+
 impl UpstreamResponse {
     pub(crate) fn retry_after(&self) -> Duration {
         retry_after_from(&self.headers)
@@ -371,6 +388,11 @@ fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         let config = ureq::config::Config::builder()
             .http_status_as_error(false)
+            // Ten seconds to establish the connection, matching the streaming
+            // agent. This carried no connect bound at all, so the only thing
+            // standing between a request and an unresponsive host was the
+            // per-request global budget.
+            .timeout_connect(Some(Duration::from_secs(10)))
             .build();
         ureq::Agent::new_with_config(config)
     })
@@ -393,7 +415,10 @@ fn streaming_agent() -> &'static ureq::Agent {
         let config = ureq::config::Config::builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
+            // Overridden per request from BridgeTunables::header_timeout; the
+            // builder value is only the floor a request that passes no budget
+            // falls back to.
+            .timeout_recv_response(Some(Duration::from_secs(30)))
             .build();
         ureq::Agent::new_with_config(config)
     })
@@ -413,11 +438,20 @@ pub(crate) fn post(
     headers: &[(String, String)],
     stream: bool,
     budget: Duration,
+    header_budget: Duration,
 ) -> Result<UpstreamResponse, String> {
     let configured = if stream {
         streaming_agent().post(url).config()
     } else {
-        agent().post(url).config().timeout_global(Some(budget))
+        agent()
+            .post(url)
+            .config()
+            // The operator's budget bounds the whole request. The header bound
+            // bounds what ONE attempt may cost before the bridge is free to try
+            // another account, and without it a single hung account consumed the
+            // entire five-minute budget while the client waited.
+            .timeout_recv_response(Some(header_budget.min(budget)))
+            .timeout_global(Some(budget))
     };
     let mut request = configured.build();
     for (name, value) in headers {
@@ -910,6 +944,8 @@ mod tests {
             // The caller's budget, the value a daemon passes from
             // BridgeTunables::call_timeout.
             Duration::from_secs(30),
+            // And the per-attempt header bound from BridgeTunables::header_timeout.
+            Duration::from_secs(30),
         );
         assert!(
             result.is_err(),
@@ -1116,9 +1152,15 @@ mod tests {
             Duration::from_secs(30),
             "a quota window keeps the cooldown floor"
         );
+        // The contrast, correctly: the quota window above floors UP to a 30s
+        // stand-down, but a throttle passed no stated hint benches for the
+        // operator's measured `gate` (5s here) — NOT raised to that cooldown
+        // floor. `gate` is the function's own second argument (the operator's
+        // `BridgeTunables::throttle_gate`), so a no-hint throttle hands it back
+        // exactly; the 30s a quota window takes never reaches a throttle.
         assert_eq!(
-            throttle_gate(Duration::ZERO, Duration::from_secs(30)),
-            Duration::from_secs(5),
+            throttle_gate(Duration::ZERO, gate),
+            gate,
             "a throttle benches for the gate, which is what the queue waits for"
         );
     }

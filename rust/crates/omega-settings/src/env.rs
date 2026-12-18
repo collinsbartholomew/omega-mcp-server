@@ -623,6 +623,12 @@ fn apply_env_rest(settings: &mut Settings, lookup: &dyn Fn(&str) -> String) -> R
         1_000_000_000,
     )?;
     set_seconds(
+        &mut settings.bridge.header_timeout,
+        lookup,
+        "OMEGA_BRIDGE_HEADER_TIMEOUT_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
         &mut settings.bridge.warmup_budget,
         lookup,
         "OMEGA_BRIDGE_WARMUP_BUDGET_SECONDS",

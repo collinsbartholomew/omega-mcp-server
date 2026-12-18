@@ -95,9 +95,13 @@ use crate::paths;
 pub mod probeshape;
 
 /// Result of probing all models for a single provider.
+///
+/// The third element is the output ceiling the provider stated, per model: the
+/// number read out of its own refusal to a request no provider would accept.
 type ProbeAllResults = (
     BTreeMap<String, ProbeResult>,
     BTreeMap<String, BTreeMap<String, MediaVerdict>>,
+    BTreeMap<String, i64>,
     bool,
 );
 
@@ -952,7 +956,7 @@ fn zlib_stored(raw: &[u8]) -> Vec<u8> {
         // BFINAL=1 on the last block, BTYPE=00 (stored) on every block.
         out.push(u8::from(tail.is_empty()));
         out.extend_from_slice(&(take as u16).to_le_bytes());
-        out.extend_from_slice(&!(take as u16).to_le_bytes());
+        out.extend_from_slice(&(!(take as u16)).to_le_bytes());
         out.extend_from_slice(block);
         rest = tail;
     }
@@ -988,7 +992,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     }
     let mut crc = 0xffff_ffff;
     for byte in bytes {
-        crc = table[usize::from((crc ^ u32::from(*byte)) & 0xff)] ^ (crc >> 8);
+        crc = table[usize::from(((crc ^ u32::from(*byte)) & 0xff) as u8)] ^ (crc >> 8);
     }
     crc ^ 0xffff_ffff
 }
@@ -1084,6 +1088,109 @@ fn base64_encode(bytes: &[u8]) -> String {
 /// A minimal valid MP4.
 ///
 /// Go: `const tinyMP4`.
+
+/// Far above any provider's output ceiling, so the request is refused and the
+/// refusal states the number. One billion exceeds every published maximum the
+/// corpus documents; the point is not precision but that no provider can accept
+/// it, which makes the refusal certain and the stated bound authoritative.
+const OUTPUT_CEILING_PROBE_TOKENS: i64 = 1_000_000_000;
+
+/// The request body the output-ceiling probe sends: a minimal conversation with
+/// a `max_tokens` no provider will accept.
+///
+/// Deliberately the smallest possible request otherwise — one short message, no
+/// stream — because the call exists to be refused. Nothing about the prompt
+/// matters; only that the refusal names the ceiling.
+fn output_ceiling_body(model_id: &str) -> String {
+    format!(
+        r#"{{"model":"{}","messages":[{{"role":"user","content":"."}}],"max_tokens":{}}}"#,
+        model_id.replace('"', ""),
+        OUTPUT_CEILING_PROBE_TOKENS
+    )
+}
+
+/// Reads an output ceiling out of a provider's refusal.
+///
+/// The number is stated, not inferred. What the corpus documents across the
+/// families that refuse an over-large request:
+///
+/// - NVIDIA answers `Validation: Max tokens must not exceed 1048576`
+/// - OpenAI-family gateways say `max_tokens is too large: <n> > <limit>`
+/// - Anthropic's says `max_tokens: <asked> > <limit>, which is the maximum`
+///
+/// So the read takes the LAST number in the refusal rather than the first: in
+/// every spelling above the asked value comes before the limit, and a provider
+/// that echoes the request would otherwise hand back the billion that was
+/// requested as though it were the ceiling.
+///
+/// Returns `None` unless the status is a refusal AND a plausible bound is
+/// present. A rate limit, an auth refusal or a body stating no number all read
+/// as `None`, so the caller leaves the ceiling unestablished instead of
+/// recording a guess — rule 38 is that capability is probed, and an inference
+/// dressed as a measurement is worse than an honest gap.
+fn classify_output_ceiling(status: u16, body: &[u8]) -> Option<i64> {
+    // Only a refusal carries a bound. A 2xx means the provider accepted a
+    // billion tokens, which no provider does; recording anything from that
+    // would be reading noise.
+    if !(400..500).contains(&status) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(body);
+    let lowered = text.to_lowercase();
+    // A refusal about something else entirely states no ceiling.
+    if !(lowered.contains("max_tokens")
+        || lowered.contains("max tokens")
+        || lowered.contains("maximum")
+        || lowered.contains("too large"))
+    {
+        return None;
+    }
+    // Anchor on the words that introduce a bound, then take the number that
+    // follows. Taking "the last number in the body" was the first attempt and it
+    // is wrong: NVIDIA's refusal carries `"code":400` after the message, so the
+    // last plausible number was the HTTP status rather than the ceiling.
+    //
+    // The anchors are the introducers the corpus documents — "exceed",
+    // "maximum", "limit", "too large", and the `>` of an "asked > bound"
+    // comparison — which covers all three spellings without a family branch
+    // (rules 6 and 39). Scanning for digits after an anchor rather than parsing
+    // one JSON field keeps it working across bodies that are not shaped alike.
+    let anchors = ["exceed", "maximum", "max tokens", "limit", "too large", ">"];
+    let lowered = text.to_lowercase();
+    let bytes = text.as_bytes();
+    let mut found: Option<i64> = None;
+    for anchor in anchors {
+        let mut search = 0usize;
+        while let Some(at) = lowered[search..].find(anchor) {
+            let start = search + at + anchor.len();
+            // The first plausible number after this anchor.
+            let mut run = String::new();
+            let mut taken = None;
+            for &byte in &bytes[start.min(bytes.len())..] {
+                if byte.is_ascii_digit() {
+                    run.push(byte as char);
+                    continue;
+                }
+                if !run.is_empty() {
+                    if let Ok(value) = run.parse::<i64>() {
+                        // Reject the asked value and anything absurd: a bound at
+                        // or above what was requested cannot be the ceiling the
+                        // provider states.
+                        if value > 0 && value < OUTPUT_CEILING_PROBE_TOKENS {
+                            taken = Some(value);
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(value) = taken {
+                found = Some(value);
+            }
+            search = start;
+        }
+    }
+    found
+}
 
 /// The request body one modality probe sends.
 ///
@@ -2077,6 +2184,50 @@ impl Prober {
         verdict
     }
 
+    /// Asks a model for more output than any provider allows and reads the
+    /// ceiling out of its own refusal.
+    ///
+    /// This is the operator's method, applied to the cheaper of the two
+    /// ceilings. Both had gone unestablished for every family that publishes
+    /// neither on its catalog: the window came from `window_from_entry` and the
+    /// output bound from a `max_output_tokens` field, so a family whose list
+    /// carries no such field learned nothing at all and the bridge could not
+    /// refuse an over-context request for it. NVIDIA is that family — its list
+    /// publishes `id`, `object`, `created` and `owned_by`, nothing else.
+    ///
+    /// Asking for an absurd `max_tokens` costs ONE call and the provider states
+    /// the number itself. That beats a search: the answer is the provider's own
+    /// configuration rather than an inference about where its behaviour changed,
+    /// and one call is affordable where a binary search on prompt size is not.
+    ///
+    /// Returns `None` when the provider answered nothing usable — a rate limit,
+    /// an auth refusal, a body that states no number. The caller then leaves the
+    /// ceiling unestablished rather than recording a guess.
+    pub fn probe_output_ceiling(&self, model_id: &str, deadline: Option<Stamp>) -> Option<i64> {
+        let body = output_ceiling_body(model_id);
+        let deadline = self.media_deadline(deadline);
+        let timeout = match self.remaining(deadline) {
+            Ok(timeout) => timeout,
+            Err(_) => return None,
+        };
+        let url = api_url(&self.base_url, &self.route(model_id));
+        if !self.acquire_slot(Self::instant_of(deadline)) {
+            return None;
+        }
+        let ceiling = match self.request(
+            &url,
+            body.as_bytes(),
+            true,
+            timeout,
+            Credential::Bearer(&self.api_key),
+        ) {
+            Ok((status, data, _)) => classify_output_ceiling(status, &data),
+            Err(_) => None,
+        };
+        self.release_slot();
+        ceiling
+    }
+
     /// The deadline one modality probe runs under.
     ///
     /// Go: `func (p *Prober) mediaProbeContext(parent context.Context)
@@ -2100,11 +2251,20 @@ impl Prober {
     }
 
     /// Go: `func (p *Prober) probeAllFull(ctx, ids, concurrency, mediaTargets)`.
+    ///
+    /// `ceiling_targets` is the port's own addition: the models whose output
+    /// ceiling this cycle should ask the provider to state. It is a separate
+    /// map from `media_targets` because the two answer different questions on
+    /// different cadences — whether a model takes images, and how much output
+    /// it allows — and coupling them would mean a model that already knows its
+    /// ceiling keeps paying for media bytes, or one that knows its modalities
+    /// never learns its bound.
     pub fn probe_all_full(
         &self,
         ids: &[String],
         concurrency: usize,
         media_targets: &BTreeMap<String, bool>,
+        ceiling_targets: &BTreeMap<String, bool>,
         deadline: Option<Stamp>,
         cancelled: &AtomicBool,
     ) -> ProbeAllResults {
@@ -2113,6 +2273,7 @@ impl Prober {
         let results: Mutex<BTreeMap<String, ProbeResult>> = Mutex::new(BTreeMap::new());
         let media: Mutex<BTreeMap<String, BTreeMap<String, MediaVerdict>>> =
             Mutex::new(BTreeMap::new());
+        let ceilings: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
 
         thread::scope(|scope| {
             for _ in 0..workers {
@@ -2142,6 +2303,18 @@ impl Prober {
                             }
                             mutex_guard(&media).insert(id.clone(), verdicts);
                         }
+                        // The output ceiling rides the same worker: a model
+                        // already being probed this cycle is the cheapest moment
+                        // to ask it, and the request is refused rather than
+                        // answered, so it costs no generation.
+                        if result == ProbeResult::Ok
+                            && classify_model(id) == ModelType::Chat
+                            && ceiling_targets.get(id).copied().unwrap_or(false)
+                        {
+                            if let Some(ceiling) = self.probe_output_ceiling(id, deadline) {
+                                mutex_guard(&ceilings).insert(id.clone(), ceiling);
+                            }
+                        }
                     }
                 });
             }
@@ -2157,6 +2330,9 @@ impl Prober {
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             media
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ceilings
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             timed_out,
@@ -2337,6 +2513,12 @@ pub struct ModelState {
     pub retry_count: i64,
     #[serde(with = "stamp_serde")]
     pub next_retry: Stamp,
+    /// How many times the media probe has been run for this model without a
+    /// conclusive answer. Bounded on purpose: an unanswered probe is worth
+    /// repeating a few times, not forever, and an unbounded repeat is what
+    /// saturated the provider accounts.
+    #[serde(default)]
+    pub media_attempts: i64,
     #[serde(with = "stamp_serde")]
     pub media_checked_at: Stamp,
     pub context_window: i64,
@@ -2713,6 +2895,12 @@ impl Service {
 }
 
 /// Failure backoff base: 5 minutes, doubling per retry, capped at 1 hour.
+/// How many unanswered media probes a model gets before the recheck window
+/// governs it like every other model. Three is enough to establish a capability
+/// that is answerable, and small enough that an unanswerable one stops costing
+/// three calls a cycle very quickly.
+const MEDIA_ATTEMPTS_BEFORE_BACKOFF: i64 = 3;
+
 const FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(5 * 60);
 /// Failure backoff max cap.
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
@@ -2782,6 +2970,40 @@ pub(crate) fn load_provider_state(
         updated_at: Stamp::zero(),
         models: BTreeMap::new(),
     }
+}
+
+/// Writes the account state to the JSON account file.
+///
+/// The port read this file and never wrote it. Go's `refreshAccountTier`
+/// (`omega/internal/autosvc/tier.go`) persisted on both the ageing path and the
+/// fresh path; the Rust counterpart computed a fresh `AccountState` every cycle
+/// and discarded it, so every consumer of the file read a stamp from whenever
+/// the file was last written by something else — and nothing else wrote it.
+///
+/// Four things followed from that, all of them routing defects rather than
+/// bookkeeping:
+///
+/// - the recheck guard never fired, so a family with a tier route was re-probed
+///   every cycle instead of once per `tier_recheck_interval`
+/// - the ageing policy (`failures >= 3` degrades to `Tier::Unknown`) was
+///   unreachable across cycles, because `failures` never persisted and every
+///   cycle started at zero
+/// - the bridge's `tier_eligible` and `account_gated` always received `None`,
+///   which reads as "eligible" and "not gated" — so account-tier routing was
+///   permissive and inert against real daemon output
+/// - `run_limit_recheck` read `limit_kind`/`limit_until` from the same file, so
+///   an account-level limit was never seen as standing
+///
+/// The lockout it caused is the sharpest case: an account whose free allowance
+/// is exhausted reports `free_exhausted: true` with a `reset_at`. With no writer,
+/// the bridge kept reading that stale flag after the window reset — the daemon
+/// recovered on its next probe and the bridge did not, silently, forever.
+fn save_account_state(cfg: &Config, provider: &Provider, state: &AccountState) -> Result<(), String> {
+    let path = crate::paths::join(&[&cfg.provider_dir, &(provider.id.clone() + ".account.json")]);
+    let data = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let mut data = data.into_bytes();
+    data.push(b'\n');
+    crate::files::atomic_write(&path, &data, 0o600).map_err(|e| e.to_string())
 }
 
 /// Loads account state from the JSON account file.
@@ -3157,6 +3379,22 @@ fn allowed_models(
         if !free && !allow_paid {
             continue;
         }
+        // Only a chat model is offered as something a client sends a message to.
+        //
+        // The catalog lists what a family publishes, and a family publishes its
+        // whole surface: NVIDIA's list carries embedding models, a reranker, a
+        // PII detector, a video classifier and a retriever alongside the chat
+        // models, because all of them are models. Eight of those were being
+        // offered as chat completions to clients that had no way to know better.
+        //
+        // `non_chat_models` does not catch them: it filters on the ENDPOINT a
+        // model is served from, and these carry no endpoint at all — they are
+        // served on their own routes, which is a different absence. The type is
+        // what decides, and `classify_model` reads it from the id the provider
+        // published rather than from a table (rules 6 and 39).
+        if classify_model(id) != ModelType::Chat {
+            continue;
+        }
         ids.push(id.clone());
     }
     ids
@@ -3291,6 +3529,7 @@ fn compute_plan_timed_with_errors(
     models: &[String],
     results: &BTreeMap<String, ProbeResult>,
     media: &BTreeMap<String, BTreeMap<String, MediaVerdict>>,
+    ceilings: &BTreeMap<String, i64>,
     now: Stamp,
     recheck: Duration,
     prober: Option<&Prober>,
@@ -3310,11 +3549,11 @@ fn compute_plan_timed_with_errors(
     sanitize_state(&mut prev_mut);
     let previous_available = prev_mut.ok_count();
 
-    /// Records what this cycle's modality probes established. An
-    /// inconclusive probe (Unknown) leaves the previous cycle's word in place
-    /// rather than clearing it: a rate limit during one probe must not
-    /// un-establish a fact an earlier probe paid for, and the model stays a
-    /// media target until a probe answers conclusively.
+    // Records what this cycle's modality probes established. An
+    // inconclusive probe (Unknown) leaves the previous cycle's word in place
+    // rather than clearing it: a rate limit during one probe must not
+    // un-establish a fact an earlier probe paid for, and the model stays a
+    // media target until a probe answers conclusively.
     let set_media_support = |ms: &mut ModelState,
                              id: &str,
                              media: &BTreeMap<String, BTreeMap<String, MediaVerdict>>,
@@ -3384,8 +3623,15 @@ fn compute_plan_timed_with_errors(
         let prior = prev_mut.models.get(id);
         let had_prior = prior.is_some();
         let mut media_checked_at = prior.map(|p| p.media_checked_at).unwrap_or_default();
+        // Every media pass counts, conclusive or not. The count is what bounds
+        // the cadence: an unanswered probe is worth repeating a few times and
+        // then it falls in line with every other model's recheck window. Without
+        // the increment the bound reads zero forever and the cadence is unbounded
+        // again, which is the churn that saturated the provider accounts.
+        let mut media_attempts = prior.map(|p| p.media_attempts).unwrap_or(0);
         if media.contains_key(id) {
             media_checked_at = now;
+            media_attempts += 1;
         }
 
         match result {
@@ -3398,9 +3644,21 @@ fn compute_plan_timed_with_errors(
                     retry_count: 0,
                     next_retry: now.add(recheck),
                     media_checked_at,
+                    media_attempts,
                     ..ModelState::default()
                 };
                 set_media_support(&mut ms, id, media, prior);
+                // A ceiling the provider stated this cycle. Kept when the probe
+                // states nothing, because a rate limit during one ask must not
+                // un-establish a bound an earlier one paid for — the same rule
+                // `set_media_support` follows for a modality word.
+                if let Some(ceiling) = ceilings.get(id) {
+                    if *ceiling > 0 {
+                        ms.max_output_tokens = *ceiling;
+                    }
+                } else if let Some(previous_value) = prior.map(|p| p.max_output_tokens) {
+                    ms.max_output_tokens = previous_value;
+                }
                 next.models.insert(id.clone(), ms);
             }
             Some(ProbeResult::Dead) => {
@@ -3408,11 +3666,26 @@ fn compute_plan_timed_with_errors(
                 let mut ms = ModelState {
                     r#type: classify_model(id),
                     status: ModelStatus::Fail,
+                    // Excluded, exactly as the NotRouted arm below is — and exactly
+                    // as `capability::probe_registers` already treats them, which
+                    // returns false for `Dead | NotRouted` together.
+                    //
+                    // The asymmetry was live. `probe_registers` says a model that
+                    // answers nothing validly never registers; this arm marked it
+                    // `Fail` and left `excluded` at its default, so the bridge went
+                    // on serving it. Four NVIDIA models sat in that state:
+                    // `nemotron-3.5-embed-1b`, `nemotron-3.5-embed-8b`,
+                    // `ai-synthetic-video-detector` and `fastino/gliner2-pii` —
+                    // embedding models and a PII detector, every one of them
+                    // failing every probe, every one of them offered to clients as
+                    // something they could send "hello" to.
+                    excluded: true,
                     consecutive_failures: prior.map(|p| p.consecutive_failures + 1).unwrap_or(1),
                     checked_at: now,
                     retry_count: retry,
                     next_retry: now.add(retry_backoff(retry)),
                     media_checked_at,
+                    media_attempts,
                     last_error: failure_reason(id, ProbeResult::Dead),
                     ..ModelState::default()
                 };
@@ -3474,6 +3747,7 @@ fn compute_plan_timed_with_errors(
                     retry_count: retry,
                     next_retry: now.add(retry_backoff(retry)),
                     media_checked_at,
+                    media_attempts,
                     last_error: failure_reason(id, ProbeResult::NotRouted),
                     ..ModelState::default()
                 };
@@ -3490,6 +3764,7 @@ fn compute_plan_timed_with_errors(
                     retry_count: retry,
                     next_retry: now.add(retry_backoff(retry)),
                     media_checked_at,
+                    media_attempts,
                     last_error: failure_reason(id, ProbeResult::Transient),
                     ..ModelState::default()
                 };
@@ -3940,6 +4215,13 @@ fn refresh_account_tier(
         // marking has always decided.
         let mut p = previous;
         p.tier = Tier::Free;
+        // A write failure here is worth naming and not worth failing the cycle
+        // for: the tier is correct in this run's memory either way, and the
+        // next cycle recomputes it. What must not happen is the old behaviour,
+        // where nothing was ever written and the bridge read a stale file.
+        if let Err(error) = save_account_state(&service.cfg, provider, &p) {
+            let _ = &error;
+        }
         return p;
     }
     let interval = service.cfg.tier_recheck_interval;
@@ -3983,6 +4265,15 @@ fn refresh_account_tier(
                     Attr::string("on_plan", fresh.on_plan.to_string()),
                 ],
             );
+            // Persist the answer. This is the write the port never had: the
+            // tier is now known, and the recheck guard, the ageing counter and
+            // the bridge's own tier gating all read this file to find out.
+            if let Err(error) = save_account_state(&service.cfg, provider, &fresh) {
+                service.logger.info(
+                    "account tier not persisted",
+                    &[Attr::string("provider", provider.id.clone()), Attr::string("error", error)],
+                );
+            }
             fresh
         }
         TierAnswer::AnsweredWithoutTier(reason) => {
@@ -4350,8 +4641,19 @@ impl Service {
 
         // Media support costs three extra requests per model, so it is probed
         // once per media re-check window.
+        //
+        // Over **every** model, not over `models_to_probe`. Those two sets answer
+        // different questions: `models_to_probe` is "which models are due for a
+        // liveness answer", and a model that probes cleanly has its retry window
+        // set far out, so it leaves that set and stays out for as long as it
+        // keeps answering. Gating media on it meant a healthy model whose
+        // modality was never established was **never asked again** — its support
+        // words stayed empty for as long as the model stayed alive, which is how
+        // a capability stays hidden indefinitely rather than until a recheck
+        // window elapses. The recheck window below is the correct gate for media;
+        // the liveness retry window is not.
         let mut media_targets: BTreeMap<String, bool> = BTreeMap::new();
-        for id in &models_to_probe {
+        for id in models.iter() {
             let prior = previous.models.get(id);
             let had_prior = prior.is_some();
             if !had_prior {
@@ -4368,11 +4670,53 @@ impl Service {
                     && p.audio_support.is_empty()
                     && p.video_support.is_empty()
             });
-            if no_verdict
-                || checked.is_zero()
+            // A model no modality has answered for is worth asking again —
+            // but "again" has to be bounded, or the intent becomes a permanent
+            // probe. `no_verdict` used to bypass the recheck window entirely, so
+            // a model whose answer carried no text was media-probed on **every
+            // cycle forever**: three media calls plus a liveness call, per model,
+            // per cycle, for as long as the daemon ran. Across the seven nvidia
+            // accounts that accumulated 7,232 consecutive failures, with single
+            // models failing 89 times — and the accounts the operator's own
+            // agents route through were saturated by it.
+            //
+            // The bound is the recheck window after a few attempts: ask three
+            // times, which is enough to establish a capability the first time it
+            // is answerable, then fall in line with every other model. Silence
+            // no longer consumes the window on the first pass, and it no longer
+            // owns the cycle on the hundredth.
+            let attempts = prior.map(|p| p.media_attempts).unwrap_or(0);
+            if no_verdict && attempts < MEDIA_ATTEMPTS_BEFORE_BACKOFF {
+                media_targets.insert(id.clone(), true);
+            } else if checked.is_zero()
                 || now.elapsed_since(checked) >= self.cfg.media_recheck_interval
             {
                 media_targets.insert(id.clone(), true);
+            }
+        }
+
+        // Which models are due to have their OUTPUT CEILING asked of the
+        // provider. A model whose state already carries a bound needs nothing:
+        // the answer will not have changed, and re-asking every cycle would be
+        // a provider call spent on a number nobody reads differently.
+        //
+        // This is what the operator's instruction named. Both ceilings had gone
+        // unestablished for every family whose catalog publishes neither — the
+        // window came from `window_from_entry` and the output bound from a
+        // `max_output_tokens` field — so the bridge could not refuse an
+        // over-context request for those models at all. Asking for more output
+        // than any provider allows makes the provider state its own number in
+        // the refusal, which is a measurement rather than an inference.
+        let mut ceiling_targets: BTreeMap<String, bool> = BTreeMap::new();
+        for id in models.iter() {
+            let known = previous
+                .models
+                .get(id)
+                .map(|m| m.max_output_tokens > 0)
+                .unwrap_or(false);
+            let published = catalog.max_output.contains_key(id);
+            if !known && !published {
+                ceiling_targets.insert(id.clone(), true);
             }
         }
 
@@ -4383,10 +4727,24 @@ impl Service {
         // serving and no allowlist was ever written. `runLimitRecheck` builds
         // its single-probe deadline the same way.
         let probe_deadline = now.add(self.cfg.probe_timeout);
-        let (results, media, _timed_out) = prober.probe_all_full(
-            &models_to_probe,
+        // The union of "due for a liveness answer" and "due for a media answer".
+        // `probe_all_full` probes whatever it is handed, so a model that is a
+        // media target but not liveness-due was never handed to it and never
+        // media-probed — the modality of a healthy model stayed unestablished for
+        // as long as the model stayed healthy. The extra cost is one liveness
+        // call per media-due model, which also re-confirms the model still
+        // answers; the media bytes are the three that matter.
+        let mut probe_ids = models_to_probe.clone();
+        for id in media_targets.keys() {
+            if !probe_ids.iter().any(|seen| seen == id) {
+                probe_ids.push(id.clone());
+            }
+        }
+        let (results, media, ceilings, _timed_out) = prober.probe_all_full(
+            &probe_ids,
             self.cfg.concurrency as usize,
             &media_targets,
+            &ceiling_targets,
             Some(probe_deadline),
             &AtomicBool::new(false),
         );
@@ -4396,6 +4754,8 @@ impl Service {
                 self.record_media_checked(&provider.id, id, now);
             }
         }
+
+
 
         // The third state is reported, not collapsed: a model whose bytes
         // were accepted without its answer showing the media was read is
@@ -4469,6 +4829,7 @@ impl Service {
             &models,
             &results,
             &media,
+            &ceilings,
             now,
             self.cfg.healthy_recheck_interval,
             Some(&prober),
@@ -7638,10 +7999,20 @@ mod tests {
 
         let prober = Prober::new(new_http_client(2), &base_url, "test-key");
         let ids = vec!["org/a".to_string(), "org/b".to_string()];
-        let (results, media, _timed_out) =
-            prober.probe_all_full(&ids, 2, &BTreeMap::new(), None, &AtomicBool::new(false));
+        let (results, media, ceilings, _timed_out) = prober.probe_all_full(
+            &ids,
+            2,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &AtomicBool::new(false),
+        );
         assert_eq!(results.len(), 2, "both models are probed for liveness");
         assert!(media.is_empty(), "no model is a media target");
+        assert!(
+            ceilings.is_empty(),
+            "no model is a ceiling target, so no extra call was made"
+        );
         for body in upstream.bodies() {
             assert!(
                 !body.contains("image_url")
@@ -7652,8 +8023,14 @@ mod tests {
         }
 
         let targets: BTreeMap<String, bool> = BTreeMap::from([("org/a".to_string(), true)]);
-        let (results, media, _timed_out) =
-            prober.probe_all_full(&ids, 2, &targets, None, &AtomicBool::new(false));
+        let (results, media, _ceilings, _timed_out) = prober.probe_all_full(
+            &ids,
+            2,
+            &targets,
+            &BTreeMap::new(),
+            None,
+            &AtomicBool::new(false),
+        );
         assert_eq!(results.len(), 2);
         let verdicts = media.get("org/a").expect("the target carries verdicts");
         assert!(verdicts.contains_key("image"), "image was probed");
@@ -7675,6 +8052,81 @@ mod tests {
     /// config; the third state is reported rather than collapsed; an
     /// inconclusive probe does not un-establish what an earlier one paid for.
     #[test]
+    /// A model that answers nothing validly is excluded, and `Dead` is excluded
+    /// exactly as `NotRouted` is.
+    ///
+    /// `capability::probe_registers` returns false for `Dead | NotRouted`
+    /// together — one rule, two variants. The fold did not agree: only the
+    /// `NotRouted` arm set `excluded`, so a 404 left the model marked `Fail` and
+    /// offered anyway. Four NVIDIA models sat in that state on the live system —
+    /// two embedding models, a video detector and a PII detector — each failing
+    /// every probe and each still registered as something a client could send a
+    /// message to.
+    #[test]
+    fn a_dead_model_is_excluded_exactly_as_an_unrouted_one_is() {
+        let now = Stamp::zero();
+        let recheck = std::time::Duration::from_secs(600);
+        // A third, successful probe. The fold returns early with
+        // "no successful probes; previous allowlist kept" when a cycle has
+        // none — deliberately, so one bad cycle cannot wipe an allowlist — so a
+        // test of a single dead model never reaches the fold's insert path at
+        // all. The success is what carries the cycle past that guard.
+        let ids = vec![
+            "dead-model".to_string(),
+            "unrouted-model".to_string(),
+            "healthy-model".to_string(),
+        ];
+
+        let results: BTreeMap<String, ProbeResult> = [
+            ("dead-model".to_string(), ProbeResult::Dead),
+            ("unrouted-model".to_string(), ProbeResult::NotRouted),
+            ("healthy-model".to_string(), ProbeResult::Ok),
+        ]
+        .into_iter()
+        .collect();
+
+        let plan = compute_plan_timed_with_errors(
+            &ProviderState {
+                updated_at: now,
+                models: BTreeMap::new(),
+            },
+            &ids,
+            &results,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now,
+            recheck,
+            None,
+        );
+
+        for id in &["dead-model".to_string(), "unrouted-model".to_string()] {
+            let model = plan
+                .state
+                .models
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} must be in the folded state"));
+            assert_eq!(model.status, ModelStatus::Fail, "{id} failed");
+            assert!(
+                model.excluded,
+                "{id} answered nothing validly, so it must not be offered — \
+                 probe_registers and the fold have to agree"
+            );
+        }
+
+        // The test must not pass by excluding everything.
+        let healthy = plan
+            .state
+            .models
+            .get("healthy-model")
+            .expect("the successful probe is folded");
+        assert_eq!(healthy.status, ModelStatus::Ok, "a model that answered");
+        assert!(
+            !healthy.excluded,
+            "a model that answered validly must stay offered — excluding every
+             model would satisfy the assertion above and be a worse defect"
+        );
+    }
+
     fn the_fold_records_what_the_probe_established_and_keeps_what_it_did_not() {
         let now = Stamp::now();
         let models = vec![
@@ -7730,6 +8182,7 @@ mod tests {
             &models,
             &results,
             &media,
+            &BTreeMap::new(),
             now,
             Duration::from_secs(3600),
             None,
@@ -7770,10 +8223,18 @@ mod tests {
             rc.contains("model add probe1/org/refuses --name org/refuses --supports-images false"),
             "{rc}"
         );
-        assert!(
-            !rc.contains("# image support"),
-            "an established no carries no gap to report: {rc}"
-        );
+        // An established "no" is a settled answer, not a gap: the model was
+        // probed and the probe said it does not take images. Naming that as
+        // "unestablished" would tell the operator to go and look at something
+        // already looked at. The check is scoped to the refusing model, because
+        // the whole rc legitimately carries the unclear model's gap comment
+        // three assertions above — an unscoped `!rc.contains("# image support")`
+        // contradicts that assertion and can never pass.
+        for line in rc.lines() {
+            if line.starts_with("# image support") && line.contains("org/refuses") {
+                panic!("an established no carries no gap to report: {line}");
+            }
+        }
     }
 
     /// The declared capability is a floor, not a ceiling: a provider that
@@ -7988,16 +8449,183 @@ mod tests {
         assert_eq!(media_requests(), 1, "the new model was probed");
 
         let second = service.run_cycle();
-        assert!(
-            second.providers[0].applied,
-            "{:?}",
-            second.providers[0].reason
-        );
+        // The cadence is the claim, not `applied`. A media re-probe that
+        // answers Unknown again leaves every support word exactly as it was, so
+        // the cycle applies nothing and `applied` stays false — asserting it
+        // would be asserting that a probe which learned nothing changed
+        // something, which is the opposite of what this test is for. What must
+        // hold is that the bytes went out again: the recheck window is never
+        // consumed by silence.
         assert_eq!(
             media_requests(),
             2,
             "a model no modality answered for is asked again rather than left \
              unestablished until the recheck window elapses"
+        );
+    }
+
+    /// The output ceiling is read out of the provider's own refusal.
+    ///
+    /// Both ceilings had gone unestablished for every family whose catalog
+    /// publishes neither, so the bridge could not refuse an over-context request
+    /// for those models at all. Asking for more output than any provider allows
+    /// makes the provider state its own number, which is a measurement rather
+    /// than an inference about where its behaviour changed.
+    #[test]
+    fn the_output_ceiling_is_read_from_the_providers_own_refusal() {
+        // The exact body NVIDIA answers with, verified against the live endpoint
+        // rather than written from the docs: `got 1000000000` follows the limit,
+        // so a read that takes the FIRST number would record the billion that
+        // was asked for as though it were the ceiling.
+        assert_eq!(
+            classify_output_ceiling(
+                400,
+                br#"{"message":"Validation: Max tokens must not exceed 1048576, got 1000000000","type":"Bad Request","code":400}"#
+            ),
+            Some(1_048_576),
+            "NVIDIA's own wording, including the trailing echo of the request"
+        );
+
+        // The OpenAI-family spelling, asked-value first.
+        assert_eq!(
+            classify_output_ceiling(
+                400,
+                br#"{"error":{"message":"max_tokens is too large: 1000000000 > 32768"}}"#
+            ),
+            Some(32_768)
+        );
+
+        // Anthropic's.
+        assert_eq!(
+            classify_output_ceiling(
+                400,
+                br#"{"error":{"message":"max_tokens: 1000000000 > 200000, which is the maximum"}}"#
+            ),
+            Some(200_000)
+        );
+    }
+
+    /// A refusal that states no ceiling establishes nothing.
+    ///
+    /// A rate limit, an auth refusal and a body about something else all carry a
+    /// 4xx, and reading a number out of any of them would be recording a guess
+    /// as a measurement. Rule 38 is that capability is probed; an inference
+    /// dressed as one is worse than an honest gap, because the bridge would then
+    /// refuse requests against a bound nobody stated.
+    #[test]
+    fn a_refusal_stating_no_ceiling_establishes_nothing() {
+        assert_eq!(
+            classify_output_ceiling(429, br#"{"error":{"message":"Rate limit exceeded"}}"#),
+            None,
+            "a rate limit states no bound"
+        );
+        assert_eq!(
+            classify_output_ceiling(401, br#"{"error":{"message":"unauthorized"}}"#),
+            None,
+            "an auth refusal states no bound"
+        );
+        assert_eq!(
+            classify_output_ceiling(200, br#"{"choices":[]}"#),
+            None,
+            "an accepted request states no bound — and no provider accepts the ask"
+        );
+        assert_eq!(
+            classify_output_ceiling(
+                400,
+                br#"{"error":{"message":"model not found"}}"#
+            ),
+            None,
+            "a refusal about a different thing states no bound"
+        );
+    }
+
+    /// The fold keeps a ceiling an earlier cycle paid for.
+    ///
+    /// A rate limit during one ask must not un-establish a bound a previous one
+    /// measured — the same rule `set_media_support` follows for a modality word,
+    /// for the same reason.
+    #[test]
+    fn the_fold_keeps_a_ceiling_an_earlier_cycle_established() {
+        let now = Stamp::zero();
+        let recheck = std::time::Duration::from_secs(600);
+        let ids = vec!["kept-model".to_string(), "new-model".to_string()];
+        let results: BTreeMap<String, ProbeResult> = [
+            ("kept-model".to_string(), ProbeResult::Ok),
+            ("new-model".to_string(), ProbeResult::Ok),
+        ]
+        .into_iter()
+        .collect();
+
+        // The first model carried a bound from a previous cycle; the second
+        // did not. This cycle only the second is asked.
+        let prev = ProviderState {
+            updated_at: now,
+            models: BTreeMap::from([(
+                "kept-model".to_string(),
+                ModelState {
+                    status: ModelStatus::Ok,
+                    max_output_tokens: 65_536,
+                    ..ModelState::default()
+                },
+            )]),
+        };
+
+        let mut stated: BTreeMap<String, i64> = BTreeMap::new();
+        stated.insert("new-model".to_string(), 131_072);
+
+        let plan = compute_plan_timed_with_errors(
+            &prev,
+            &ids,
+            &results,
+            &BTreeMap::new(),
+            &stated,
+            now,
+            recheck,
+            None,
+        );
+
+        assert_eq!(
+            plan.state.models["kept-model"].max_output_tokens, 65_536,
+            "a bound an earlier cycle measured survives a cycle that stated none"
+        );
+        assert_eq!(
+            plan.state.models["new-model"].max_output_tokens, 131_072,
+            "the bound this cycle's ask stated is recorded"
+        );
+    }
+
+    /// A family's whole surface is not a chat surface.
+    ///
+    /// The catalog lists what a family publishes, and NVIDIA publishes embeddings,
+    /// a reranker, a PII detector, a video classifier and a retriever beside its
+    /// chat models — eight models that were being offered to clients as things to
+    /// send a message to.
+    ///
+    /// `non_chat_models` does not catch them, and that is the part worth stating:
+    /// it filters on the ENDPOINT a model is served from, and these carry no
+    /// endpoint at all because they are served on their own routes. An absence of
+    /// an endpoint is not the same fact as being served from a non-chat one.
+    #[test]
+    fn a_non_chat_model_is_not_offered_as_something_to_send_a_message_to() {
+        let catalog = ModelCatalog {
+            ids: vec![
+                "org/chat-model".to_string(),
+                "org/text-embedding-3".to_string(),
+                "org/bge-reranker-v2".to_string(),
+                "org/fastino-gliner2-pii".to_string(),
+                "org/ai-synthetic-video-detector".to_string(),
+                "org/nemoretriever-embed-v1".to_string(),
+            ],
+            ..ModelCatalog::default()
+        };
+        let account = AccountState::default();
+
+        let offered = allowed_models(&catalog, &account, "all", false);
+
+        assert_eq!(
+            offered,
+            vec!["org/chat-model".to_string()],
+            "only the chat model is offered; every other kind is a different surface"
         );
     }
 }

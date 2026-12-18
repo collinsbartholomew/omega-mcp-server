@@ -607,6 +607,7 @@ fn bridge_for(cfg: &Config) -> Arc<omega_bridge::Server> {
         models_policy: cfg.bridge_models_policy.clone(),
         tunables: omega_bridge::BridgeTunables {
             call_timeout: cfg.bridge_call_timeout,
+            header_timeout: cfg.bridge_header_timeout,
             warmup_budget: cfg.bridge_warmup_budget,
             overload_bench: cfg.bridge_overload_bench,
             // The rate-limit queue: the operator's sub-five-second gate, the

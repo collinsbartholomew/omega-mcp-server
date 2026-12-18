@@ -411,6 +411,10 @@ pub struct Bridge {
     /// CallTimeout bounds how long one non-streaming upstream call may take
     /// before it is abandoned.
     pub call_timeout: Duration,
+    /// How long one attempt may take to receive response headers, bounded
+    /// separately from `call_timeout` so a single hung account cannot consume
+    /// the whole request budget.
+    pub header_timeout: Duration,
     /// WarmupBudget bounds the per-account warmup: the connect plus one cheap
     /// answer the bridge spends to learn whether a key still works.
     pub warmup_budget: Duration,
@@ -1257,6 +1261,7 @@ impl SettingsJson for Bridge {
                 str_field("rotation", &self.rotation, false),
                 duration_field("cooldown", self.cooldown),
                 duration_field("call_timeout", self.call_timeout),
+                duration_field("header_timeout", self.header_timeout),
                 duration_field("warmup_budget", self.warmup_budget),
                 duration_field("overload_bench", self.overload_bench),
                 duration_field("throttle_gate", self.throttle_gate),
