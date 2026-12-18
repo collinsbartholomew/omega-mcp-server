@@ -1245,10 +1245,24 @@ impl Server {
                 continue;
             };
             for (model_id, model) in &state.models {
-                // Only what the daemon recorded as servable. A model it marked
-                // failed or excluded was probed and refused, and offering it
-                // again is the defect rule 38a exists to prevent.
-                if !model.servable() {
+                // A model the daemon EXCLUDED is not offered: it answered nothing
+                // validly, and rule 38a is what stops it being offered again.
+                //
+                // A model merely recorded `Fail` on THIS account is a different
+                // fact, and the seed used to treat it the same. That was the gap
+                // that made models vanish after a restart: the fetch builds from
+                // the provider's own list and offers everything not excluded, so
+                // it served 33 models while the seed served 23 — and the ten that
+                // were missing were exactly the ones `Fail` on the account whose
+                // state file happened to be read first, while answering fine on the
+                // others. A client asking for one of those ten was told
+                // `unknown model` for the seconds between binding and the fetch.
+                //
+                // Eight accounts serve the same upstream model, so a model is
+                // servable if ANY of them recorded it so. The per-account verdict
+                // belongs to the rotation, which picks an account at request time;
+                // the catalog is the list of what EXISTS.
+                if model.excluded {
                     continue;
                 }
                 if declares_non_chat_surface(model_id) {
@@ -7508,17 +7522,28 @@ mod tests {
         let dir = std::env::temp_dir().join("omega-bridge-seed-test");
         std::fs::create_dir_all(&dir).expect("create the temp dir");
 
-        // What the daemon wrote: one model it probed and answered for, one it
-        // probed and refused, and one it excluded outright.
+        // What the daemon wrote across three accounts of one family:
+        //
+        // - `mimo-v2.5` answered on the first
+        // - `flaky-model` FAILED on the first and answered on the second — the
+        //   case that used to make it vanish, because the seed required `Ok` on
+        //   the account whose state it read first
+        // - `banned-model` was excluded outright, which is a different fact and
+        //   must still be withheld
         std::fs::write(
             dir.join("tokenharbor1.state.json"),
             br#"{"models":{
                 "mimo-v2.5":{"status":"Ok","context_window":1000000,
                              "image_support":"yes","label":"Mimo"},
-                "dead-model":{"status":"Fail"},
+                "flaky-model":{"status":"Fail"},
                 "banned-model":{"status":"Ok","excluded":true}}}"#,
         )
-        .expect("write the state file");
+        .expect("write the first state file");
+        std::fs::write(
+            dir.join("tokenharbor2.state.json"),
+            br#"{"models":{"flaky-model":{"status":"Ok"}}}"#,
+        )
+        .expect("write the second state file");
 
         let s = Server::new(Config {
             bind: "127.0.0.1".to_string(),
@@ -7526,15 +7551,26 @@ mod tests {
             auth_token: "tok".to_string(),
             allow_anonymous: false,
             state_dir: dir.display().to_string(),
-            accounts: vec![Account {
-                id: "tokenharbor1".to_string(),
-                family: "tokenharbor".to_string(),
-                base_url: "http://127.0.0.1:1/v1".to_string(),
-                key: "k".to_string(),
-                free_suffix: false,
-                api_key_header: String::new(),
-                extra_headers: Default::default(),
-            }],
+            accounts: vec![
+                Account {
+                    id: "tokenharbor1".to_string(),
+                    family: "tokenharbor".to_string(),
+                    base_url: "http://127.0.0.1:1/v1".to_string(),
+                    key: "k".to_string(),
+                    free_suffix: false,
+                    api_key_header: String::new(),
+                    extra_headers: Default::default(),
+                },
+                Account {
+                    id: "tokenharbor2".to_string(),
+                    family: "tokenharbor".to_string(),
+                    base_url: "http://127.0.0.1:2/v1".to_string(),
+                    key: "k".to_string(),
+                    free_suffix: false,
+                    api_key_header: String::new(),
+                    extra_headers: Default::default(),
+                },
+            ],
             ..Default::default()
         });
         s.seed_catalog_from_state();
@@ -7546,12 +7582,17 @@ mod tests {
             "the servable model is served under its full served id, not a bare key: {ids:?}"
         );
         assert!(
-            !ids.contains(&"tokenharbor/dead-model"),
-            "a model the daemon recorded as failed is not offered: {ids:?}"
+            ids.contains(&"tokenharbor/flaky-model"),
+            "a model that failed on ONE account is still served: eight accounts \
+             carry the same upstream model, and a per-account verdict belongs to \
+             the rotation that picks an account at request time, not to the list \
+             of what exists. Requiring `Ok` here is what made ten models vanish \
+             after a restart: {ids:?}"
         );
         assert!(
             !ids.contains(&"tokenharbor/banned-model"),
-            "a model the daemon excluded is not offered: {ids:?}"
+            "a model the daemon EXCLUDED is not offered — that is a different fact \
+             from failing once, and it is what rule 38a exists for: {ids:?}"
         );
 
         let entry = catalog
