@@ -511,9 +511,9 @@ RestartSec=5
 UMask=0077
 SyslogIdentifier=%s
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-MemoryMax=512M
-MemoryHigh=256M
-TasksMax=64
+MemoryMax=2G
+MemoryHigh=1G
+TasksMax=2048
 NoNewPrivileges=true
 ProtectSystem=full
 PrivateTmp=true
@@ -1927,7 +1927,16 @@ mod tests {
             "ExecStart=/usr/bin/omega-auto-services run",
             "User=omega",
             "Environment=HOME=/home/omega",
-            "MemoryMax=512M",
+            "MemoryMax=2G",
+            // The task ceiling has to clear what the daemon legitimately needs:
+            // the bridge alone is configured for `max_connections: 512`, and a
+            // cycle probes 32 providers with up to six probe workers each. At 64
+            // the OS refused threads with EAGAIN during ordinary operation, and
+            // the daemon's own `thread::scope` panics rather than degrading — so a
+            // cap below the workload turned a restart into an outage. The host
+            // carries forty-seven thousand tasks for this user, so 2048 is a real
+            // ceiling rather than the constraint it was.
+            "TasksMax=2048",
             "ReadWritePaths=/home/omega/.local/state/omega-auto-services /home/omega/.config/omega",
             "OnFailure=omega-auto-services-config-recovery.service",
             "WantedBy=multi-user.target",

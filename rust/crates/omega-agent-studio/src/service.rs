@@ -4831,7 +4831,22 @@ impl Service {
             &media_targets,
             &ceiling_targets,
             Some(probe_deadline),
-            &AtomicBool::new(false),
+            // The daemon's own shutdown request, not a constant false.
+            //
+            // `probe_all_full` has always taken a cancellation flag, and this was
+            // the one caller that passed a literal `false` — so the flag the
+            // signal handler sets was never read by anything. The consequence was
+            // a restart that took SIGKILL: SIGTERM stores to
+            // `SHUTDOWN_REQUESTED`, the idle loop polls it every 250 ms, but a
+            // cycle already running probes 32 providers under a 900-second probe
+            // timeout and checked nothing, so it ran to completion and systemd
+            // gave up and killed the process.
+            //
+            // What the operator saw was the eight seconds between the SIGTERM and
+            // the SIGKILL: the bridge had stopped accepting, the unit was still
+            // "active", and every client got `connection refused`. A restart that
+            // cannot be interrupted is an outage dressed as a deploy.
+            crate::cli::shutdown_flag(),
         );
 
         for id in media_targets.keys() {

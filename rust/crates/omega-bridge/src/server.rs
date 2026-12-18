@@ -1211,6 +1211,89 @@ impl Server {
     /// keys from the state files (and nvidia's are empty), so the catalog
     /// lacked the full-id form and 404ed on the ids clients actually send.
     /// Go: `server.RefreshCatalog(ctx)`.
+    /// Seeds the catalog from the daemon's persisted state, with no provider
+    /// traffic at all.
+    ///
+    /// A restart used to serve nothing until the fetch finished. The bridge built
+    /// its catalog from the providers' model lists and bound after that, so for as
+    /// long as the fetch took, a client asking for a model it had been configured
+    /// with was told `unknown model` — and the daemon had already written that
+    /// model into the client's config. The client was pointed at a bridge that did
+    /// not know the model, which is a worse answer than "not yet" and a worse
+    /// state than serving what is known.
+    ///
+    /// The state on disk is the daemon's own record of what it probed: which
+    /// models answer, what they accept, what their ceilings are. Reading it costs
+    /// no request and answers immediately, so the served catalog is populated the
+    // instant the listener binds. The fetch that follows REPLACES it when it
+    /// lands, so this is a floor rather than a stale answer — a model the state
+    /// says is servable gets served, and a model whose status has since changed is
+    /// corrected on the next refresh.
+    ///
+    /// Ids are built the same way the fetch builds them: `served_id` over the
+    /// account's family and the provider's own id. The earlier attempt at this
+    /// read bare keys off the state file, which is why it 404ed on the ids clients
+    /// actually send; the served id is what fixes that, and it is the same function
+    /// the fetch path uses.
+    pub fn seed_catalog_from_state(&self) {
+        let mut by_id: HashMap<String, CatalogEntry> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for account in &self.config.accounts {
+            let path = std::path::Path::new(&self.config.state_dir)
+                .join(format!("{}.state.json", account.id));
+            let Some(state) = mutex_guard(&self.state).provider(&path) else {
+                continue;
+            };
+            for (model_id, model) in &state.models {
+                // Only what the daemon recorded as servable. A model it marked
+                // failed or excluded was probed and refused, and offering it
+                // again is the defect rule 38a exists to prevent.
+                if !model.servable() {
+                    continue;
+                }
+                if declares_non_chat_surface(model_id) {
+                    continue;
+                }
+                let id = served_id(&account.family, model_id);
+                if by_id.contains_key(&id) {
+                    continue;
+                }
+                let modalities = model_modalities(model);
+                let image_verdict = if model.image_support.is_empty() {
+                    None
+                } else {
+                    Some(model.image_support.clone())
+                };
+                by_id.insert(
+                    id.clone(),
+                    CatalogEntry {
+                        seen_at: None,
+                        id: id.clone(),
+                        family: account.family.clone(),
+                        model: model_id.clone(),
+                        free: model.free,
+                        label: model.label.clone(),
+                        context: model.context_window,
+                        max_output: model.max_output_tokens,
+                        modalities,
+                        image_verdict,
+                    },
+                );
+                order.push(id);
+            }
+        }
+        if by_id.is_empty() {
+            return;
+        }
+        let mut entries: Vec<CatalogEntry> = Vec::with_capacity(order.len());
+        for id in &order {
+            if let Some(entry) = by_id.remove(id) {
+                entries.push(entry);
+            }
+        }
+        self.set_catalog(entries);
+    }
+
     pub fn refresh_catalog(&self) -> Result<(), String> {
         let models_timeout = self.config.tunables.models_timeout;
         // Dedup the account set by account id, mirroring Go's deduped pass.
@@ -3474,15 +3557,18 @@ fn upstream_response(status: u16, headers: &[(String, String)], body: Vec<u8>) -
 /// advertised `image` to every model the probe had explicitly rejected.
 /// How many catalog fetches run at once.
 ///
-/// Bounded because the unit carries `TasksMax=64` and the daemon is also running
-/// a cycle: one thread per provider, probe workers inside each, the accept loop
-/// and the MCP surface. A fetch that asked for one thread per ACCOUNT — 32 on the
-/// live system — could exhaust the ceiling on its own, and past it the OS answers
-/// `EAGAIN`.
+/// This bound existed because the unit carried `TasksMax=64`, which was below
+/// what the daemon legitimately needs: the bridge alone is configured for
+/// `max_connections: 512`, and a cycle probes 32 providers with up to six probe
+/// workers each. Squeezing the fetch to fit that ceiling starved the refresh
+/// instead of fixing anything, so the ceiling is what changed — the unit now
+/// carries `TasksMax=2048`, which the host has forty-seven thousand of.
 ///
-/// Eight is the bound: 32 accounts still refresh in four quick waves, and the
-/// fetch cannot alone take a 64-task unit down.
-const CATALOG_FETCH_CONCURRENCY: usize = 8;
+/// Sixteen remains, and the reason is latency rather than a ceiling: 32 accounts
+/// at once is 32 concurrent TLS handshakes against as many hosts, and a fetch
+/// that saturates the socket pool delays the requests behind it. Sixteen refreshes
+/// every account quickly and leaves the pool room to serve.
+const CATALOG_FETCH_CONCURRENCY: usize = 16;
 
 const MEDIA_SUPPORT_YES: &str = "yes";
 /// The probe's word for "I sent bytes and the model refused this modality by
@@ -3505,6 +3591,8 @@ mod media_support_tests {
 
     fn persisted(image: &str, audio: &str, video: &str) -> PersistedModel {
         PersistedModel {
+            status: String::new(),
+            label: String::new(),
             excluded: false,
             limit_kind: String::new(),
             limit_until: None,
@@ -7210,6 +7298,87 @@ mod tests {
         assert_eq!(catalog.len(), 1, "catalog = {catalog:?}");
         assert_eq!(catalog[0].id, "hms/chat-model");
         assert_eq!(catalog[0].model, "chat-model");
+    }
+
+    /// A restart serves what the last cycle learned, before any provider is asked.
+    ///
+    /// Without this the bridge bound with an empty catalog, and a client asking
+    /// for a model the daemon had already written into its config was told
+    /// `unknown model` until the fetch finished — 32 accounts' worth of round
+    /// trips, during which the operator's agents got errors for models they were
+    /// configured to use.
+    #[test]
+    fn a_restart_serves_the_catalog_the_last_cycle_wrote() {
+        let dir = std::env::temp_dir().join("omega-bridge-seed-test");
+        std::fs::create_dir_all(&dir).expect("create the temp dir");
+
+        // What the daemon wrote: one model it probed and answered for, one it
+        // probed and refused, and one it excluded outright.
+        std::fs::write(
+            dir.join("tokenharbor1.state.json"),
+            br#"{"models":{
+                "mimo-v2.5":{"status":"Ok","context_window":1000000,
+                             "image_support":"yes","label":"Mimo"},
+                "dead-model":{"status":"Fail"},
+                "banned-model":{"status":"Ok","excluded":true}}}"#,
+        )
+        .expect("write the state file");
+
+        let s = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: dir.display().to_string(),
+            accounts: vec![Account {
+                id: "tokenharbor1".to_string(),
+                family: "tokenharbor".to_string(),
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                key: "k".to_string(),
+                free_suffix: false,
+                api_key_header: String::new(),
+                extra_headers: Default::default(),
+            }],
+            ..Default::default()
+        });
+        s.seed_catalog_from_state();
+
+        let catalog = s.catalog();
+        let ids: Vec<&str> = catalog.iter().map(|entry| entry.id.as_str()).collect();
+        assert!(
+            ids.contains(&"tokenharbor/mimo-v2.5"),
+            "the servable model is served under its full served id, not a bare key: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"tokenharbor/dead-model"),
+            "a model the daemon recorded as failed is not offered: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"tokenharbor/banned-model"),
+            "a model the daemon excluded is not offered: {ids:?}"
+        );
+
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.id == "tokenharbor/mimo-v2.5")
+            .expect("the seeded entry");
+        assert_eq!(
+            entry.context, 1_000_000,
+            "the ceiling the daemon learned is carried, not reset"
+        );
+        assert_eq!(
+            entry.image_verdict.as_deref(),
+            Some("yes"),
+            "the modality verdict is carried, so the client is told the truth \
+             about what the model accepts"
+        );
+        assert!(
+            entry.modalities.contains(&"image".to_string()),
+            "and the modality is advertised: {:?}",
+            entry.modalities
+        );
+
+        std::fs::remove_file(dir.join("tokenharbor1.state.json")).ok();
     }
 
     /// An account whose fetch fails keeps its previous entries: one flaky

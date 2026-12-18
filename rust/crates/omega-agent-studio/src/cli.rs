@@ -202,6 +202,13 @@ pub trait BridgeRuntime: Send + Sync + 'static {
     ///
     /// Go: `server.RefreshCatalog(ctx)`.
     fn refresh_catalog(&self) -> Result<(), String>;
+    /// Serves the catalog the last cycle wrote, with no provider traffic.
+    ///
+    /// Called before [`BridgeRuntime::refresh_catalog`] so the listener binds
+    /// already knowing the models. Without it a restart served an empty catalog
+    /// and a client asking for a model it had been configured with was told
+    /// `unknown model` until the fetch finished.
+    fn seed_catalog_from_state(&self);
     /// Binds the listener and serves until the returned guard is dropped.
     ///
     /// Go: `server.Run(ctx)`.
@@ -319,6 +326,15 @@ pub fn start_bridge(
                     if !fetch_flag.load(Ordering::SeqCst) {
                         return;
                     }
+                    // Serve what the last cycle learned BEFORE asking anyone.
+                    //
+                    // The daemon writes its probe results to disk and exits; the
+                    // next start reads them back. Without this step the bridge
+                    // bound with an empty catalog and a client asking for a model
+                    // it had been configured with was told `unknown model` until
+                    // the fetch landed — pointed at a bridge that did not know the
+                    // model, for as long as 32 accounts took to answer.
+                    refresh_runtime.seed_catalog_from_state();
                     match refresh_runtime.refresh_catalog() {
                         Ok(()) => bind_logger.info(
                             "bridge catalog refreshed",
@@ -1477,6 +1493,23 @@ const SIGTERM: i32 = 15;
 /// equivalent, so the flag is the channel between the two.
 pub static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// The flag the signal handler stores to, for a caller that needs to pass it on.
+///
+/// `run_cycle` hands this to `probe_all_full` as its cancellation flag, so a
+/// SIGTERM stops the probes in flight instead of waiting for them out. That
+/// wiring is what a restart depends on: a cycle probes 32 providers under a
+/// 900-second probe timeout, and the one caller of `probe_all_full` passed a
+/// literal `false`, so nothing ever read this flag while work was running.
+///
+/// The consequence was measured, not reasoned: systemd sent SIGTERM, waited the
+/// full eight-second stop timeout, and had to SIGKILL — and for those eight
+/// seconds the bridge had stopped accepting while the unit still read "active",
+/// so every client saw `connection refused`. An unstoppable cycle turns a
+/// restart into an outage.
+pub(crate) fn shutdown_flag() -> &'static AtomicBool {
+    &SHUTDOWN_REQUESTED
+}
+
 /// The C entry point the signal table points at.
 ///
 /// Storing to an `AtomicBool` is async-signal-safe (one atomic store), which
@@ -1602,6 +1635,7 @@ mod tests {
         fn refresh_catalog(&self) -> Result<(), String> {
             Ok(())
         }
+        fn seed_catalog_from_state(&self) {}
         fn serve(&self) -> Result<(), String> {
             self.served.store(true, Ordering::SeqCst);
             while !self.done.load(Ordering::SeqCst) {

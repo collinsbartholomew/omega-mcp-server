@@ -569,12 +569,28 @@ pub struct PersistedModel {
     /// Read with the bool helper rather than a serde attribute: this crate
     /// carries no serde, and its parser already reads an absent field as false.
     pub excluded: bool,
+    /// The daemon's own status word for this model: `"Ok"` or `"Fail"`.
+    ///
+    /// Read so a catalog seeded from disk offers only what the daemon recorded as
+    /// answering. The bridge's own fold never needed it — it decides from a live
+    /// fetch — but a seed has nothing else to go on, and offering a model the
+    /// daemon probed and refused is the defect rule 38a exists to prevent.
+    pub status: String,
     pub free: bool,
     pub image_support: String,
     pub audio_support: String,
     pub video_support: String,
     pub context_window: i64,
     pub max_output_tokens: i64,
+    /// The display name the daemon gave the model, when it learned one.
+    pub label: String,
+}
+
+impl PersistedModel {
+    /// Whether the daemon recorded this model as answering.
+    pub fn servable(&self) -> bool {
+        !self.excluded && self.status.eq_ignore_ascii_case("ok")
+    }
 }
 
 /// The daemon's persisted state for one account's whole catalog.
@@ -703,6 +719,8 @@ fn parse_provider(value: &JsonValue) -> Option<PersistedProvider> {
         parsed.insert(
             id.clone(),
             PersistedModel {
+                status: str_field(model_map, "status"),
+                label: str_field(model_map, "label"),
                 excluded: object_get(model_map, "excluded")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),

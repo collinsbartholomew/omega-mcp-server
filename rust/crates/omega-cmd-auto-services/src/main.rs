@@ -149,6 +149,12 @@ impl BridgeRuntime for BridgeServer {
     fn refresh_catalog(&self) -> Result<(), String> {
         self.0.refresh_catalog()
     }
+    /// Serves the catalog the last cycle wrote, so the listener binds already
+    /// knowing the models rather than answering `unknown model` until the fetch
+    /// lands.
+    fn seed_catalog_from_state(&self) {
+        self.0.seed_catalog_from_state()
+    }
     /// Go: `server.Run(ctx)` — binds and serves until the listener closes.
     /// Maps [`std::io::Error`] into the trait's [`String`] error.
     fn serve(&self) -> Result<(), String> {
