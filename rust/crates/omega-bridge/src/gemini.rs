@@ -1037,6 +1037,7 @@ mod tests {
                 context: 1000,
                 max_output: 0,
                 modalities: vec!["text".to_string()],
+                image_verdict: None,
             },
             // A model without the free marker: the Gemini route reads its
             // method from the last colon, which a :free id already spends.
@@ -1050,6 +1051,7 @@ mod tests {
                 context: 512,
                 max_output: 0,
                 modalities: vec!["text".to_string()],
+                image_verdict: None,
             },
         ]);
         server

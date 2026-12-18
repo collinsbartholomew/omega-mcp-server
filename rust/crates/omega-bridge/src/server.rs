@@ -1230,8 +1230,34 @@ impl Server {
                 .iter()
                 .map(|_| Err("catalog fetch thread never started".to_string()))
                 .collect();
-            let mut handles: Vec<CatalogFetch> = Vec::new();
-            for (index, account) in pending.iter().enumerate() {
+            let mut base: usize = 0;
+            // Bounded, not one thread per account.
+            //
+            // The unit carries `TasksMax=64`, and this loop asked for one thread
+            // per ACCOUNT — 32 of them on the live system — while the daemon was
+            // already running its own cycle threads, its probe workers and the
+            // accept loop. Past the ceiling the OS answers `EAGAIN`, and a thread
+            // the bridge spawns for a fetch cannot degrade: `Builder::spawn`
+            // returns a Result and this loop handles it, but the failure mode the
+            // operator saw came from the daemon's OWN `thread::scope`, which
+            // panics rather than returning.
+            //
+            // The consequence was not a slow refresh. It was `connection refused`:
+            // the config-reload path stops the old bridge and starts a new one,
+            // the new one builds its catalog BEFORE binding, the catalog fetch
+            // exhausts the thread ceiling, and the listener never binds. The
+            // process stayed up, systemd saw a healthy unit, and every client got
+            // a refused connection.
+            //
+            // Eight in flight is the bound: enough that 32 accounts still refresh
+            // quickly, few enough that the fetch cannot alone exhaust a 64-task
+            // unit that is also running a cycle. Waves rather than a semaphore
+            // because this crate carries no async runtime and no dependency that
+            // would supply one.
+            for wave in pending.chunks(CATALOG_FETCH_CONCURRENCY) {
+            let mut wave_handles: Vec<CatalogFetch> = Vec::with_capacity(wave.len());
+            for (offset, account) in wave.iter().enumerate() {
+                let index = base + offset;
                 let account = account.clone();
                 // The thread's private copy: building the credential headers
                 // borrows the whole account, so the outer one stays available
@@ -1255,7 +1281,7 @@ impl Server {
                         Ok(parse_model_list(&value))
                     });
                 match spawned {
-                    Ok(handle) => handles.push((index, handle)),
+                    Ok(handle) => wave_handles.push((index, handle)),
                     // A thread the OS refused to start costs that account this
                     // refresh, and only that: the previous model list stands and
                     // every other account is unaffected.
@@ -1268,11 +1294,15 @@ impl Server {
                     }
                 }
             }
-            for (index, handle) in handles {
-                slots[index] = match handle.join() {
-                    Ok(result) => result,
-                    Err(_) => Err("catalog fetch thread panicked".to_string()),
-                };
+                // Join the wave before starting the next, so at most
+                // CATALOG_FETCH_CONCURRENCY fetch threads are ever in flight.
+                for (index, handle) in wave_handles {
+                    slots[index] = match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => Err("catalog fetch thread panicked".to_string()),
+                    };
+                }
+                base += wave.len();
             }
             slots
         };
@@ -1363,8 +1393,16 @@ impl Server {
                         }
                         let mut max_output = entry.max_output_tokens;
                         let mut modalities = Vec::new();
+                        // The probe's own word, kept beside the derived list so
+                        // the preflight can tell a proven refusal from an
+                        // unestablished capability. Empty means never probed, and
+                        // that is not evidence of anything.
+                        let mut image_verdict: Option<String> = None;
                         if let Some(ms) = self.load_model_state(&account.id, &entry.id) {
                             modalities = model_modalities(&ms);
+                            if !ms.image_support.is_empty() {
+                                image_verdict = Some(ms.image_support.clone());
+                            }
                             if context == 0 {
                                 context = ms.context_window;
                             }
@@ -1407,6 +1445,7 @@ impl Server {
                             context,
                             max_output,
                             modalities,
+                            image_verdict,
                         };
                         by_id.insert(id.clone(), catalog_entry);
                         order.push(id);
@@ -3433,7 +3472,23 @@ fn upstream_response(status: u16, headers: &[(String, String)], body: Vec<u8>) -
 /// never showed the media was read) and `""` (never probed), so only `"yes"`
 /// is a verdict that may reach a client. Testing for a NON-EMPTY word instead
 /// advertised `image` to every model the probe had explicitly rejected.
+/// How many catalog fetches run at once.
+///
+/// Bounded because the unit carries `TasksMax=64` and the daemon is also running
+/// a cycle: one thread per provider, probe workers inside each, the accept loop
+/// and the MCP surface. A fetch that asked for one thread per ACCOUNT — 32 on the
+/// live system — could exhaust the ceiling on its own, and past it the OS answers
+/// `EAGAIN`.
+///
+/// Eight is the bound: 32 accounts still refresh in four quick waves, and the
+/// fetch cannot alone take a 64-task unit down.
+const CATALOG_FETCH_CONCURRENCY: usize = 8;
+
 const MEDIA_SUPPORT_YES: &str = "yes";
+/// The probe's word for "I sent bytes and the model refused this modality by
+/// name". The only verdict that screens a request out; see
+/// [`media_provenly_rejected`].
+const MEDIA_SUPPORT_NO: &str = "no";
 
 #[cfg(test)]
 mod media_support_tests {
@@ -3487,6 +3542,10 @@ mod media_support_tests {
             context: 0,
             max_output: 0,
             modalities: modalities.clone(),
+            // The verdict the probe recorded, which is what the preflight now
+            // screens on. A `PersistedModel` carrying `image_support: "no"`
+            // produces exactly this entry.
+            image_verdict: Some(model.image_support.clone()),
         };
         let facts = PayloadFacts {
             images: 1,
@@ -3567,6 +3626,36 @@ fn merge_established(entry: &mut CatalogEntry, modalities: &[String]) {
         }
     }
     entry.modalities.sort();
+}
+
+/// Whether the probe PROVED this model refuses images.
+///
+/// An unestablished capability is not a refusal. The media probe records three
+/// words plus the empty one, and only one of them is evidence that a model will
+/// not take an image:
+///
+/// - `"no"` — the probe sent bytes and the model refused by name. A fact worth
+///   screening on, because sending the image again burns a provider call to
+///   re-learn it.
+/// - `"yes"` — the probe sent bytes and the model answered about them.
+/// - `"unclear"` — the bytes were accepted and the answer showed nothing. The
+///   model is not text-only; it simply did not prove it saw anything.
+/// - `""` — never probed, or probed and intercepted. **No evidence either way.**
+///
+/// The last case is the one that matters. A provider whose content screening
+/// answers `503 temporarily unavailable` never lets the probe reach the model, so
+/// a perfectly capable vision model sits at `""` forever. Screening its images
+/// out on that absence means the one request that might have worked is the one
+/// the bridge refuses — and blames on a verdict nobody recorded.
+///
+/// So the preflight screens on a proven refusal only, and everything else is
+/// relayed. The provider answers either way, and a relayed request that fails
+/// costs one call against a refused request that costs a client its session.
+fn media_provenly_rejected(entry: &CatalogEntry) -> bool {
+    entry
+        .image_verdict
+        .as_deref()
+        .is_some_and(|verdict| verdict.eq_ignore_ascii_case(MEDIA_SUPPORT_NO))
 }
 
 fn model_modalities(model: &crate::catalog::PersistedModel) -> Vec<String> {
@@ -3974,25 +4063,32 @@ pub(crate) fn payload_violation(
     if let Some(reason) = structural_payload_violation(payload) {
         return Some(reason);
     }
-    // A model that advertises no image modality does not accept images:
-    // "image sent to a model without multimodal support" is a documented 400
-    // on every family that carries the check, and the list it is read from is
-    // the probe's own verdicts. The message names the probe as the authority,
-    // not merely the absence of support, so the caller can see the refusal
-    // rests on a fact about the model.
-    if facts.images > 0
-        && !entry.modalities.is_empty()
-        && !entry
-            .modalities
-            .iter()
-            .any(|modality| modality.eq_ignore_ascii_case("image"))
-    {
+    // Only a PROVEN refusal screens a request out. Refusing on the absence of
+    // evidence is not a screening, it is a denial of service against every model
+    // the probe has not answered for.
+    //
+    // The guard this replaces read `!entry.modalities.is_empty()`, and
+    // `model_modalities` always seeds the list with `"text"` — so that condition
+    // was true for every model in the catalog, including one the media probe had
+    // never reached. A model whose capability was simply unknown had its image
+    // refused with a message claiming the probe had recorded a verdict, when no
+    // verdict existed.
+    //
+    // That is what the operator hit: he configured a client to send images to a
+    // model, the probe had never established anything for that model — because
+    // the provider's content screening was answering 503 and would not let the
+    // request through — and the bridge turned the image away itself. The one
+    // request that might have succeeded was the one refused, and the refusal
+    // blamed a fact that was never learned.
+    //
+    // The distinction the fix turns on: `"no"` is a fact the probe paid for and
+    // screens out, because sending the image would burn a call to learn what is
+    // already known. `""` is an absence, and an absence is not a reason — the
+    // provider may well accept it, and the only way to find out is to ask.
+    if facts.images > 0 && media_provenly_rejected(entry) {
         return Some(format!(
-            "this request carries {} image part(s) but model {} accepts {}: the modality verdict the daemon's media probe recorded for {} does not include images; send text only",
-            facts.images,
-            entry.id,
-            entry.modalities.join(", "),
-            entry.id
+            "this request carries {} image part(s) but the media probe proved model {} does not accept images; send text only",
+            facts.images, entry.id
         ));
     }
     // A context window the bridge has learned, and a request that does not fit
@@ -4770,6 +4866,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         // Poison the bench lock the way a panicking holder would.
         let state = read_guard(&s.account_index)
@@ -4811,6 +4908,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         // Both accounts of the family are benched for this one model, so the
         // model has no account to be served by right now.
@@ -4848,6 +4946,7 @@ mod tests {
                 context: 0,
                 max_output: 0,
                 modalities: vec!["text".to_string()],
+                image_verdict: None,
             },
             CatalogEntry {
                 seen_at: None,
@@ -4859,6 +4958,7 @@ mod tests {
                 context: 0,
                 max_output: 0,
                 modalities: vec!["text".to_string()],
+                image_verdict: None,
             },
         ]);
         assert_eq!(s.catalog().len(), 2);
@@ -4880,6 +4980,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec![],
+            image_verdict: None,
         }]);
         // The full served id resolves, and the upstream call carries the
         // provider's own id.
@@ -4917,6 +5018,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec![],
+            image_verdict: None,
         }]);
         // The catalog entry is removed (the model is gated), but the roster
         // remembers it.
@@ -4950,6 +5052,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec![],
+            image_verdict: None,
         }]);
         {
             let mut inner = write_guard(&s.inner);
@@ -4991,6 +5094,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec![],
+            image_verdict: None,
         };
         s.set_catalog(vec![entry("nvidia/kept")]);
         {
@@ -5090,6 +5194,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]
     }
 
@@ -5545,6 +5650,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -5592,6 +5698,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let mut request = post(
             "/v1/chat/completions",
@@ -5870,6 +5977,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -6077,6 +6185,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -6165,6 +6274,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -6282,10 +6392,69 @@ mod tests {
     /// context overflow — each is a documented 400 or 413 on the corpus side
     /// and a caller-shaped condition, so nothing is benched.
     #[test]
+    /// A PROVEN refusal screens out; an unestablished capability does not.
+    ///
+    /// Both halves matter, and they are the two directions of one mistake. The
+    /// first half is the reason the preflight exists: sending an image to a model
+    /// the probe proved refuses it burns a provider call to re-learn what is
+    /// already known. The second half is the defect: `model_modalities` always
+    /// seeds the list with `"text"`, so the old guard's `!is_empty()` was true for
+    /// every model in the catalog — including one the probe had never reached — and
+    /// a vision-language model was refused its image on the strength of a verdict
+    /// that did not exist.
+    ///
+    /// The operator's own check settles which reading is right: most models accept
+    /// images, and Qwen 4-35B-A3B documents "Input Modalities: Text, Image".
+    #[test]
+    fn only_a_proven_refusal_screens_an_image_out() {
+        let payload: JsonValue = parse_json_value(
+            br#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#,
+        )
+        .expect("the payload parses");
+        let facts = measure_payload(&payload);
+
+        let entry_with = |verdict: Option<&str>| CatalogEntry {
+            seen_at: None,
+            id: "nvidia/m".to_string(),
+            family: "nvidia".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+            image_verdict: verdict.map(str::to_string),
+        };
+
+        assert!(
+            payload_violation(&payload, &entry_with(Some("no")), &facts).is_some(),
+            "a model the probe proved refuses images is screened out, so the \
+             provider call is not spent re-learning it"
+        );
+
+        for verdict in [None, Some(""), Some("yes"), Some("unclear")] {
+            assert!(
+                payload_violation(&payload, &entry_with(verdict), &facts).is_none(),
+                "verdict {verdict:?} is not a proven refusal, so the request is \
+                 relayed and the provider answers either way"
+            );
+        }
+    }
+
     fn a_payload_the_bridge_can_refuse_never_reaches_the_provider() {
         // An image part to a model that advertises no image modality.
         let text_only = Loopback::json(r#"{"choices":[{"message":{"content":"ok"}}]}"#);
         let s = chat_server(&text_only);
+        // The request the operator's client sent: an image to a model the bridge
+        // has no verdict for. It must be RELAYED, not refused.
+        //
+        // Most models accept images. A model whose capability is unestablished
+        // has not said it cannot — and on this system that absence is usually a
+        // provider condition rather than a fact about the model, because NVIDIA's
+        // content screening answers an image probe with `503 temporarily
+        // unavailable` and the request never reaches the model. Refusing on that
+        // turned the one request that might have worked into a refusal, blamed on
+        // a verdict nobody recorded.
         s.set_catalog(vec![CatalogEntry {
             seen_at: None,
             id: "nvidia/m".to_string(),
@@ -6296,16 +6465,17 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
             r#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#,
         ));
-        assert_eq!(response.status, 400);
-        let body = String::from_utf8_lossy(&response.body).to_string();
-        assert!(
-            body.contains("image part(s) but model nvidia/m accepts text"),
-            "the refusal names the constraint: {body}"
+        assert_ne!(
+            response.status, 400,
+            "an unestablished capability is not a refusal, so the request is relayed \
+             and the provider answers either way: {}",
+            String::from_utf8_lossy(&response.body)
         );
         assert!(
             text_only.quiet(),
@@ -6350,6 +6520,7 @@ mod tests {
             context: 10,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let long = "word ".repeat(400);
         let response = s3.route(&post(
@@ -6438,26 +6609,35 @@ mod tests {
                 image_support: "no".to_string(),
                 ..Default::default()
             }),
+            image_verdict: Some("no".to_string()),
         };
         let refusal = payload_violation(&payload, &entry, &facts).expect("refused");
         assert!(
             refusal.contains("media probe"),
             "the refusal names the probe as the authority: {refusal}"
         );
+        // "proved" rather than the old "does not include images": the message has
+        // to say why this is a refusal rather than a gap, because the same
+        // wording covering an unestablished capability is what turned an absence
+        // of evidence into a denial.
         assert!(
-            refusal.contains("does not include images"),
-            "the refusal says the verdict excluded images: {refusal}"
+            refusal.contains("proved"),
+            "the refusal says the probe PROVED it, which is what distinguishes it \
+             from a capability nobody has measured: {refusal}"
         );
         assert!(
-            refusal.contains("model nvidia/m accepts text"),
-            "the refusal still names what the model does accept: {refusal}"
+            refusal.contains("nvidia/m"),
+            "the refusal names the model: {refusal}"
         );
-        // The verdict that says YES passes the same payload.
+        // The verdict that says YES passes the same payload. Both fields move
+        // together: `..entry` would carry the refusal's verdict across and the
+        // entry would advertise image while still screening on a refusal.
         let seeing = CatalogEntry {
             modalities: model_modalities(&crate::catalog::PersistedModel {
                 image_support: "yes".to_string(),
                 ..Default::default()
             }),
+            image_verdict: Some("yes".to_string()),
             ..entry
         };
         assert!(
@@ -6492,6 +6672,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string(), "image".to_string()],
+            image_verdict: None,
         }]);
         s.set_payload_policy(
             "strict",
@@ -6530,6 +6711,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string(), "image".to_string()],
+            image_verdict: None,
         }]);
         s2.set_payload_policy(
             "only",
@@ -6683,6 +6865,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = first.route(&post(
             "/v1/chat/completions",
@@ -6707,6 +6890,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         assert!(
             restarted.account_cooling("an1", "anthropic/m"),
@@ -6734,6 +6918,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post("/v1/chat/completions", r#"{"model": broken"#));
         assert_eq!(response.status, 400);
@@ -6774,6 +6959,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -6802,6 +6988,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -7051,6 +7238,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         s.refresh_catalog()
             .expect("refresh returns Ok even on fetch failure");
@@ -7088,6 +7276,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         };
 
         merge_established(&mut entry, &established);
@@ -7201,6 +7390,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -7240,6 +7430,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         // The provider id alone resolves to the same entry and relays.
         let response = s.route(&post(
@@ -7287,6 +7478,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let response = s.route(&post(
             "/v1/chat/completions",
@@ -7368,6 +7560,7 @@ mod tests {
                 context: 0,
                 max_output: 0,
                 modalities: vec!["text".to_string()],
+                image_verdict: None,
             })
             .collect();
         let message = unknown_model_message("nvidia/nemotron", &many);
@@ -7397,6 +7590,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec![],
+            image_verdict: None,
         }];
         let message = unknown_model_message("nvidia/kimi-k3.1-pro", &named);
         assert!(
@@ -7522,6 +7716,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         let s2 = Arc::clone(&s);
         let handle = std::thread::spawn(move || {
@@ -7740,6 +7935,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]
     }
 

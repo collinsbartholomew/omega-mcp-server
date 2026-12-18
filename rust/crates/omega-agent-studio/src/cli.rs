@@ -288,29 +288,65 @@ pub fn start_bridge(
     let handle = std::thread::Builder::new()
         .name("omega-bridge".to_string())
         .spawn(move || {
-            // The catalog is built BEFORE the listener binds: local state
-            // reads, no provider traffic, and the client-config writes happen
-            // after this so neither extends the window the port is
-            // unavailable.
-            match runtime.refresh_catalog() {
-                Ok(()) => logger.info(
-                    "bridge started",
-                    &[
-                        Attr::string("bind", cfg.bridge_bind.clone()),
-                        num("port", cfg.bridge_port),
-                    ],
-                ),
-                Err(error) => logger.warn(
-                    "bridge catalog refresh failed",
-                    &[Attr::string("error", error)],
-                ),
-            }
+            // The listener binds FIRST and the catalog is fetched alongside it,
+            // not before it.
+            //
+            // The old order built the catalog and then bound. That read as
+            // tidiness — a client asking immediately gets a populated catalog
+            // rather than an empty one — and it cost far more than it bought.
+            // The fetch asks the provider for every account's model list, so it
+            // is slow, and on a config reload the sequence is: stop the old
+            // bridge (which closes the listener), start a new one (which does not
+            // bind until the fetch finishes). Anything that made the fetch fail
+            // or take minutes left the process running, systemd reporting a
+            // healthy unit, and every client on a refused connection.
+            //
+            // That is exactly what the operator saw, and it is what the thread
+            // ceiling turned into: the fetch spawns a thread per account, the
+            // unit carries TasksMax=64, and past the ceiling the OS refuses.
+            // Binding first means a client that asks during the fetch gets the
+            // catalog already on disk from the last cycle, which is a real answer
+            // rather than a closed port. Rule 36 asks for instant startup and
+            // rule 11 asks the bridge to answer rather than fail silently; this
+            // ordering is the one that does both.
+            let bind_logger = Arc::clone(&logger);
+            let bind_cfg = cfg.clone();
+            let refresh_runtime = Arc::clone(&runtime);
+            let fetch_flag = Arc::clone(&flag);
+            let fetch = std::thread::Builder::new()
+                .name("omega-bridge-catalog".to_string())
+                .spawn(move || {
+                    if !fetch_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match refresh_runtime.refresh_catalog() {
+                        Ok(()) => bind_logger.info(
+                            "bridge catalog refreshed",
+                            &[num("port", bind_cfg.bridge_port)],
+                        ),
+                        Err(error) => bind_logger.warn(
+                            "bridge catalog refresh failed; serving the catalog on disk",
+                            &[Attr::string("error", error)],
+                        ),
+                    }
+                })
+                .ok();
+            logger.info(
+                "bridge started",
+                &[
+                    Attr::string("bind", cfg.bridge_bind.clone()),
+                    num("port", cfg.bridge_port),
+                ],
+            );
             if !flag.load(Ordering::SeqCst) {
                 return;
             }
             if let Err(error) = runtime.serve() {
                 logger.error("bridge stopped", &[Attr::string("error", error)]);
             }
+            // `stop` drops the flag, so a fetch still in flight is told to stop
+            // rather than being left fetching into a bridge that is going away.
+            drop(fetch);
         })
         .ok();
     StartedBridge {

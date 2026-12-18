@@ -1811,6 +1811,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }]);
         Arc::new(server)
     }

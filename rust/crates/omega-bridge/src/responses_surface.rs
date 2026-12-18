@@ -1197,6 +1197,7 @@ mod tests {
             // family that documents the check). A catalog entry that serves
             // images must say so.
             modalities: vec!["text".to_string(), "image".to_string()],
+            image_verdict: None,
         }]);
         server
     }

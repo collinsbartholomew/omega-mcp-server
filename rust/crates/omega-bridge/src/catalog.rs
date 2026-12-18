@@ -483,6 +483,18 @@ pub struct CatalogEntry {
     pub max_output: i64,
     /// Modalities lists the input types the model accepts.
     pub modalities: Vec<String>,
+    /// The probe's own verdict for the image modality, carried beside the
+    /// derived list rather than folded into it.
+    ///
+    /// `modalities` can only say yes or not-yes, and "not-yes" covers two
+    /// different facts: the probe sent bytes and the model refused, versus the
+    /// probe never reached the model at all. The preflight needs to tell them
+    /// apart, because one is a proven refusal worth screening on and the other
+    /// is an absence that must not be.
+    ///
+    /// `"yes"`, `"no"`, `"unclear"`, or `None` when the probe established
+    /// nothing.
+    pub image_verdict: Option<String>,
 }
 
 impl CatalogEntry {
@@ -956,6 +968,7 @@ mod tests {
             context: 0,
             max_output: 0,
             modalities: vec!["text".to_string()],
+            image_verdict: None,
         }
     }
 
@@ -1432,6 +1445,7 @@ mod tests {
             context: 131_072,
             max_output: 0,
             modalities: vec!["text".to_string(), "image".to_string()],
+            image_verdict: None,
         };
         let json = entry.to_json();
         assert!(json.contains("\"id\":\"nvidia/nemotron-3.5-bolt-e4b\""));

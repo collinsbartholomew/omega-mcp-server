@@ -3410,6 +3410,9 @@ mod tests {
             context: 128_000,
             max_output: 8_192,
             modalities: Vec::new(),
+            // No probe ran for a hand-built entry, so no verdict exists — which
+            // is the honest value and the one that must not screen an image out.
+            image_verdict: None,
         }
     }
 
