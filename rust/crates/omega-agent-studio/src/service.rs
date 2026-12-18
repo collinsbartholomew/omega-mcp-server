@@ -700,6 +700,19 @@ pub enum MediaVerdict {
     /// read. The third state: the request succeeded, so the model is not
     /// text-only, and nothing in the answer shows it saw anything.
     AcceptedButUnread,
+    /// The provider never reached the model, so nothing is known about it.
+    ///
+    /// Distinct from [`MediaVerdict::Unknown`] in one respect that matters: this
+    /// one does not consume the bounded media-attempt budget. NVIDIA's content
+    /// screening answers an image request with `503 content safety screening is
+    /// temporarily unavailable` — the request never reached the model, so the
+    /// answer is about the screening, not about the model. Counting that as an
+    /// attempt retired every vision model on the account after three screenings,
+    /// with the capability left unestablished for good.
+    ///
+    /// Its state word is `None`, exactly like `Unknown`: neither establishes a
+    /// capability, and the fold keeps the word a previous cycle paid for.
+    Transient,
 }
 
 impl MediaVerdict {
@@ -718,11 +731,22 @@ impl MediaVerdict {
     /// both established answers.
     pub fn state_word(self) -> Option<&'static str> {
         match self {
-            MediaVerdict::Unknown => None,
+            MediaVerdict::Unknown | MediaVerdict::Transient => None,
             MediaVerdict::Reads => Some("yes"),
             MediaVerdict::Rejected => Some("no"),
             MediaVerdict::AcceptedButUnread => Some("unclear"),
         }
+    }
+
+    /// Whether this verdict consumed one of the bounded media attempts.
+    ///
+    /// A transient failure did not: the provider never reached the model, so
+    /// nothing was learned and nothing should be spent. Counting it is what
+    /// retired every vision model on an account whose content screening was
+    /// briefly unavailable — three screenings in a row and the model stopped
+    /// being probed for good.
+    pub fn spends_an_attempt(self) -> bool {
+        !matches!(self, MediaVerdict::Transient)
     }
 }
 
@@ -1251,7 +1275,21 @@ fn classify_media_answer(modality: &str, status: u16, body: &[u8]) -> MediaVerdi
             // modality: inconclusive, and the caller keeps the prior word.
             MediaVerdict::Unknown
         }
-        _ => MediaVerdict::Unknown,
+        // A provider condition, not an answer about the model.
+        //
+        // NVIDIA's content-safety screening answers an image request with
+        // `503 content safety screening is temporarily unavailable`, which says
+        // nothing whatever about whether the model takes images — the screening
+        // intercepted the request before the model saw it. Reading that as an
+        // inconclusive answer let the attempt bound retire the model: three
+        // screenings in a row and a vision-language model stopped being probed
+        // for good, with its capability left unestablished.
+        //
+        // `None` is the caller's signal that no attempt was spent, so a transient
+        // condition neither establishes a word nor consumes the bounded budget.
+        // Every status that is a provider condition rather than a verdict about
+        // this model lands here.
+        _ => MediaVerdict::Transient,
     }
 }
 
@@ -3631,7 +3669,23 @@ fn compute_plan_timed_with_errors(
         let mut media_attempts = prior.map(|p| p.media_attempts).unwrap_or(0);
         if media.contains_key(id) {
             media_checked_at = now;
-            media_attempts += 1;
+            // Only a verdict about the MODEL spends an attempt. A transient
+            // failure means the provider never reached the model, so nothing was
+            // learned — and counting it is what retired every vision model on an
+            // account whose content screening was briefly unavailable: three
+            // screenings in a row, the bound reached, and the capability left
+            // unestablished for as long as the model kept answering.
+            let spent = media
+                .get(id)
+                .map(|verdicts| {
+                    verdicts
+                        .values()
+                        .any(|verdict| verdict.spends_an_attempt())
+                })
+                .unwrap_or(false);
+            if spent {
+                media_attempts += 1;
+            }
         }
 
         match result {
@@ -3639,12 +3693,43 @@ fn compute_plan_timed_with_errors(
                 let mut ms = ModelState {
                     r#type: classify_model(id),
                     status: ModelStatus::Ok,
+                    // Carried forward, not defaulted. `set_media_support` below
+                    // writes a word only for a model this cycle's probe answered
+                    // for, so a model that is healthy but was not a media target
+                    // would otherwise come out of the fold with the default empty
+                    // string — erasing a capability an earlier cycle had paid a
+                    // provider call to establish.
+                    //
+                    // That is what happened on the live system: 145 model records
+                    // across eight accounts carried `image_support: yes`, and a
+                    // single vision-language model read `yes` on one account and
+                    // `""` on the next cycle's rewrite, because the cycle that
+                    // rewrote it had not media-probed it. Every established
+                    // modality was being discarded by the cycles that merely
+                    // confirmed the model was still alive.
+                    image_support: prior.map(|p| p.image_support.clone()).unwrap_or_default(),
+                    audio_support: prior.map(|p| p.audio_support.clone()).unwrap_or_default(),
+                    video_support: prior.map(|p| p.video_support.clone()).unwrap_or_default(),
                     consecutive_failures: 0,
                     checked_at: now,
                     retry_count: 0,
                     next_retry: now.add(recheck),
                     media_checked_at,
                     media_attempts,
+                    // The same carry-forward for the two ceilings and the label.
+                    // Each is established once by a probe or a catalog read and
+                    // then left alone for as long as the model answers, so a
+                    // cycle that merely confirms it is alive must not reset it to
+                    // zero — that is what made the context window read as
+                    // unestablished for 31 models per account while the daemon was
+                    // running, and what would erase an output ceiling the
+                    // ceiling probe had just measured.
+                    context_window: prior.map(|p| p.context_window).unwrap_or_default(),
+                    max_output_tokens: prior.map(|p| p.max_output_tokens).unwrap_or_default(),
+                    label: prior.map(|p| p.label.clone()).unwrap_or_default(),
+                    limit_kind: prior.map(|p| p.limit_kind.clone()).unwrap_or_default(),
+                    limit_until: prior.map(|p| p.limit_until).unwrap_or_default(),
+                    excluded: prior.map(|p| p.excluded).unwrap_or(false),
                     ..ModelState::default()
                 };
                 set_media_support(&mut ms, id, media, prior);
@@ -7849,26 +7934,41 @@ mod tests {
                 r#"{"choices":[{"message":{"content":"As a text-based language model, I cannot watch videos."}}]}"#,
                 MediaVerdict::AcceptedButUnread,
             ),
-            // Inconclusive: rate limits, transient failures, and rejections
-            // that named no modality. The caller keeps the prior word.
+            // A provider condition: the request never reached the model, so
+            // nothing is known about it. `Transient` and `Unknown` share a state
+            // word — neither establishes a capability, and the fold keeps the
+            // prior one — but only `Transient` declines to spend an attempt,
+            // which is what stops a run of screening failures from retiring a
+            // vision model for good.
             (
                 "image",
                 429,
                 r#"{"error":{"message":"rate limited"}}"#,
-                MediaVerdict::Unknown,
+                MediaVerdict::Transient,
             ),
+            (
+                "image",
+                500,
+                r#"{"error":{"message":"internal"}}"#,
+                MediaVerdict::Transient,
+            ),
+            (
+                "image",
+                503,
+                r#"{"error":{"message":"content safety screening is temporarily unavailable"}}"#,
+                MediaVerdict::Transient,
+            ),
+            // A rejection that names no modality says nothing about this one, and
+            // it did reach the model — so it is `Unknown`, and it spends an
+            // attempt rather than being retried forever.
             (
                 "image",
                 400,
                 r#"{"error":{"message":"max_tokens too large"}}"#,
                 MediaVerdict::Unknown,
             ),
-            (
-                "image",
-                500,
-                r#"{"error":{"message":"internal"}}"#,
-                MediaVerdict::Unknown,
-            ),
+            // The model answered 200 and said nothing about the media. That is a
+            // real answer about the model, so it is `Unknown` and it counts.
             ("image", 200, r#"{"choices":[]}"#, MediaVerdict::Unknown),
         ];
         for (modality, status, body, want) in cases {
@@ -8626,6 +8726,164 @@ mod tests {
             offered,
             vec!["org/chat-model".to_string()],
             "only the chat model is offered; every other kind is a different surface"
+        );
+    }
+
+    /// A cycle that confirms a model is alive must not erase what an earlier
+    /// cycle established about it.
+    ///
+    /// This is the defect that made image support look broken while the probe was
+    /// working. The fold rebuilt each model's state from
+    /// `..ModelState::default()`, and `set_media_support` writes a word only for a
+    /// model this cycle's probe answered for. So a healthy model that was not a
+    /// media target this cycle came out with the default empty string, discarding
+    /// a capability an earlier cycle had paid a provider call to establish.
+    ///
+    /// Measured on the live system: 145 model records across eight accounts
+    /// carried `image_support: yes`, and one vision-language model read `yes` on
+    /// one account and `""` after the next cycle rewrote it. Every established
+    /// modality was being destroyed by the cycles that merely confirmed the model
+    /// still answered — which is why the fix looked like "the probe never ran".
+    #[test]
+    fn a_cycle_that_confirms_a_model_keeps_what_an_earlier_one_established() {
+        let now = Stamp::zero();
+        let recheck = std::time::Duration::from_secs(600);
+        let ids = vec!["established-model".to_string()];
+
+        let results: BTreeMap<String, ProbeResult> =
+            [("established-model".to_string(), ProbeResult::Ok)]
+                .into_iter()
+                .collect();
+
+        // Every fact an earlier cycle paid for.
+        let prev = ProviderState {
+            updated_at: now,
+            models: BTreeMap::from([(
+                "established-model".to_string(),
+                ModelState {
+                    status: ModelStatus::Ok,
+                    image_support: "yes".to_string(),
+                    audio_support: "no".to_string(),
+                    video_support: "unclear".to_string(),
+                    context_window: 131_072,
+                    max_output_tokens: 65_536,
+                    label: "Established Model".to_string(),
+                    ..ModelState::default()
+                },
+            )]),
+        };
+
+        // This cycle probed it for liveness only — the media map is empty, which
+        // is what a cycle with no media target looks like.
+        let plan = compute_plan_timed_with_errors(
+            &prev,
+            &ids,
+            &results,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now,
+            recheck,
+            None,
+        );
+
+        let model = &plan.state.models["established-model"];
+        assert_eq!(model.status, ModelStatus::Ok, "the model still answers");
+        assert_eq!(
+            model.image_support, "yes",
+            "a capability an earlier cycle established survives a cycle that \
+             only confirmed the model is alive"
+        );
+        assert_eq!(model.audio_support, "no");
+        assert_eq!(model.video_support, "unclear");
+        assert_eq!(model.context_window, 131_072, "the input ceiling survives");
+        assert_eq!(
+            model.max_output_tokens, 65_536,
+            "the output ceiling the ceiling probe measured survives"
+        );
+        assert_eq!(model.label, "Established Model");
+    }
+
+    /// A run of provider failures does not retire a model.
+    ///
+    /// NVIDIA's content screening answers an image request with `503 content
+    /// safety screening is temporarily unavailable`. The request never reached
+    /// the model, so the answer is about the screening rather than about the
+    /// model — and counting it against the bounded attempt budget meant three
+    /// screenings in a row retired every vision model on the account, with the
+    /// capability left unestablished for as long as the model kept answering.
+    ///
+    /// That is the reason image support looked broken while the probe was
+    /// working: the probe ran, got intercepted, and the bound stopped it.
+    #[test]
+    fn a_transient_failure_does_not_spend_an_attempt_or_retire_the_model() {
+        // A screening refusal establishes nothing and costs nothing.
+        assert_eq!(
+            classify_media_answer("image", 503, br#"{"error":{"message":"content safety screening is temporarily unavailable"}}"#),
+            MediaVerdict::Transient,
+            "the request never reached the model"
+        );
+        assert!(
+            !MediaVerdict::Transient.spends_an_attempt(),
+            "nothing was learned, so nothing is spent"
+        );
+        assert_eq!(
+            MediaVerdict::Transient.state_word(),
+            None,
+            "and it establishes no capability, exactly like Unknown"
+        );
+
+        // A real answer about the model does spend one, so a model that stays
+        // silent is eventually left alone rather than probed forever.
+        assert!(
+            MediaVerdict::Unknown.spends_an_attempt(),
+            "the model answered and said nothing: that is an attempt"
+        );
+        assert!(
+            MediaVerdict::Reads.spends_an_attempt(),
+            "so does an answer that read the media"
+        );
+        assert!(
+            MediaVerdict::Rejected.spends_an_attempt(),
+            "and a refusal by name"
+        );
+
+        // And the fold does not count a cycle whose only verdict was transient.
+        let now = Stamp::zero();
+        let recheck = std::time::Duration::from_secs(600);
+        let ids = vec!["screened-model".to_string()];
+        let results: BTreeMap<String, ProbeResult> =
+            [("screened-model".to_string(), ProbeResult::Ok)]
+                .into_iter()
+                .collect();
+        let mut media: BTreeMap<String, BTreeMap<String, MediaVerdict>> = BTreeMap::new();
+        media.insert(
+            "screened-model".to_string(),
+            BTreeMap::from([("image".to_string(), MediaVerdict::Transient)]),
+        );
+
+        let plan = compute_plan_timed_with_errors(
+            &ProviderState {
+                updated_at: now,
+                models: BTreeMap::new(),
+            },
+            &ids,
+            &results,
+            &media,
+            &BTreeMap::new(),
+            now,
+            recheck,
+            None,
+        );
+
+        let model = &plan.state.models["screened-model"];
+        assert_eq!(
+            model.media_attempts, 0,
+            "a cycle intercepted by the screening spent nothing, so the model \
+             stays a target and is asked again when the screening clears"
+        );
+        assert_eq!(
+            model.image_support, "",
+            "and it establishes no capability, so the word stays unestablished"
         );
     }
 }
