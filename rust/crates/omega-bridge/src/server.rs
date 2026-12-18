@@ -2354,6 +2354,15 @@ impl Server {
         // pair whose stated window does not fit the deadline is never held, so
         // it is not here; it keeps the long bench the walk already wrote.
         let mut gated_accounts: HashSet<String> = HashSet::new();
+        // The instant this request's whole budget runs out, across every account
+        // the rotation walks and every re-offer the queue makes.
+        //
+        // `call_timeout` was applied per ATTEMPT, so a family of eight accounts
+        // could hold one client's turn for forty minutes — which is what the
+        // operator saw as every agent waiting on the bridge with nothing coming
+        // back. The budget is for the REQUEST, so it is one deadline here and each
+        // attempt takes a share of what is left rather than all of it again.
+        let request_deadline = Instant::now() + self.config.tunables.call_timeout;
         loop {
             let outcome = self.forward_chat_attempt(
                 call,
@@ -2365,6 +2374,7 @@ impl Server {
                 retries == 0,
                 &mut claims,
                 &mut widest,
+                request_deadline,
             );
             match outcome {
                 WalkOutcome::Served(account, response) => {
@@ -2540,6 +2550,7 @@ impl Server {
         first_attempt: bool,
         claims: &mut Vec<UsageClaim>,
         widest: &mut Duration,
+        request_deadline: Instant,
     ) -> WalkOutcome {
         let mut last: Option<UpstreamResponse> = None;
         let mut limited = false;
@@ -2579,6 +2590,22 @@ impl Server {
         // selection lock already closed, in the shape it was left in here.
         let mut cursor = 0usize;
         while cursor < pending.len() {
+            // The walk stops when the request's total budget is spent.
+            //
+            // Nothing bounded the rotation before this. Each attempt took the
+            // full `call_timeout` — five minutes — and a family with eight
+            // accounts could therefore hold one client's turn for forty minutes.
+            // That is what the operator saw: one stalled model, and every agent
+            // waiting on the bridge with nothing coming back.
+            //
+            // `call_timeout` is the budget for the REQUEST, not per account, so
+            // the whole walk runs against one deadline. An attempt that starts
+            // with little time left gets that little, and a walk whose budget has
+            // gone answers with what it has rather than opening another account.
+            let left = request_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             let account = if cursor == 0 && first_attempt {
                 // Claimed at selection time, inside the sort's lock. Only the
                 // first walk owns that claim: a queued retry's walk claims
@@ -2652,7 +2679,12 @@ impl Server {
                 call.stream,
                 // The operator's budget, not a module constant: the daemon's
                 // behaviour is what Config::tunables says it is.
-                self.config.tunables.call_timeout,
+                //
+                // Capped by what is LEFT of the request's total budget, so one
+                // attempt can never outlast the turn it belongs to. Without the
+                // cap each account took the full five minutes in sequence and a
+                // family of eight could hold a client's turn for forty.
+                self.config.tunables.call_timeout.min(left),
                 self.config.tunables.header_timeout,
             ) {
                 Ok(response) => response,

@@ -393,6 +393,20 @@ fn agent() -> &'static ureq::Agent {
             // standing between a request and an unresponsive host was the
             // per-request global budget.
             .timeout_connect(Some(Duration::from_secs(10)))
+            // Bound on the BODY, which nothing bounded before.
+            //
+            // `timeout_recv_response` stops at the headers, and a model that
+            // sends them and then stalls is the case that hung the operator's
+            // agents: the request was accepted, the headers arrived, and the
+            // bridge then waited the whole five-minute `call_timeout` for a body
+            // that was never coming. The agent sat waiting, and one stalled model
+            // took the rest down with it.
+            //
+            // Ninety seconds is generous for a chunk of body and short enough that
+            // one stalled account does not hold a client's turn. It bounds the wait
+            // for the NEXT chunk, not the duration of a transfer, so a model
+            // generating steadily at any length is unaffected.
+            .timeout_recv_body(Some(Duration::from_secs(90)))
             .build();
         ureq::Agent::new_with_config(config)
     })
