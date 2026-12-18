@@ -2322,6 +2322,15 @@ impl Prober {
                         if self.overloads.load(Ordering::SeqCst) > 0 {
                             return;
                         }
+                        // Stop taking work the moment shutdown is requested, so a
+                        // restart is not waiting on a queue of probes that will be
+                        // discarded anyway. One request already in flight still runs
+                        // to its timeout — interrupting a half-written HTTP exchange
+                        // buys nothing — but the remaining thirty-odd models are not
+                        // started at all.
+                        if cancelled.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let index = cursor.fetch_add(1, Ordering::SeqCst);
                         let Some(id) = ids.get(index) else {
                             return;
@@ -4536,7 +4545,26 @@ impl Service {
 
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(provider_count);
+            // A cycle stops the moment shutdown is requested, and stops it here
+            // rather than at the next provider boundary.
+            //
+            // The unit gives eight seconds between SIGTERM and SIGKILL, and a
+            // cycle probing 32 providers under a 900-second timeout cannot finish
+            // inside that. Running to completion meant the process was killed
+            // mid-flight on every restart, with the listener closed for the whole
+            // window — which is what the operator's agents saw as
+            // `connection refused` while the unit still read "active".
+            //
+            // Bailing at the first opportunity costs the remainder of one cycle and
+            // nothing more: each provider writes its own state as it completes, so
+            // the work already done is on disk and the next start picks it up. Rule
+            // 3 asks for a restart in under five seconds, and a cycle that cannot be
+            // interrupted cannot honour that.
+            let shutdown = crate::cli::shutdown_flag();
             for (index, provider) in self.cfg.providers.iter().enumerate() {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let service = self;
                 let provider = provider.clone();
                 let id = provider.id.clone();
