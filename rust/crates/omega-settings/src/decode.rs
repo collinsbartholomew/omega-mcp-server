@@ -1086,6 +1086,10 @@ fn decode_bridge(section: &mut Bridge, value: &Json) -> Result<(), String> {
                 "call_timeout",
                 "warmup_budget",
                 "overload_bench",
+                "throttle_gate",
+                "limit_queue",
+                "limit_queue_capacity",
+                "limit_queue_retries",
                 "accept_poll",
                 "max_connections",
                 "read_timeout",
@@ -1112,6 +1116,20 @@ fn decode_bridge(section: &mut Bridge, value: &Json) -> Result<(), String> {
             set_duration(&mut section.call_timeout, get(entries, "call_timeout"))?;
             set_duration(&mut section.warmup_budget, get(entries, "warmup_budget"))?;
             set_duration(&mut section.overload_bench, get(entries, "overload_bench"))?;
+            set_duration(&mut section.throttle_gate, get(entries, "throttle_gate"))?;
+            set_duration(&mut section.limit_queue, get(entries, "limit_queue"))?;
+            set_int(
+                &mut section.limit_queue_capacity,
+                entries,
+                path,
+                "limit_queue_capacity",
+            )?;
+            set_int(
+                &mut section.limit_queue_retries,
+                entries,
+                path,
+                "limit_queue_retries",
+            )?;
             set_duration(&mut section.accept_poll, get(entries, "accept_poll"))?;
             set_int(
                 &mut section.max_connections,

@@ -301,4 +301,33 @@ mod tests {
         let report = survey("/nonexistent-home");
         assert_eq!(report.repaired, 0, "the MCP surface reports; the CLI acts");
     }
+
+    /// An agent reading this surface sees the same raised weight a CLI reader
+    /// does: for a silent degrader the tool is the agent's *only* view of the
+    /// class, so the structuredContent must carry the alarm, not flatten it to an
+    /// ordinary finding. Removing `degrades_silently` fails this test.
+    #[test]
+    fn the_mcp_surface_carries_the_raised_weight() {
+        // Chatbox hides PROVIDER-ENDPOINT-DEAD, so this finding is Raised.
+        let chatbox = adapters::chatbox("/home/omega");
+        let raised = crate::recovery::report::Finding::new(
+            &chatbox,
+            "config",
+            FailureClass::ProviderEndpointDead,
+            crate::recovery::registry::Step::ReportManual,
+            "a provider in the config names an endpoint that is gone".to_string(),
+        );
+        let report = Report {
+            findings: vec![raised],
+            repaired: 0,
+            skipped: 0,
+            failed: vec![],
+        };
+        match rendered(&report) {
+            Value::String(text) => {
+                assert!(text.contains("\"weight\":\"raised\""), "{text}");
+            }
+            other => panic!("a string body, not {other:?}"),
+        }
+    }
 }

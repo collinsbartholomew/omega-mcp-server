@@ -31,6 +31,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::service::ProbeResult;
+
 /// Where one fact came from. A fact with no source is the defect rule 38 names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -262,9 +264,57 @@ pub fn gate(capability: &Capability) -> Registration {
     Registration::MayRegister
 }
 
+/// Whether one cycle's probe verdict may write this model into a client's
+/// config — the operator's rule, stated once: **a model is registered only
+/// after it answers a probe with a valid message.**
+///
+/// The instruction this implements, verbatim: *"the probing of models before
+/// registration needs work, a lot of nvidia models are not even working at
+/// all, i did say something that before a model is ever registered that it
+/// must respond to a probe with a valid message as a response."* The sweep it
+/// came from found 33 listed NVIDIA models of which 16 answered 404, 10 a
+/// limit and 7 a timeout — and the allowlist the tool wrote carried all of
+/// them: a request to one failed at the provider instead of being routed
+/// around. The live proof is in the state files: 84 listed models, 16 ever
+/// `ok`, 59 failing models registered in `nvidia1-models.rc` anyway.
+///
+/// What counts as a valid message is the probe's own reading, already
+/// implemented in `service.rs`'s `do_probe_once`: a **completion** — a 200
+/// whose body carries choices, data or results and no error key. A
+/// 200-with-an-error-body is NOT valid (that is `Transient` there, the
+/// degraded-200 case); a 429, a 404, a silent 200, a 402 balance and a
+/// transport failure are all "did not answer validly".
+///
+/// The stand-by rule: a model whose answer this cycle says nothing about the
+/// MODEL — never probed (`None`), a credential refusal, a rate limit, a busy
+/// queue — keeps its registration when an earlier cycle established one
+/// (`previously_ok`). Those conditions are about the account or the endpoint
+/// and clear on their own; a model the provider stopped serving (`Dead`, a
+/// 400/422 after the max-tokens retry, or a 200 with no completion) or cannot
+/// route (`NotRouted`, a 404/410) never registers, however often it is
+/// offered again. That is the asymmetry the operator's rule asks for: entry
+/// requires a valid answer, and only a valid answer re-opens it.
+pub fn probe_registers(result: Option<ProbeResult>, previously_ok: bool) -> bool {
+    match result {
+        // A completion: the only fresh registration there is.
+        Some(ProbeResult::Ok) => true,
+        // The model itself is not servable on this key: no wait clears it and
+        // no other cycle will either while it holds.
+        Some(ProbeResult::Dead) | Some(ProbeResult::NotRouted) => false,
+        // No answer this cycle, or an answer about the account or the
+        // endpoint rather than the model: a fact an earlier probe paid for
+        // stands until the recheck says otherwise.
+        Some(ProbeResult::Auth)
+        | Some(ProbeResult::Transient)
+        | Some(ProbeResult::Overloaded)
+        | None => previously_ok,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::ProbeResult;
 
     /// A model nothing has learned about is NotProbed — the state a hand-written
     /// capability table hides, and the first reason the gate gives.
@@ -377,6 +427,70 @@ mod tests {
             let reason = registration.reason();
             assert!(!reason.is_empty(), "a bare refusal is a defect");
             assert!(reason.len() > 20, "{reason}");
+        }
+    }
+
+    /// The operator's rule, one assertion per verdict shape: a model is
+    /// registered only after it answers a probe with a valid message.
+    #[test]
+    fn only_a_valid_answer_registers_a_model() {
+        // A completion is the only fresh registration there is, whatever the
+        // model's previous state was.
+        for previously_ok in [true, false] {
+            assert!(probe_registers(Some(ProbeResult::Ok), previously_ok));
+        }
+        // A 404/410 is not a route this key serves the model on, and no wait
+        // clears it: never registered.
+        assert!(!probe_registers(Some(ProbeResult::NotRouted), false));
+        assert!(!probe_registers(Some(ProbeResult::NotRouted), true));
+        // A 400/422 after the max-tokens retry, or a 200 with no completion:
+        // the provider answered and did not serve the model. Never registered.
+        assert!(!probe_registers(Some(ProbeResult::Dead), false));
+        assert!(!probe_registers(Some(ProbeResult::Dead), true));
+    }
+
+    /// The stand-by rule: an answer that is about the ACCOUNT or the ENDPOINT
+    /// — a rate limit, a busy queue, a credential refusal, or no answer at all
+    /// because the recheck has not come due — keeps a registration an earlier
+    /// probe established, and establishes nothing on its own.
+    #[test]
+    fn an_account_or_endpoint_condition_stands_a_fact_by() {
+        for result in [
+            Some(ProbeResult::Auth),
+            Some(ProbeResult::Transient),
+            Some(ProbeResult::Overloaded),
+            None,
+        ] {
+            assert!(
+                probe_registers(result, true),
+                "a previously-ok model stays through {result:?}"
+            );
+            assert!(
+                !probe_registers(result, false),
+                "{result:?} establishes nothing on its own"
+            );
+        }
+    }
+
+    /// The NVIDIA shape that started this: a listed model that has never
+    /// answered validly is not registered, however many cycles list it. The
+    /// state files' 59 registered failures are the defect this names.
+    #[test]
+    fn a_never_answered_model_is_never_registered() {
+        // Every cycle lists it; every cycle it answers 429 or 404 or times
+        // out; the allowlist never carries it.
+        for result in [
+            Some(ProbeResult::Transient),
+            Some(ProbeResult::Dead),
+            Some(ProbeResult::NotRouted),
+            Some(ProbeResult::Overloaded),
+            Some(ProbeResult::Auth),
+            None,
+        ] {
+            assert!(
+                !probe_registers(result, false),
+                "a never-answered model must not register on {result:?}"
+            );
         }
     }
 }

@@ -1,0 +1,68 @@
+# Parallel sessions and worktrees | Junie Documentation — vendored excerpt (Junie documentation)
+
+Upstream page: https://junie.jetbrains.com/docs/junie-cli-worktrees.html
+Fetched 2026-12-17 from the live page; page revision date in the page footer: 15 December 2026.
+sha256 of the raw upstream HTML: 47c0e60e43f3ef830055077dd3eff15e31772972d1f015f94ec9382f305e6865
+Complete text of the page's main content region (site navigation, scripts and styles
+dropped), section headings preserved. Quoted verbatim; the rust/docs/software/junie
+rows cite these sections by heading.
+
+---
+
+Junie Help
+ Parallel sessions and worktrees
+ Junie can keep multiple live sessions in one interactive terminal. You can start another task, let existing sessions continue in the background, and switch back to them later without losing their scrollback or current state.
+ Parallel sessions share the file system of the project or worktree they are running in. When you want several sessions to make code changes at the same time, use Git worktrees so each task works in its own checkout.
+ Start another session
+ Use /new when you want to start another task without quitting the current Junie instance. The current session stays live in the background, and Junie opens a new interactive session.
+ To start with text already in the prompt, add it after the command:
+/new update the tests for the payment flow
+ Use this workflow when you need to keep one task available while you investigate or work on another one:
+ Start a task in Junie.
+ Run /new or /new <prompt> to open another live session.
+ Work in the new session while the previous live session stays available in Task history.
+ Use /history to switch between live sessions when you need to return to another task.
+ Switch with Task history
+ Run /history to open Task history . It lists live sessions from the current Junie instance together with saved sessions from previous runs. Start typing to search the task list, select a row to open that session, press Ctrl+O to reveal the selected session folder in your file manager, press Ctrl+X or Delete to remove a saved session, or press Esc to return to the current session.
+ When sessions exist across multiple project directories, Task history defaults to Current project and displays tab counts for Current project and All sessions . Press Tab , Shift+Tab , or the left/right arrow keys (when the search input is empty) to switch tabs. The text search box filters on top of whichever scope is active.
+ Each row displays responsive table columns — Title , Project (on All sessions ), Tasks , Price , Size , Started at , and Updated at (live status or relative last-activity time) — automatically hiding lower-priority columns on narrow terminals.
+ Status
+ Meaning
+ Working… 
+ The session is currently running a task.
+ Awaiting input 
+ The session is waiting for your reply, approval, or another interactive choice.
+ Ready 
+ The current foreground session is idle and ready to continue.
+ Relative time, such as 5m ago 
+ The row is a saved session or an idle session that is not currently in the foreground.
+ Switching to a live session does not restart it. Junie brings that session to the foreground with its existing conversation and terminal output preserved.
+ Cross-process sessions
+ Task history can also show live sessions that are open in another Junie instance. These rows are dimmed and cannot be opened from the current instance.
+ To continue one of those sessions, switch to the terminal where that Junie instance is running. This prevents two terminal UIs from controlling the same live session at the same time.
+ Use worktrees to isolate file changes
+ Parallel sessions do not isolate files by themselves. If two sessions work in the same project directory, they can edit the same files and overwrite each other's changes. For simultaneous code changes, give each task its own Git worktree.
+ A Git worktree is a linked checkout of the same repository in a separate directory. Each worktree has its own working tree and index, so different branches can be checked out simultaneously.
+ The /worktree command
+ Run /worktree to open the worktree menu. From there you can:
+ Switch to an existing worktree : select one of the worktrees already created for this repository.
+ Create a new worktree : Junie creates a new Git worktree with a predefined name, such as <project>-junie-wt-01 , <project>-junie-wt-02 , and so on, as a sibling directory of your project.
+ Switch back to the original project : return to the main working directory.
+ After switching, Junie resets the current session state for the new worktree. Use /worktree before starting a new task or at the beginning of a new live session.
+ Safe parallel-work workflow
+ Start a separate live session with /new .
+ In that session, run /worktree and switch to an existing worktree or create a new one.
+ Ask Junie to create or switch to the branch for that task.
+ Work on the task in that worktree while other sessions use their own directories.
+ Use /history to switch between the live sessions.
+ If you often work this way, pre-create a few worktrees so build caches are ready before you start parallel tasks.
+ Transferring uncommitted changes
+ If the current working directory has uncommitted or untracked changes when you create a new worktree, Junie asks whether to move them to the target workspace or start clean:
+ Transfer changes to workspace : Junie uses git stash push -u to move uncommitted and untracked changes from the source directory to the target worktree.
+ Start with a clean workspace : the target worktree starts with no uncommitted or untracked changes.
+ If the stash cannot be applied cleanly, for example because of conflicts, Junie reports the issue and leaves the changes in the stash so you can resolve them manually.
+ Limitations
+ Worktree support requires a git repository. It is not available for projects that are not tracked by git.
+ Worktree directories are created as siblings of the project directory, for example ../my-project-junie-wt-01 . Make sure the parent directory is writable.
+ 15 December 2026
+ Remote mode Code review agent

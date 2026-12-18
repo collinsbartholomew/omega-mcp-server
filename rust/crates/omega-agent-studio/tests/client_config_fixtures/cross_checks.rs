@@ -25,21 +25,47 @@ fn fixture_clients() -> Vec<String> {
     clients
 }
 
-/// The clients whose fixtures have no row of their own in the inventory:
-/// `deepai`, `goose` and `hermes` are documented-shape fixtures, and
+/// The fixture directories that carry no inventory row of their own.
+///
+/// `deepai`, `goose` and `hermes` are documented-shape fixtures and
 /// `antigravity` is a Gemini CLI fork, so it is checked against the Gemini CLI
 /// row (see `omega/tests/clientconf/SOURCES.md`) and has no row of its own.
-const CLIENTS_WITHOUT_AN_INVENTORY_ROW: &[&str] = &["antigravity", "deepai", "goose", "hermes"];
+/// `provider-inventory` and `software-inventory` are not clients at all: they
+/// are the vendored valid/invalid `settings.json` pairs that
+/// `omega-settings`' own decode tests read
+/// (`omega-settings/src/defaults.rs:2905`).
+const FIXTURES_WITHOUT_AN_INVENTORY_ROW: &[&str] = &[
+    "antigravity",
+    "deepai",
+    "goose",
+    "hermes",
+    "provider-inventory",
+    "software-inventory",
+];
 
-/// Every fixture directory is a client the suite covers, and every one of them
-/// is either in the operator's inventory or explicitly documented as having no
-/// row. A fixture for a client nobody has heard of is a defect.
+/// Every fixture directory is accounted for: a client fixture maps to its row
+/// in the operator's inventory or is explicitly documented as having no row,
+/// and a fixture for a client nobody has heard of is a defect.
+///
+/// The count is 28 directories: the 22 client fixtures (15 long-standing plus
+/// the seven vendored on 2026-12-17 by `enzo-vendor-unversioned-evidence` —
+/// `amazon-q`, `amp`, `droid`, `jetbrains-ai`, `junie`, `kiro`, `tabnine`),
+/// the four documented row-less client fixtures
+/// ([`FIXTURES_WITHOUT_AN_INVENTORY_ROW`]) and the two inventory corpora.
+/// The assertion read 19 while the tree already held 21 directories — the two
+/// corpora landed before the count was written down — so it was stale by two
+/// before the seven vendored sets arrived: count the directories, then change
+/// the number.
 #[test]
 fn every_fixture_client_is_accounted_for() {
     let clients = fixture_clients();
-    assert_eq!(clients.len(), 19, "the fixture set grew; update this list");
+    assert_eq!(
+        clients.len(),
+        28,
+        "the fixture set grew; count the directories, then update this list"
+    );
     for client in &clients {
-        if CLIENTS_WITHOUT_AN_INVENTORY_ROW.contains(&client.as_str()) {
+        if FIXTURES_WITHOUT_AN_INVENTORY_ROW.contains(&client.as_str()) {
             continue;
         }
         // `inventory` panics with the client named when there is no row, which is
@@ -94,7 +120,7 @@ fn the_writer_registry_is_exactly_what_the_fixtures_prove() {
 fn a_verified_inventory_row_documents_every_platform() {
     let clients = fixture_clients();
     for client in &clients {
-        if CLIENTS_WITHOUT_AN_INVENTORY_ROW.contains(&client.as_str()) {
+        if FIXTURES_WITHOUT_AN_INVENTORY_ROW.contains(&client.as_str()) {
             continue;
         }
         let row = inventory(inventory_name(client));
@@ -121,7 +147,7 @@ fn a_verified_inventory_row_documents_every_platform() {
     // the repository the fixture was read from. The proprietary rows are exactly
     // the clients whose fixtures do not exist here.
     for client in &clients {
-        if CLIENTS_WITHOUT_AN_INVENTORY_ROW.contains(&client.as_str()) {
+        if FIXTURES_WITHOUT_AN_INVENTORY_ROW.contains(&client.as_str()) {
             continue;
         }
         let row = inventory(inventory_name(client));
@@ -158,6 +184,15 @@ fn inventory_name(directory: &str) -> &'static str {
         "wave" => "Wave",
         "zed" => "Zed",
         "chatbox" => "Chatbox",
+        // The seven vendored on 2026-12-17 (`enzo-vendor-unversioned-evidence`);
+        // each has a row in software.40.md (14, 15, 20, 23, 24, 25 and 27).
+        "amazon-q" => "Amazon Q",
+        "amp" => "Amp",
+        "droid" => "Droid",
+        "jetbrains-ai" => "JetBrains AI",
+        "junie" => "Junie",
+        "kiro" => "Kiro",
+        "tabnine" => "Tabnine",
         other => panic!("no inventory name mapped for fixture directory {other}"),
     }
 }

@@ -283,8 +283,10 @@ pub enum RefusalCode {
     /// The inventory carries no entry for this slug, so there is no researched
     /// path and none may be guessed.
     NotInInventory,
-    /// The entry exists but ships disabled because the research could not
-    /// establish its config path.
+    /// The entry exists but ships disabled. `enabled` is the conjunction of
+    /// two independent conditions — a config path on every platform and a
+    /// FILE/CLI verdict (`omega-settings/src/defaults.rs:2086-2089`) — and the
+    /// refusal names the one that actually failed: see [`Descriptor::resolve`].
     Disabled,
     /// The entry exists and is enabled but carries no path for this platform.
     NoPathOnPlatform,
@@ -449,13 +451,56 @@ impl Descriptor {
         let mut refusal = None;
         let mut path = String::new();
         if !entry.enabled {
-            refusal = Some(Refusal::new(
-                RefusalCode::Disabled,
-                format!(
-                    "{} ships disabled: the research did not establish its config path, and a wrong path writes into a file that is not read",
-                    entry.name
-                ),
-            ));
+            // `enabled` is the conjunction of two independent conditions, computed
+            // in `omega-settings/src/defaults.rs:2086-2089`: a config path on every
+            // platform AND a FILE/CLI verdict. Rule 43 wants the refusal to name
+            // the condition that actually failed, never the other one. The verdict
+            // is examined first: when no writer can register through this client,
+            // the entry ships no config path *by design*, so an empty path column
+            // is the verdict's consequence and not unfinished research.
+            refusal = Some(if matches!(mcp_verdict, McpVerdict::File | McpVerdict::Cli) {
+                // A verdict a writer could act on, so the failing condition is the
+                // path: the research did not resolve one.
+                let missing = missing_path_platforms(entry);
+                if missing.is_empty() {
+                    Refusal::new(
+                        RefusalCode::Disabled,
+                        format!(
+                            "{} ships disabled by its own entry (verdict {}): every platform column carries a config path and a writer could register through it, so the entry's own switch is the reason",
+                            entry.name, mcp_verdict.as_str()
+                        ),
+                    )
+                } else {
+                    Refusal::new(
+                        RefusalCode::Disabled,
+                        format!(
+                            "{} ships disabled: the research did not establish its config path on {}, and a wrong path writes into a file that is not read (verdict {}, PLUGIN-MCP-SURFACE.md)",
+                            entry.name,
+                            missing.join(", "),
+                            mcp_verdict.as_str()
+                        ),
+                    )
+                }
+            } else {
+                // No MCP registration for this tool to write, whatever the
+                // client's config is: there is nothing to register, and rule 40
+                // leaves the client's file alone rather than writing an entry
+                // the client does not read.
+                let config = if raw_path.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" (its config is {raw_path})")
+                };
+                Refusal::new(
+                    RefusalCode::Disabled,
+                    format!(
+                        "{} ships disabled{}: there is no MCP registration for this tool to write; verdict {} leaves the file alone (rule 40, PLUGIN-MCP-SURFACE.md)",
+                        entry.name,
+                        config,
+                        mcp_verdict.as_str()
+                    ),
+                )
+            });
         } else if raw_path.trim().is_empty() {
             refusal = Some(Refusal::new(
                 RefusalCode::NoPathOnPlatform,
@@ -729,6 +774,23 @@ fn platform_path(
     }
 }
 
+/// The platforms whose config-path column the entry leaves empty, named so a
+/// refusal can say *which* research gap it is (rule 43) instead of gesturing
+/// at one. Empty means every column carries a path.
+fn missing_path_platforms(
+    entry: &omega_settings::settings::SoftwareTarget,
+) -> Vec<&'static str> {
+    [
+        ("linux", &entry.config_path_linux),
+        ("darwin", &entry.config_path_darwin),
+        ("windows", &entry.config_path_windows),
+    ]
+    .into_iter()
+    .filter(|(_, path)| path.trim().is_empty())
+    .map(|(platform, _)| platform)
+    .collect()
+}
+
 /// Expands `~`, `%USERPROFILE%`, `%APPDATA%` and `%LOCALAPPDATA%` against
 /// `home`.
 ///
@@ -934,6 +996,51 @@ mod tests {
             no_home.refusal.map(|r| r.code),
             Some(RefusalCode::UnresolvablePath)
         );
+    }
+
+    /// Rule 43 on the disabled refusal. `enabled` is the conjunction of a
+    /// config path on every platform AND a FILE/CLI verdict, so the reason
+    /// names the condition that actually failed: a client whose verdict
+    /// leaves the tool no MCP registration to write is not told "the research
+    /// did not establish its config path" when the research did establish one.
+    #[test]
+    fn a_disabled_entry_names_the_condition_that_failed() {
+        // The verdict is the cause: an established path, no MCP surface.
+        let mut e = entry("llm-vscode", "json", "~/.config/Code/User/settings.json", "");
+        e.mcp_verdict = "NONE".to_string();
+        e.enabled = false;
+        let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
+        let reason = d.refusal.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
+        assert!(reason.contains("~/.config/Code/User/settings.json"), "{reason}");
+        assert!(reason.contains("there is no MCP registration"), "{reason}");
+        assert!(reason.contains("verdict NONE"), "{reason}");
+        assert!(reason.contains("rule 40"), "{reason}");
+        assert!(reason.contains("PLUGIN-MCP-SURFACE.md"), "{reason}");
+        assert!(!reason.contains("the research did not establish"), "{reason}");
+
+        // The path is the cause, and the message names which column is empty.
+        let mut e = entry("trae", "json", "~/.trae/mcp.json", "mcpServers");
+        e.config_path_darwin = String::new();
+        e.enabled = false;
+        let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
+        let reason = d.refusal.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
+        assert!(
+            reason.contains("the research did not establish its config path on darwin"),
+            "{reason}"
+        );
+        assert!(!reason.contains("on linux"), "{reason}");
+        assert!(reason.contains("verdict FILE"), "{reason}");
+        assert!(reason.contains("PLUGIN-MCP-SURFACE.md"), "{reason}");
+
+        // Every column carries a path and the verdict is writable, yet the
+        // entry ships disabled: the entry's own switch is the reason.
+        let mut e = entry("switched-off", "json", "~/.x/config.json", "mcpServers");
+        e.enabled = false;
+        let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
+        let reason = d.refusal.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
+        assert!(reason.contains("ships disabled by its own entry"), "{reason}");
+        assert!(reason.contains("verdict FILE"), "{reason}");
+        assert!(!reason.contains("the research did not establish"), "{reason}");
     }
 
     #[test]

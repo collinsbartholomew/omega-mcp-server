@@ -211,6 +211,11 @@ fn bridge_runtime(cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
         state_dir: cfg.provider_dir.clone(),
         accounts,
         cooldown: cfg.bridge_cooldown,
+        // The operator's model policy, resolved against `providers.models`
+        // when it says "inherit" (config.rs `bridge_models_policy`), so the
+        // catalog serves what the operator set rather than what the bridge
+        // assumed (the NAMED GAP this closes).
+        models_policy: cfg.bridge_models_policy.clone(),
         // The nine tunables the operator set in the settings file. An
         // operator who touches none of them gets exactly the values the
         // bridge has always used, because the settings defaults carry them.
@@ -241,6 +246,13 @@ fn bridge_tunables(cfg: &Config) -> omega_bridge::BridgeTunables {
         call_timeout: cfg.bridge_call_timeout,
         warmup_budget: cfg.bridge_warmup_budget,
         overload_bench: cfg.bridge_overload_bench,
+        // The rate-limit queue: the operator's sub-five-second gate, the
+        // deadline a request may be held for, the capacity bound and the
+        // re-offer bound, each the settings file's own value.
+        throttle_gate: cfg.bridge_throttle_gate,
+        limit_queue: cfg.bridge_limit_queue,
+        limit_queue_capacity: cfg.bridge_limit_queue_capacity.max(0) as usize,
+        limit_queue_retries: cfg.bridge_limit_queue_retries.max(0) as usize,
         accept_poll: cfg.bridge_accept_poll,
         // An `i64` in the settings tree (a JSON number) and a `usize` here.
         // The loader clamps the setting to at least one, so a negative count
@@ -294,6 +306,10 @@ mod tests {
             bridge_write_timeout: Duration::from_secs(14),
             bridge_roster_ttl: Duration::from_secs(15),
             bridge_models_timeout: Duration::from_secs(16),
+            bridge_throttle_gate: Duration::from_secs(17),
+            bridge_limit_queue: Duration::from_secs(18),
+            bridge_limit_queue_capacity: 19,
+            bridge_limit_queue_retries: 20,
             ..Config::default()
         };
         let tunables = bridge_tunables(&cfg);
@@ -306,6 +322,13 @@ mod tests {
         assert_eq!(tunables.write_timeout, Duration::from_secs(14));
         assert_eq!(tunables.roster_ttl, Duration::from_secs(15));
         assert_eq!(tunables.models_timeout, Duration::from_secs(16));
+        // The rate-limit queue's four knobs, each distinct for the same
+        // reason the nine are: a transposed pair fails here instead of
+        // quietly swapping two budgets in a running daemon.
+        assert_eq!(tunables.throttle_gate, Duration::from_secs(17));
+        assert_eq!(tunables.limit_queue, Duration::from_secs(18));
+        assert_eq!(tunables.limit_queue_capacity, 19);
+        assert_eq!(tunables.limit_queue_retries, 20);
     }
 
     /// A negative count cannot reach the bridge from the settings loader —

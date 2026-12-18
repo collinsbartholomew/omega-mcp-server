@@ -209,8 +209,15 @@ clause; NOT OSI-open)
 
 ## Source-available but NOT open source (listed for completeness; do not vendor)
 - Claude Code (#2): Anthropic Commercial ToS — settings.json only.
-- PearAI (#18): schema public (`trypear/pearai-documentation` `static/schemas/config.json`), editor
-  source is a private submodule of trypear/pearai-master; no license file found.
+- PearAI (#18): schema public (`trypear/pearai-documentation` `static/schemas/config.json`). The
+  "private submodule" claim in the earlier version of this note was **wrong**: the editor source is
+  `github.com/trypear/pearai-submodule`, a **public** Apache-2.0 repository ("An extension within
+  PearAI. A fork of Continue"), default branch `main`, ~1 430 tracked files. Its
+  `core/util/paths.ts` resolves the root as `process.env.CONTINUE_GLOBAL_DIR ??
+  path.join(os.homedir(), ".pearai")` with no platform branch and
+  `core/config/load.ts` (`loadSerializedConfig` → `resolveSerializedConfig(getConfigJsonPath(...))`)
+  is the reader, throwing `Failed to parse config.json: {e}`. So PearAI is source-available and
+  vendorable, and this row should move out of this section.
 
 ## What vendoring means here
 
@@ -223,7 +230,25 @@ test means no claim.
 
 The next-tier clients whose configs are file-based and writable — the best candidates for additional
 writers — are: Continue, Kilo Code (`~/.config/kilo/kilo.json`), Roo CLI (`~/.roo`), Cline
-(`~/.cline`), Jan (`~/.jan/config.toml`), Warp (TOML), Wave (JSON). The account-gated ones (Cursor,
-Windsurf, Amp, Droid, Kiro, Copilot, Tabnine, Codeium, Msty, ChatGPT-Desktop, JetBrains AI, Junie,
-Amazon Q, Trae) cannot take a provider config file at all and stay documented uniqueness cases rather
-than writers.
+(`~/.cline`), Jan (`~/.jan/config.toml`), Warp (TOML), Wave (JSON).
+
+Correction after the 2026-12-17 reconciliation (see `software.40.md`): the account-gated group below
+was recorded as "cannot take a provider config file at all". That was true for six of them and false
+for the rest, and each client's own `rust/docs/software/<slug>/behaviours.md` already said which:
+
+- **Documented file channels, so these are writer candidates after all:** Junie
+  (`~/.junie/models/*.json` custom model profiles and `~/.junie/config.json` `byok`/`proxies`),
+  Copilot CLI (`~/.copilot/providers.json` BYOK, which beats the legacy `COPILOT_PROVIDER_*` env
+  vars), Tabnine (legacy CLI `settings.json` at `/etc/tabnine-cli/`,
+  `/Library/Application Support/TabnineCli/` and `C:\ProgramData\tabnine-cli\` from the System scope,
+  plus `~/.tabnine/opencode/config/opencode.json`), Cursor (`~/.cursor/mcp.json`,
+  `~/.cursor/hooks.json`, skills/agents/commands), Amazon Q (`~/.aws/amazonq/` agents and mcp.json)
+  and llm-vscode (`llm.*` in the host's VS Code `settings.json`).
+- **Genuinely no file** — documented absence, not an unknown path: Codeium (IDE properties
+  `codeium.api_key` / `codeium.language_configuration`), Msty (app-held store; no Msty file names a
+  provider, base URL or key), JetBrains AI (IDE settings screens; no published on-disk path),
+  Trae (Settings>Models is app-held), ChatGPT-Desktop (for ChatGPT models the account is the
+  configuration; its Codex view reads Codex CLI's `~/.codex/config.toml`), Copilot Chat
+  (all 177 settings live in the host editor's `settings.json`).
+
+A client with no path or schema in this file has no test, and no test means no claim.

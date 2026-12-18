@@ -1,0 +1,263 @@
+# Environment variables | Junie Documentation — vendored excerpt (Junie documentation)
+
+Upstream page: https://junie.jetbrains.com/docs/environment-variables.html
+Fetched 2026-12-17 from the live page; page revision date in the page footer: 15 December 2026.
+sha256 of the raw upstream HTML: c56bece64be5e1528c71396982a24cc9222d7daca289a84b4bf60640d896c96a
+Complete text of the page's main content region (site navigation, scripts and styles
+dropped), section headings preserved. Quoted verbatim; the rust/docs/software/junie
+rows cite these sections by heading.
+
+---
+
+Junie Help
+ Environment variables
+ Environment variables let you configure Junie CLI without passing command-line flags. This is especially useful in CI/CD pipelines and headless environments where you set variables in the runner configuration instead of the command line.
+ Configuration precedence
+ For settings that exist as both environment variables and command-line flags, command-line flags take priority.
+ For example, if JUNIE_MODEL is set to sonnet but you run junie --model gpt , the CLI flag takes priority.
+ Configuration files are resolved separately. For details about config.json , user settings, and the full precedence order, see Junie CLI configuration files .
+ Authentication
+ Set one of the following variables to authenticate Junie CLI with your preferred LLM provider.
+ Junie token
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_API_KEY
+ -a, --auth
+ Authentication token (Junie API key) for Junie CLI. Generate one at junie.jetbrains.com/cli .
+ JUNIE_SERVICE_ACCOUNT_ID
+ --service-account-id
+ JetBrains Console service account client ID for headless AI Seats authentication. Must be used with JUNIE_SERVICE_ACCOUNT_SECRET .
+ JUNIE_SERVICE_ACCOUNT_SECRET
+ --service-account-secret
+ JetBrains Console service account client secret. Must be used with JUNIE_SERVICE_ACCOUNT_ID .
+ JUNIE_WORKSPACE_ID
+ --workspace-id
+ Optional JetBrains Cloud workspace ID for service account authentication. Defaults to the service account's default workspace when omitted.
+ Provider API keys
+ Use these variables to authenticate directly with a specific LLM provider (BYOK). Only the key for the provider of your selected model is required.
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_ANTHROPIC_API_KEY
+ --anthropic-api-key
+ API key for Anthropic (Claude models).
+ JUNIE_OPENAI_API_KEY
+ --openai-api-key
+ API key for OpenAI (GPT models).
+ JUNIE_GOOGLE_API_KEY
+ --google-api-key
+ API key for Google AI (Gemini models).
+ JUNIE_GROK_API_KEY
+ --grok-api-key
+ API key for xAI (Grok models).
+ JUNIE_META_API_KEY
+ --meta-api-key
+ API key for Meta Model API (Muse Spark models).
+ JUNIE_OPENROUTER_API_KEY
+ --openrouter-api-key
+ API key for OpenRouter .
+ JUNIE_LITELLM_URL
+ --litellm-url
+ Base URL of your LiteLLM proxy (e.g. http://localhost:4000 ).
+ JUNIE_LITELLM_API_KEY
+ --litellm-api-key
+ API key for your LiteLLM proxy (optional for self-hosted proxies).
+ Project and task
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_TASK
+ --task
+ Task description in plain English. Alternative to passing the task as a positional argument.
+ JUNIE_PROMPT
+ --prompt
+ Initial prompt for interactive mode. The TUI opens and the prompt is auto-submitted after onboarding. Unlike JUNIE_TASK , the session stays interactive after the prompt completes.
+ JUNIE_SYSTEM_PROMPT
+ --system-prompt
+ Process-local user guidelines added to the top-level issue agent (and to a custom agent launched with --agent ) alongside guidelines loaded from files such as AGENTS.md . --system-prompt takes priority when both forms are set. An ACP session prompt is appended after this value on a new line. The value is not persisted or passed to chat agents or subagents.
+ JUNIE_PROJECT
+ -p, --project
+ Path to the project directory. Defaults to the current working directory.
+ JUNIE_TRUST_PROJECT
+ --trust-project
+ Set to true to trust the project directory and load its .junie configuration for the current process without writing persistent trust markers. Ignored for the user home directory.
+ JUNIE_SESSION_ID
+ --session-id
+ Session ID or junie://sessions/&lt;id&gt; link of a previous session to resume or follow up on.
+ JUNIE_DISABLE_PLAN_MODE
+ --disable-plan-mode
+ Set to true to disable Plan Mode for this run. Cannot be combined with --plan .
+ JUNIE_GOAL_MODE
+ --goal
+ Set to true to run in orchestrated step-by-step Goal mode.
+ Model selection
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_MODEL
+ --model
+ LLM model to use. If not specified, Junie uses the Default model.
+ JUNIE_LLM_PROVIDER
+ --provider
+ BYOK provider to use. Possible values: openai , anthropic , google , xai , meta , openrouter , copilot , litellm . If not set, the Junie or Custom model provider is used.
+ JUNIE_EFFORT
+ --effort
+ Reasoning effort level for models that support it. Requires JUNIE_MODEL , --model , JUNIE_AGENT , or --agent . For the possible values, see Model selection .
+ For more details, see Model selection .
+ Custom model discovery
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_MODEL_DEFAULT_LOCATIONS
+ --model-default-locations
+ Enable or disable default custom model locations (per-user and per-project). Defaults to true .
+ JUNIE_MODEL_LOCATIONS
+ --model-location
+ Additional paths where Junie should search for custom model profiles. Can be specified multiple times.
+ For more details, see Custom LLM models .
+ Configuration files
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_CONFIG_LOCATION
+ --config-location
+ Additional config.json file paths. Can be specified multiple times.
+ JUNIE_CONFIG_DEFAULT_LOCATIONS
+ --config-default-locations
+ Enable or disable loading configuration from the default user and project locations. Defaults to true .
+ JUNIE_HOME
+ -
+ Home directory for Junie CLI. Overrides the default ~/.junie .
+ JUNIE_DATA
+ -
+ Directory where the managed launcher stores installed versions and update archives. Defaults to ~/.local/share/junie .
+ JUNIE_PROXY_CONFIG
+ -
+ Inline JSON configuration string matching the config.json schema. Applied on top of file-based config.json layers.
+ For more details, see Junie CLI configuration files .
+ Guidelines and customization
+ Guidelines file
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_GUIDELINES_FILENAME
+ --guidelines-filename
+ Name or path of a custom guidelines file to use instead of the default. The file should be placed in .junie/ at the project root.
+ JUNIE_IDE_GUIDELINES
+ --ide-guidelines
+ Path to a file whose content is prepended to the existing guidelines.
+ When Junie starts a task, it looks for guidelines in the following order and uses the first match:
+ Custom file. If JUNIE_GUIDELINES_FILENAME is set and the file exists, Junie uses that file exclusively (e.g., .junie/my_guidelines_ci.md ).
+ .junie/AGENTS.md . If this file exists, it is used exclusively; no other guidelines files are combined with it.
+ Combined default guidelines. Otherwise, Junie concatenates the following, in order, whenever they exist:
+ AGENTS.md . The guidelines file in the project root.
+ .junie/playbook.md . The project playbook.
+ .junie/rules/*.md . All Markdown files in the rules directory.
+ .junie/guidelines.md . Legacy guidelines file, used only when none of the above exist (still supported).
+ To combine several sources, keep shared instructions in the project root AGENTS.md and domain-specific rules as separate files in .junie/rules/ (and, optionally, .junie/playbook.md ). Note that .junie/AGENTS.md takes precedence and is used on its own.
+ For more information on guidelines, see Guidelines and memory .
+ MCP servers
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_MCP_DEFAULT_LOCATIONS
+ --mcp-default-locations
+ Enable or disable default MCP server locations (per-user and per-project). Defaults to true .
+ JUNIE_MCP_LOCATIONS
+ --mcp-location
+ Additional paths to MCP configuration folders. Can be specified multiple times.
+ For more information on configuring MCP servers, see MCP configuration .
+ Agent skills
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_SKILL_DEFAULT_LOCATIONS
+ --skill-default-locations
+ Enable or disable default skill locations (per-user and per-project). Defaults to true .
+ JUNIE_SKILL_LOCATIONS
+ --skill-location
+ Additional paths where Junie should search for agent skills. Can be specified multiple times.
+ For more information on skills, see Agent skills .
+ Custom slash commands
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_COMMAND_DEFAULT_LOCATIONS
+ --command-default-location
+ Enable or disable default custom slash command locations (per-user and per-project). Defaults to true .
+ JUNIE_COMMAND_LOCATIONS
+ --command-location
+ Additional paths where Junie should search for custom slash commands. Can be specified multiple times.
+ For more information on custom slash commands, see Custom slash commands .
+ Custom agents
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_AGENT
+ --agent
+ Name of a custom agent to run as the session's main agent.
+ JUNIE_AGENT_DEFAULT_LOCATIONS
+ --agent-default-location
+ Enable or disable default custom agent locations (per-user and per-project). Defaults to true .
+ JUNIE_AGENT_LOCATIONS
+ --agent-location
+ Additional paths where Junie should search for custom agents. Can be specified multiple times.
+ Extensions
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_EXTENSIONS_DEFAULT_LOCATION
+ --extensions-default-location
+ Override the default extensions directory (default: ~/.junie/extensions ).
+ Remote ship
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_SHIP_REVIEWER_TOKEN
+ —
+ Optional GitHub or GitLab token for the reviewer role in remote ship.
+ JUNIE_SHIP_FIXER_TOKEN
+ —
+ Optional GitHub or GitLab token for the fixer role in remote ship.
+ If only one variable is set, Junie CLI uses its token for both roles. If neither is set, it uses the existing gh or glab authentication. GitHub App installation tokens are supported; Junie CLI resolves the app's bot identity through GitHub's API. These tokens are passed only to Junie CLI's own gh , glab and git calls, never to shells the agents run. For more details, see Ship .
+ Input, output, and runtime
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_INPUT_FORMAT
+ --input-format
+ Input format for piped input ( text or json ).
+ JUNIE_OUTPUT_FORMAT
+ --output-format
+ Output format for non-interactive mode ( text , json , or json-stream ).
+ JUNIE_JSON_OUTPUT_FILE
+ --json-output-file
+ File path where JSON output is written instead of stdout.
+ JUNIE_SKIP_UPDATE_CHECK
+ --skip-update-check
+ Set to true to skip the automatic startup update check.
+ JUNIE_SRT_PATH
+ -
+ Absolute path to a custom srt binary for sandbox mode ( EAP ), overriding the bundled runtime and PATH .
+ Usage statistics
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_SHARE_ANONYMOUS_STATISTICS
+ --share-anonymous-statistics
+ Override sharing anonymous usage statistics for this run. Accepts true or false .
+ Logging
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_LOG_PROMPT_USAGE
+ --log-prompt-usage
+ When enabled, append each prompt's text (up to 100 lines), token count, and cost to a prompt usage log under <Junie Home>/logs . Disabled by default. Supported in headless runs, including release builds. Interactive and ACP logging requires a local development build and excludes replayed completions.
+ See also
+ CLI reference for the full list of command-line flags
+ Headless mode for running Junie in CI/CD environments
+ Junie on GitHub for GitHub Actions integration
+ Junie on GitLab for GitLab CI/CD integration
+ 15 December 2026
+ CLI reference Model selection

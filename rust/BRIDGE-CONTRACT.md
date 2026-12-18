@@ -76,6 +76,18 @@ strings land in logs, history and crash reports.
   continues on the next account. It never silently fails: an overload on one
   account routes immediately to the next available account, and every such
   switch is logged.
+- **A rate limit is a gate, and a throttled request is queued, not failed.** When
+  every account answers a pair-scoped 429 that time clears, the request is held
+  for the earliest gate — the provider's own `Retry-After` when it states one,
+  `bridge.throttle_gate` otherwise (the operator's measurement: the gate opens
+  in under five seconds) — and re-offered when it lifts. The hold is bounded
+  three ways: `bridge.limit_queue` (the deadline), `bridge.limit_queue_capacity`
+  (how many requests may wait at once; past it the rotation path answers at
+  once, exactly as before) and `bridge.limit_queue_retries` (the re-offer bound,
+  so a provider that keeps refusing cannot make the bridge burn unbounded
+  calls). A gate longer than the deadline is never waited: its answer relays
+  with the provider's own hint. **A hard block never queues** — a condition only
+  the operator clears is not something a five-second wait fixes.
 - Requests spread **evenly across the accounts of the same provider family**
   (all accounts of provider `nvidia1..nvidia5` share the load for that family).
   The bridge never routes a model to a different provider family to dodge a

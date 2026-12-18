@@ -909,125 +909,17 @@ pub fn condition_action(condition: CodyCondition, settings_path: &str) -> String
 
 /// A settings document as Cody can read it.
 ///
-/// The host editor's settings file is JSONC, and the tolerant parse this module
-/// performs is the one `classify::json_document` does not: it strips comments
-/// and trailing commas first, because `serde_json::from_slice` rejects both and
-/// a settings file with a comment in it would otherwise read as corruption.
+/// Cody's settings file is JSONC, so it reads through the port's one tolerant
+/// reader — [`crate::recovery::jsonc_document`] — which strips comments and
+/// trailing commas exactly as every other JSONC reader in the tree does, and is
+/// correct about the shapes a naive stripper breaks (`//` inside a URL,
+/// `/* */` inside a string, an escaped quote, a trailing comma before a closer).
 ///
 /// An empty or comment-only document answers `None` rather than an empty object:
 /// an empty `settings.json` is the editor's own "nothing configured yet" state,
 /// and reporting a finding against it would be noise.
 pub fn cody_document(text: &str) -> Option<serde_json::Value> {
-    let stripped = drop_trailing_commas(&strip_jsonc(text));
-    if stripped.trim().is_empty() {
-        return None;
-    }
-    serde_json::from_str(&stripped).ok()
-}
-
-/// JSONC comments removed, strings left exactly as they are.
-///
-/// Hand-rolled because the port is std-plus-serde only, and because the shapes
-/// that must survive are the ones a naive stripper breaks: `//` inside a string
-/// (every URL in the file), `/*` inside a string, an escaped quote inside a
-/// string, and a comment that itself contains a brace or a quote. A `/*` with no
-/// terminator swallows the rest of the file, which is what the editor's own
-/// reader does — an unterminated comment is a syntax error there, and inventing
-/// a terminator here would produce a document the operator never wrote.
-pub fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut characters = text.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(character) = characters.next() {
-        if in_string {
-            out.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match character {
-            '"' => {
-                in_string = true;
-                out.push(character);
-            }
-            '/' => match characters.peek() {
-                Some('/') => {
-                    for next in characters.by_ref() {
-                        if next == '\n' {
-                            out.push('\n');
-                            break;
-                        }
-                    }
-                }
-                Some('*') => {
-                    characters.next();
-                    while let Some(next) = characters.next() {
-                        if next == '*' && characters.peek() == Some(&'/') {
-                            characters.next();
-                            break;
-                        }
-                    }
-                    out.push(' ');
-                }
-                _ => out.push(character),
-            },
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Trailing commas removed, outside strings only.
-///
-/// A comma is dropped when the next non-whitespace character closes a container
-/// or the document ends. Comments are already gone by the time this runs, so a
-/// comma that was followed by a comment then a brace is still recognised.
-fn drop_trailing_commas(text: &str) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut index = 0usize;
-    while index < characters.len() {
-        let character = characters[index];
-        if in_string {
-            out.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            index += 1;
-            continue;
-        }
-        if character == '"' {
-            in_string = true;
-            out.push(character);
-            index += 1;
-            continue;
-        }
-        if character == ',' {
-            let mut ahead = index + 1;
-            while ahead < characters.len() && characters[ahead].is_whitespace() {
-                ahead += 1;
-            }
-            if ahead >= characters.len() || characters[ahead] == '}' || characters[ahead] == ']' {
-                index += 1;
-                continue;
-            }
-        }
-        out.push(character);
-        index += 1;
-    }
-    out
+    crate::recovery::jsonc_document(text.as_bytes())
 }
 
 /// Whether the braces close, which is the truncated-file case a parse alone on a
@@ -1112,7 +1004,20 @@ pub fn conditions_in_settings(text: &str, settings_path: &str) -> Vec<CodyFindin
         // An empty settings file is the editor's own "nothing configured yet".
         return Vec::new();
     }
-    let stripped = drop_trailing_commas(&strip_jsonc(text));
+    // The shared tolerant reader strips comments and trailing commas the same
+    // way every JSONC reader in the tree does. Its one refusal, `None`, is an
+    // unterminated block comment — the syntax error every JSONC parser rejects
+    // too, so it is reported as an unreadable document rather than silently
+    // completed into something the operator never wrote.
+    let Some(stripped) = crate::recovery::strip_jsonc_text(text) else {
+        return vec![CodyFinding::new(
+            CodyCondition::SettingsNotParseable,
+            format!(
+                "the host editor's settings file ({settings_path}) is not a JSONC document the extension can read, so every `cody.*` key in it is inert"
+            ),
+            settings_path,
+        )];
+    };
     if stripped.trim().is_empty() {
         // Comments only: still nothing configured.
         return Vec::new();

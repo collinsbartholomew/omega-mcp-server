@@ -80,6 +80,13 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         provider_timeout: crate::duration::Duration(15 * 60 * 1_000_000_000),
         full_rerun_interval: crate::duration::Duration(24 * 60 * 60 * 1_000_000_000),
         models_timeout: crate::duration::Duration(60 * 1_000_000_000),
+        // One modality probe (image/audio/video) gets its own deadline:
+        // media models answer slowly, and a hung endpoint must not hold a
+        // provider slot for the whole cycle. Go reaches 5m through its
+        // environment overlay default; the port carries it here, where the
+        // file default lives, so a settings-file-only install gets the same
+        // bound.
+        media_probe_timeout: crate::duration::Duration(5 * 60 * 1_000_000_000),
         concurrency: 3,
         max_probe_concurrency: 6,
         healthy_recheck_interval: crate::duration::Duration(60 * 60 * 1_000_000_000),
@@ -215,6 +222,18 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         call_timeout: crate::duration::Duration(5 * 60 * 1_000_000_000),
         warmup_budget: crate::duration::Duration(30 * 1_000_000_000),
         overload_bench: crate::duration::Duration(30 * 1_000_000_000),
+        // The rate-limit queue: the operator's measurement is that the
+        // provider's rate-limit gate "opens in less that 5s", so five
+        // seconds is the gate a stated-hint-less throttle stands down for,
+        // fifteen seconds the deadline a request may be held for, sixty-four
+        // the number of requests that may wait at once (comfortably above
+        // the operator's 40 concurrent agents, and a hard bound past which
+        // the queue degrades to the rotation path), and two the re-offers
+        // one request may spend.
+        throttle_gate: crate::duration::Duration(5 * 1_000_000_000),
+        limit_queue: crate::duration::Duration(15 * 1_000_000_000),
+        limit_queue_capacity: 64,
+        limit_queue_retries: 2,
         accept_poll: crate::duration::Duration(1_000_000_000),
         max_connections: 512,
         read_timeout: crate::duration::Duration(60 * 1_000_000_000),
@@ -264,6 +283,12 @@ struct Seed {
     /// How the credential travels; see `Family::auth`.
     auth: &'static str,
     api_key_header: &'static str,
+    /// The extra headers the family's upstream needs on every request, in
+    /// the order the research recorded them; empty for every family the
+    /// research names none. AgentRouter's WAF is the one case that needs
+    /// any: its `/v1/models` only answers to the Claude Code wire-image
+    /// headers. See `Family::extra_headers`.
+    extra_headers: &'static [(&'static str, &'static str)],
     /// Where the family's health answer is not a health answer; see
     /// `Family::health_caveat`.
     health_caveat: &'static str,
@@ -300,6 +325,7 @@ const SEED_BLANK: Seed = Seed {
     tier_url: "",
     auth: "",
     api_key_header: "",
+    extra_headers: &[],
     health_caveat: "",
     live: true,
     primary: "",
@@ -313,12 +339,18 @@ const SEED_BLANK: Seed = Seed {
     free_models_field: false,
 };
 
-/// The researched provider inventory: 100 families.
+/// The researched provider inventory: 100 families, plus one.
 ///
 /// The four families the port shipped before the inventory existed (NVIDIA,
 /// TOKENHARBOR, HMS, COARENA) keep their position and their exact values, so
 /// no existing deployment's entry moves or changes meaning. The other 96
 /// follow in `rust/configs/providers.100.md` row order.
+///
+/// AGENTROUTER is the 101st: the fifth family the Go daemon shipped
+/// (`omega/internal/settings/defaults.go`), which the port's inventory
+/// extension dropped. It is restored here with its live-verified evidence
+/// (2026-12-17) rather than left to a settings file, so a fresh install
+/// discovers the operator's `AGENTROUTER_AGENT_*` accounts like Go did.
 ///
 /// `live: false` marks the nine families the research proves cannot serve a
 /// request or never established a base URL: GITHUBMODELS (retired 30 July
@@ -423,6 +455,38 @@ const PROVIDER_SEEDS: &[Seed] = &[
         free_marker: FREE_MARKER_DEFAULT,
         live: false,
         health_caveat: "A 503 from this family is maintenance mode, not overload: the 2026-12-13 probe answered {\"error\":\"maintenance_mode\"} on the inference route, so a bench that reads 5xx as transient would wait out a closed service. Evidence: rust/docs/providers/COARENA/, rust/configs/providers.100.md (COARENA row).",
+        ..SEED_BLANK
+    },
+    Seed {
+        // AgentRouter: the fifth family the Go daemon shipped
+        // (`omega/internal/settings/defaults.go`). The port kept the four
+        // families it was told to keep and dropped this one, so after the
+        // binary swap no `AGENTROUTER_AGENT_*` account was ever discovered
+        // and the operator's keys sat unused — "agentrouter is not working
+        // at all". Verified live 2026-12-17 with the operator's own key:
+        // GET https://agentrouter.org/v1/models answers 200 to the bare
+        // `x-api-key` credential under the Claude Code wire-image headers
+        // (the WAF in front of the upstream refuses a bearer token there),
+        // and the one model the default group serves, deepseek-v4.1-flash,
+        // completes on /v1/chat/completions under both auth shapes. The
+        // catalog carries no per-model `endpoint` field, so unlike
+        // 100milionseek's /v1/systemone there is no off-chat route to
+        // honour — the standard chat surface is the whole surface.
+        prefix: "AGENTROUTER",
+        display_name: "AgentRouter",
+        key_prefix: "sk-",
+        base_url: "https://agentrouter.org/v1",
+        wire_api: "chat",
+        auth: "header",
+        api_key_header: "x-api-key",
+        extra_headers: &[
+            ("User-Agent", "claude-cli/2.1.258 (external, sdk-cli)"),
+            ("anthropic-version", "2023-06-01"),
+            (
+                "anthropic-beta",
+                "max-tokens-2024-04-09,computer-use-2024-10-22,prompt-caching-2024-07-31",
+            ),
+        ],
         ..SEED_BLANK
     },
     // ---------------------------------------------------------------- the inventory
@@ -1311,6 +1375,11 @@ fn default_families() -> Vec<Family> {
             models: seed.models.to_string(),
             free_models_field: seed.free_models_field,
             api_key_header: seed.api_key_header.to_string(),
+            extra_headers: seed
+                .extra_headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
             auth: seed.auth.to_string(),
             health_caveat: seed.health_caveat.to_string(),
             ..Default::default()
@@ -2316,14 +2385,15 @@ mod inventory {
 
     /// Rule 44: "all available providers are populated into every software's
     /// config." The inventory is 100 families
-    /// (`rust/configs/providers.100.md`, "Row count: 100"), so 100 ship.
+    /// (`rust/configs/providers.100.md`, "Row count: 100") plus AGENTROUTER,
+    /// the Go-shipped family the port dropped and restored, so 101 ship.
     #[test]
     fn every_researched_family_ships() {
         let shipped = families();
         assert_eq!(
             shipped.len(),
-            100,
-            "the inventory is 100 families; shipping {} leaves researched providers unshipped",
+            101,
+            "the inventory is 100 families plus AGENTROUTER; shipping {} leaves researched providers unshipped",
             shipped.len()
         );
         // The four pre-existing families are a subset, not a replacement.
@@ -2375,7 +2445,7 @@ mod inventory {
                 "duplicate family prefix {prefix}: two families would read the same {prefix}_AGENT_<n> environment variables"
             );
         }
-        assert_eq!(seen.len(), 100);
+        assert_eq!(seen.len(), 101);
     }
 
     /// A family's prefix must also be a legal environment stem:
@@ -2667,7 +2737,7 @@ mod inventory {
     }
 
     /// Rule 1 (and the loader's own contract): the shipped defaults must
-    /// validate. 100 families means 100 base URLs, tier URLs and prefixes
+    /// validate. 101 families means 101 base URLs, tier URLs and prefixes
     /// through `Settings::validate`, and a family that fails there makes the
     /// whole settings file unloadable.
     #[test]

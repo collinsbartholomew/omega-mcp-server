@@ -370,6 +370,15 @@ pub fn normalize(settings: &mut Settings) {
     clamp_interval(&mut settings.bridge.warmup_budget, 1_000_000_000);
     clamp_interval(&mut settings.bridge.overload_bench, 1_000_000_000);
     clamp_interval(&mut settings.bridge.models_timeout, 1_000_000_000);
+    // The rate-limit queue: the gate and the deadline are held at one second
+    // (a zero gate re-offers before the provider's window opens, a zero
+    // deadline turns the queue into a relay). The capacity and the retries
+    // are held at ZERO because zero is a setting there — no queue, no
+    // re-offers, exactly today's rotation path — and not a broken value.
+    clamp_interval(&mut settings.bridge.throttle_gate, 1_000_000_000);
+    clamp_interval(&mut settings.bridge.limit_queue, 1_000_000_000);
+    clamp_range(&mut settings.bridge.limit_queue_capacity, 0, i64::MAX);
+    clamp_range(&mut settings.bridge.limit_queue_retries, 0, i64::MAX);
     clamp_interval(&mut settings.bridge.read_timeout, 1_000_000_000);
     clamp_interval(&mut settings.bridge.write_timeout, 1_000_000_000);
     // A roster entry forgotten the moment it is written would be re-served
@@ -992,6 +1001,8 @@ mod tests {
             &dir,
             r#"{"bridge":{"enabled":true,"auth_token":"bridge-tok",
               "call_timeout":"90s","warmup_budget":"45s","overload_bench":"15s",
+              "throttle_gate":"6s","limit_queue":"20s","limit_queue_capacity":32,
+              "limit_queue_retries":3,
               "accept_poll":"250ms","max_connections":64,
               "read_timeout":"20s","write_timeout":"25s",
               "roster_ttl":"2h","models_timeout":"15s"}}"#,
@@ -1001,6 +1012,12 @@ mod tests {
         assert_eq!(loaded.bridge.call_timeout, Duration(90 * second));
         assert_eq!(loaded.bridge.warmup_budget, Duration(45 * second));
         assert_eq!(loaded.bridge.overload_bench, Duration(15 * second));
+        // The rate-limit queue's four knobs load and show under their own
+        // names, the way the nine do.
+        assert_eq!(loaded.bridge.throttle_gate, Duration(6 * second));
+        assert_eq!(loaded.bridge.limit_queue, Duration(20 * second));
+        assert_eq!(loaded.bridge.limit_queue_capacity, 32);
+        assert_eq!(loaded.bridge.limit_queue_retries, 3);
         assert_eq!(loaded.bridge.accept_poll, Duration(250_000_000));
         assert_eq!(loaded.bridge.max_connections, 64);
         assert_eq!(loaded.bridge.read_timeout, Duration(20 * second));
@@ -1016,6 +1033,10 @@ mod tests {
             "\"call_timeout\": \"1m30s\"",
             "\"warmup_budget\": \"45s\"",
             "\"overload_bench\": \"15s\"",
+            "\"throttle_gate\": \"6s\"",
+            "\"limit_queue\": \"20s\"",
+            "\"limit_queue_capacity\": 32",
+            "\"limit_queue_retries\": 3",
             "\"accept_poll\": \"250ms\"",
             "\"max_connections\": 64",
             "\"read_timeout\": \"20s\"",
@@ -1071,6 +1092,7 @@ mod tests {
         let loaded = load_with_file(
             &dir,
             r#"{"bridge":{"call_timeout":0,"warmup_budget":"-5s","overload_bench":"0s",
+              "throttle_gate":"0s","limit_queue":"0s",
               "models_timeout":0,"read_timeout":0,"write_timeout":0,
               "roster_ttl":"1s","accept_poll":"1ms","max_connections":0}}"#,
         )
@@ -1079,6 +1101,13 @@ mod tests {
         assert_eq!(loaded.bridge.call_timeout, Duration(second));
         assert_eq!(loaded.bridge.warmup_budget, Duration(second));
         assert_eq!(loaded.bridge.overload_bench, Duration(second));
+        // The gate and the deadline clamp at one second; the capacity and
+        // the retries hold ZERO, because zero is a setting there (no queue,
+        // no re-offers) and not a broken value.
+        assert_eq!(loaded.bridge.throttle_gate, Duration(second));
+        assert_eq!(loaded.bridge.limit_queue, Duration(second));
+        assert_eq!(loaded.bridge.limit_queue_capacity, 0);
+        assert_eq!(loaded.bridge.limit_queue_retries, 0);
         assert_eq!(loaded.bridge.models_timeout, Duration(second));
         assert_eq!(loaded.bridge.read_timeout, Duration(second));
         assert_eq!(loaded.bridge.write_timeout, Duration(second));

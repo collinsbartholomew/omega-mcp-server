@@ -42,6 +42,38 @@ pub struct BridgeTunables {
     /// ruling that a longer pause only takes keys out of rotation that were
     /// never the problem.
     pub overload_bench: Duration,
+    /// How long a (account, model) pair stands down after a rate-limit
+    /// THROTTLE that carries no `Retry-After`: the provider's rate-limit gate
+    /// "opens in less than 5s" (the operator's measurement), which is also
+    /// how long the rate-limit queue holds the request before offering the
+    /// pair again. A provider that states its own wait has that honoured at
+    /// face value instead (see
+    /// [`upstream::throttle_gate`](crate::upstream::throttle_gate)).
+    ///
+    /// This is NOT the cooldown and must not be confused with it: the
+    /// cooldown is a quota window's bench, and a 30-second stand-down on a
+    /// sub-five-second gate is the six-fold over-bench the operator measured
+    /// in the live logs (585 pair-benches on one model in six minutes, every
+    /// one of them a request that failed for a condition that had cleared).
+    pub throttle_gate: Duration,
+    /// The rate-limit queue's deadline: the most one request may be HELD
+    /// waiting for a throttled pair's gate to open before it takes the
+    /// rotation path the bridge always took (relay the limit, or the bridge's
+    /// own envelope). The queue is an attempt to serve the request, never a
+    /// requirement to hold it, so the deadline is what keeps a provider whose
+    /// gate does not open from parking the operator's agents.
+    pub limit_queue: Duration,
+    /// How many requests may be waiting in the rate-limit queue at once,
+    /// process-wide. The queue is bounded because an unbounded one under the
+    /// operator's 40 concurrent agents is how a bridge dies: past this count a
+    /// request is not queued at all — it takes the rotation path immediately,
+    /// which is exactly today's behaviour. `0` turns the queue off.
+    pub limit_queue_capacity: usize,
+    /// How many times one request may be re-offered to a pair after a
+    /// throttle, on top of the first attempt. This is the queue's other
+    /// bound: a provider that answers 429 on every re-offer cannot make the
+    /// bridge spend unbounded provider calls on one request (rule 16).
+    pub limit_queue_retries: usize,
     /// How long an accept call waits for a connection before returning so the
     /// loop can re-check the stop flag.
     pub accept_poll: Duration,
@@ -68,6 +100,17 @@ impl BridgeTunables {
             call_timeout: Duration::from_secs(300),
             warmup_budget: Duration::from_secs(30),
             overload_bench: Duration::from_secs(30),
+            // The operator's measurement: the provider's rate-limit gate opens
+            // in under five seconds, so five seconds is the default gate and
+            // fifteen the default queue deadline — enough for one gate plus a
+            // re-offer and a second gate, with the retries bound below.
+            throttle_gate: Duration::from_secs(5),
+            limit_queue: Duration::from_secs(15),
+            // Comfortably above the operator's 40 concurrent agents, and a
+            // hard bound past which the queue degrades to the rotation path
+            // instead of growing.
+            limit_queue_capacity: 64,
+            limit_queue_retries: 2,
             accept_poll: Duration::from_secs(1),
             max_connections: 512,
             read_timeout: Duration::from_secs(60),
@@ -97,6 +140,18 @@ pub struct Config {
     /// its models: 30s, the operator's ruling that a longer pause costs more
     /// throughput than it saves.
     pub cooldown: Duration,
+    /// Which models the catalog serves: "all" (the default, every
+    /// tier-eligible model), "free_only" (a paid model is served by no
+    /// account while a free one is), or "inherit" (the daemon resolves it
+    /// against `providers.models` before it reaches this struct).
+    ///
+    /// This closes the NAMED GAP that sat at the catalog fold: the daemon's
+    /// view of `providers.models` was resolved and then dropped at the bridge
+    /// boundary, so an operator who set `free_only` was served a paid catalog
+    /// anyway — the same class of defect as a fact that is parsed and never
+    /// acted on. It is data (rules 38/39): the operator's file decides, and the
+    /// default preserves what every existing deployment already serves.
+    pub models_policy: String,
     /// Runtime-tunable parameters for the bridge.
     pub tunables: BridgeTunables,
 }
@@ -111,6 +166,7 @@ impl Default for Config {
             state_dir: String::new(),
             accounts: Vec::new(),
             cooldown: Duration::from_secs(30),
+            models_policy: "all".to_string(),
             tunables: BridgeTunables::default(),
         }
     }
@@ -291,6 +347,48 @@ pub(crate) enum ForwardError {
     Caller(String),
     /// The family has no account able to serve the model right now.
     Unavailable(String),
+}
+
+/// What one walk of the family's accounts established.
+///
+/// The walk used to answer the request itself; the rate-limit queue made it
+/// an attempt that may be repeated, so its outcome is now a value. The
+/// vocabulary is the walk's own: it served the request, it met a hard block,
+/// or it ended on limits — and in the limits case it also says WHICH pairs
+/// are merely throttled and when their gate opens, which is what the queue
+/// waits for.
+#[derive(Debug)]
+pub(crate) enum WalkOutcome {
+    /// An account produced the answer: a completion, a caller-shaped answer
+    /// relayed untouched, a truncated answer, or a degraded 200. The account
+    /// id is empty when no account earned a success for the answer, exactly
+    /// as [`Server::forward_chat`]'s contract has always spelled it.
+    Served(String, UpstreamResponse),
+    /// A hard block ended the walk. The block's record was already written
+    /// and its bench applied; the operator must act outside the tool, and no
+    /// queue may hold this request — a condition only the operator clears is
+    /// never something a five-second wait fixes.
+    Blocked { account: String, verdict: Verdict },
+    /// The walk ended on limits: pair-scoped throttles to relay, possibly an
+    /// account-wide limit, possibly a payload cap.
+    Limited {
+        /// The freshest pair-scoped limit's own answer, to relay if no queued
+        /// retry serves the request (rule 17: the provider's bytes are the
+        /// truth).
+        last: Option<UpstreamResponse>,
+        /// Every account answered an account-wide limit that time clears.
+        limited: bool,
+        /// The machine reason of that account-wide limit, so the bridge's own
+        /// 429 names the condition.
+        limited_reason: String,
+        /// The cap this payload broke on every account that would have
+        /// carried it.
+        cap_reason: Option<String>,
+        /// The pairs throttled this walk, each mapped to the unix instant its
+        /// gate opens (the bench the walk wrote). A 429 at pair scope that
+        /// time clears is the one shape the queue may hold a request for.
+        queueable: BTreeMap<String, u64>,
+    },
 }
 
 /// The chat-completions usage object, in both the buffered answer and the
@@ -604,6 +702,12 @@ pub struct Server {
     /// Connections currently being handled, so the accept loop can hold the
     /// count under [`BridgeTunables::max_connections`].
     in_flight: Arc<AtomicUsize>,
+    /// Requests currently held in the rate-limit queue, waiting for a
+    /// throttled pair's gate to open. The count is the bound
+    /// [`BridgeTunables::limit_queue_capacity`] enforces: past it a request is
+    /// never queued, so an unbounded wait population cannot form under a
+    /// concurrent burst.
+    queue_depth: Arc<AtomicUsize>,
     /// Held while the rotation picks an account. The claim on the chosen
     /// account's usage counter must land before the next request's sort, or two
     /// requests that arrive together read the same counts, sort identically and
@@ -648,6 +752,54 @@ impl<'a> InFlightGuard<'a> {
 }
 
 impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One request's place in the rate-limit queue, held while it waits for a
+/// throttled pair's gate to open.
+///
+/// `admit` is the bound: a request is queued only while the process-wide
+/// waiter count is under [`BridgeTunables::limit_queue_capacity`]. Past the
+/// cap the request is not held at all — it takes the rotation path
+/// immediately, which is the behaviour the bridge always had, so the queue
+/// can only ever make an answer better, never hold a request that today
+/// would have been answered at once. The guard releases the slot however the
+/// wait ends (served, deadline passed, or a panic on the way), the same way
+/// [`InFlightGuard`] releases a connection slot.
+struct QueueSlot<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> QueueSlot<'a> {
+    fn admit(counter: &'a AtomicUsize, capacity: usize) -> Option<Self> {
+        // A zero capacity turns the queue off, which is a setting, not a
+        // special case: the `load` below reads 0 < 0 as false.
+        let mut waiting = counter.load(Ordering::SeqCst);
+        loop {
+            if waiting >= capacity {
+                return None;
+            }
+            // Compare-and-swap rather than fetch_add: two requests may read
+            // the last slot at once, and only one of them may take it. The
+            // weak form may fail spuriously, so the loop re-reads the current
+            // count and tries again — a request that could have queued is
+            // never refused for a race in the admission itself.
+            match counter.compare_exchange_weak(
+                waiting,
+                waiting + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(QueueSlot { counter }),
+                Err(current) => waiting = current,
+            }
+        }
+    }
+}
+
+impl Drop for QueueSlot<'_> {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
     }
@@ -760,6 +912,7 @@ impl Server {
             started: RwLock::new(None),
             stopped: AtomicBool::new(false),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            queue_depth: Arc::new(AtomicUsize::new(0)),
             rotation: Mutex::new(()),
             records: Arc::new(Mutex::new(Vec::new())),
             family_rules: RwLock::new(None),
@@ -1099,13 +1252,14 @@ impl Server {
             slots
         };
 
-        let now = SystemTime::now();
-        // models_policy is not a field of this port's Config (the cmd crates
-        // build it as a complete literal), so "all" is assumed: every
-        // tier-eligible model is served. The tier/exhaustion/limits gates from
-        // the persisted state still apply. NAMED GAP: wire Config.models_policy
-        // through when the cmd crates add it.
-        let models_policy = "all";
+        let now = SystemTime::new();
+        // The operator's model policy, carried on the Config rather than
+        // assumed: "all" serves every tier-eligible model, "free_only" serves
+        // the free ones, and the daemon resolves "inherit" against
+        // `providers.models` before it lands here (the studio's
+        // `bridge_models_policy` is exactly that resolved value). The
+        // tier/exhaustion/limits gates from the persisted state apply on top.
+        let models_policy = self.config.models_policy.as_str();
         let previous = read_guard(&self.inner);
         let previous_catalog = previous.catalog.clone();
         drop(previous);
@@ -1978,15 +2132,190 @@ impl Server {
         // refused by the provider ("Duplicate 'Content-Type' header found")
         // and every chat surface that routes through here would break.
         forwarded.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        // One walk of the family's accounts, REPEATED while the rate-limit
+        // queue holds the request. Everything a single walk decides lives in
+        // `forward_chat_attempt`; the three values that outlive one walk live
+        // here: the widest hint the client should back off from (it only
+        // grows), the clock the queue deadline runs on, and how many
+        // re-offers the queue has already spent.
+        let pending: Vec<Arc<AccountState>> = order;
+        // The served id every spelling of the model resolves to: the key the
+        // fall-through re-check reads and the one key every bench a walk
+        // writes is under (see [`Server::bench_key`]).
+        let served_model = self.bench_key(&call.model);
+        let mut widest = Duration::ZERO;
+        let queued_at = Instant::now();
+        let mut retries = 0usize;
+        // The freshest provider answer from an EARLIER walk, kept only so a
+        // retry walk that finds no eligible account still relays the limit
+        // the provider really answered instead of a bare bridge envelope.
+        let mut carry: Option<UpstreamResponse> = None;
+        loop {
+            let outcome = self.forward_chat_attempt(
+                call,
+                &body,
+                &forwarded,
+                family_rules,
+                &pending,
+                &served_model,
+                retries == 0,
+                &mut claims,
+                &mut widest,
+            );
+            match outcome {
+                WalkOutcome::Served(account, response) => {
+                    claims_keep(&mut claims);
+                    return Ok((account, response));
+                }
+                WalkOutcome::Blocked { account, verdict } => {
+                    claims_keep(&mut claims);
+                    return Err(ForwardError::Blocked {
+                        account,
+                        reason: verdict.reason.unwrap_or_default(),
+                        action: verdict.action,
+                        destination: verdict.destination,
+                    });
+                }
+                WalkOutcome::Limited {
+                    last,
+                    limited,
+                    limited_reason,
+                    cap_reason,
+                    queueable,
+                } => {
+                    // THE RATE-LIMIT QUEUE. The operator's requirement, in
+                    // his words: "i would rather it also have a queue system
+                    // so that if the current probe system gets to the 429, it
+                    // doesnt fail immediate cuz that gate opens in less that
+                    // 5s so it can be queued." A pair-scoped 429 that time
+                    // clears is the one shape held here: not a hard block
+                    // (the operator clears those, and they never reach this
+                    // outcome), not an account-wide quota window (the whole
+                    // key is limited, so another account serves it), and not
+                    // a gate longer than the deadline (the provider named a
+                    // window the bridge cannot shorten, so its answer relays
+                    // with its own hint rather than being re-offered into a
+                    // wall rule 16 says the bridge can predict).
+                    let tunables = &self.config.tunables;
+                    let budget_left = tunables.limit_queue.saturating_sub(queued_at.elapsed());
+                    // The earliest gate that still fits the deadline: a
+                    // request is held for the pair that recovers first, and
+                    // never past the budget it was given.
+                    let ready_at = queueable
+                        .values()
+                        .copied()
+                        .filter(|ready| ready.saturating_sub(now_secs()) <= budget_left.as_secs())
+                        .min();
+                    let can_queue = ready_at.is_some()
+                        && retries < tunables.limit_queue_retries
+                        && !budget_left.is_zero()
+                        && !self.stopped.load(Ordering::SeqCst);
+                    if can_queue
+                        && let Some(_slot) =
+                            QueueSlot::admit(&self.queue_depth, tunables.limit_queue_capacity)
+                    {
+                        // The slot is the capacity bound and nothing else: it
+                        // lives for the wait and is released before the
+                        // re-walk, so the bound counts held requests, not
+                        // rotated ones.
+                        carry = last.take();
+                        retries += 1;
+                        eprintln!(
+                            "bridge rotation: {} for {} queued for the rate-limit gate (attempt {} of {}, gate opens at {})",
+                            queueable.keys().cloned().collect::<Vec<_>>().join(", "),
+                            call.model,
+                            retries,
+                            tunables.limit_queue_retries,
+                            clock_time(ready_at.unwrap_or_default()),
+                        );
+                        self.wait_for_gate(ready_at.unwrap_or_default(), budget_left);
+                        if !self.stopped.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        // Stopping: fall through to the answer the provider
+                        // already gave, never a fresh rotation.
+                    }
+                    // The queue is exhausted, full, or out of deadline, and
+                    // the answer is the one the bridge always gave.
+                    if let Some(mut response) = last.or(carry) {
+                        // Every account this request reached answered, so
+                        // every claim it took stands for a request that
+                        // account really carried.
+                        claims_keep(&mut claims);
+                        // The widest Retry-After across the rotation: a
+                        // client that backs off should wait for the account
+                        // that recovers last.
+                        set_retry_after(&mut response.headers, widest);
+                        let body = relayable_body(response.status, take_body(response.body)).0;
+                        return Ok((
+                            String::new(),
+                            UpstreamResponse {
+                                status: response.status,
+                                headers: response.headers,
+                                body: UpstreamBody::Buffered(body),
+                            },
+                        ));
+                    }
+                    if limited {
+                        claims_keep(&mut claims);
+                        return Err(ForwardError::Limited {
+                            retry_after: widest,
+                            reason: limited_reason,
+                        });
+                    }
+                    if let Some(reason) = cap_reason {
+                        // No provider call was spent and nothing is benched:
+                        // the request is refused with the constraint it
+                        // violated named (rule 43), because an overflowed
+                        // payload can never succeed as it stands.
+                        return Err(ForwardError::Caller(reason));
+                    }
+                    // No provider ever answered — every account refused the
+                    // connection or its body was unreadable — so every claim
+                    // this request took is released on drop and no account
+                    // carries a request it never saw.
+                    return Err(ForwardError::Unavailable(unavailable_message(
+                        &call.model,
+                        self.ineligible_reasons(&call.family, &call.model),
+                    )));
+                }
+            }
+        }
+    }
+
+    /// One walk of the family's accounts for one attempt.
+    ///
+    /// The walk is [`Server::forward_chat`]'s whole rotation, extracted so
+    /// the rate-limit queue can repeat it: the first walk claims its first
+    /// account at selection time (`first_attempt`), and every later walk
+    /// claims every account it calls under the rotation lock, the same shape
+    /// the fall-through has always used. `claims` and `widest` cross walks:
+    /// a claim stands for a request an account really carried, and the widest
+    /// hint is the one the client should back off from.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chat_attempt(
+        &self,
+        call: &ChatCall,
+        body: &[u8],
+        forwarded: &[(String, String)],
+        family_rules: &[FamilyStatusRule],
+        pending: &[Arc<AccountState>],
+        served_model: &str,
+        first_attempt: bool,
+        claims: &mut Vec<UsageClaim>,
+        widest: &mut Duration,
+    ) -> WalkOutcome {
         let mut last: Option<UpstreamResponse> = None;
         let mut limited = false;
-        // The machine reason of the account-wide limit that ended the rotation,
+        // The machine reason of the account-wide limit that ended the walk,
         // so the bridge's own 429 names the condition instead of a bare span.
         let mut limited_reason = String::new();
-        // A hard block the rotation met. When it is set, the bridge owns the
-        // answer (see the scope arm): the operator's action and destination are
-        // named, and no bench→rotate→wall cycle is offered to a client that
-        // cannot clear it.
+        // A hard block the walk met. When it is set, the bridge owns the
+        // answer: the operator's action and destination are named, and no
+        // bench→rotate→wall cycle is offered to a client that cannot clear
+        // it. The queue never sees this outcome's request again — a block is
+        // the operator's to clear, so holding the request for a gate would be
+        // a lie about recoverability.
         let mut blocked: Option<Verdict> = None;
         // The account the block was written against, for the message that
         // names what stopped serving.
@@ -1994,30 +2323,30 @@ impl Server {
         // The cap this payload broke on the accounts that would have carried
         // it, when every one of them breaks it: a caller-shaped refusal, named.
         let mut cap_reason: Option<String> = None;
-        let mut widest = Duration::ZERO;
-        // The served id every spelling of the model resolves to: the key the
-        // fall-through re-check below reads, the one key every bench this
-        // rotation wrote is under (see [`Server::bench_key`]).
-        let served_model = self.bench_key(&call.model);
-        // Accounts this request has already asked: the fall-through re-check
+        // The pairs this walk throttled, each mapped to the unix instant its
+        // gate opens. Only a pair-scoped, time-cleared 429 lands here: the
+        // one shape the queue may hold a request for.
+        let mut queueable: BTreeMap<String, u64> = BTreeMap::new();
+        // Accounts this walk has already asked: the fall-through re-check
         // must not hand the request back to an account it already called.
         let mut called: Vec<String> = Vec::new();
         // The rotation walks the family's accounts. The first is the account
-        // the selection lock claimed; every fall-through re-checks the
-        // remaining accounts and claims one under that same lock, because
-        // `order` is a snapshot: a concurrent request can bench an account
-        // between the snapshot and the fall-through, and calling it anyway
-        // spends a provider call on an account the family just stood down.
-        // The claim taken here is the selection-time claim's fall-through
-        // shape: under the same mutex, so two requests that both fell through
-        // cannot walk to the same position and land on the one account — the
-        // claim-time defect the selection lock already closed, in the shape
-        // it was left in here.
-        let pending: Vec<Arc<AccountState>> = order;
+        // the selection lock claimed (on the first walk only); every
+        // fall-through re-checks the remaining accounts and claims one under
+        // that same lock, because `pending` is a snapshot: a concurrent
+        // request can bench an account between the snapshot and the
+        // fall-through, and calling it anyway spends a provider call on an
+        // account the family just stood down. The claim taken here is the
+        // selection-time claim's fall-through shape: under the same mutex, so
+        // two requests that both fell through cannot walk to the same
+        // position and land on the one account — the claim-time defect the
+        // selection lock already closed, in the shape it was left in here.
         let mut cursor = 0usize;
         while cursor < pending.len() {
-            let account = if cursor == 0 {
-                // Claimed at selection time, inside the sort's lock.
+            let account = if cursor == 0 && first_attempt {
+                // Claimed at selection time, inside the sort's lock. Only the
+                // first walk owns that claim: a queued retry's walk claims
+                // every account it calls under the rotation lock.
                 pending[0].clone()
             } else {
                 let picked = {
@@ -2071,7 +2400,7 @@ impl Server {
                 "{}/chat/completions",
                 account.account.base_url.trim_end_matches('/')
             );
-            let mut request_headers = credential_headers(&account.account, forwarded.clone());
+            let mut request_headers = credential_headers(&account.account, forwarded.to_vec());
             // The bridge owns the upstream request's wire format, so its own
             // Content-Type is written over the client's (already withheld
             // above): a duplicated Content-Type is refused by the provider.
@@ -2225,7 +2554,7 @@ impl Server {
                     clock_time(now_secs() + bench.as_secs()),
                 );
                 claims_keep(&mut claims);
-                return Ok((String::new(), response));
+                return WalkOutcome::Served(String::new(), response);
             }
             match scope {
                 upstream::LimitScope::None => {
@@ -2284,12 +2613,12 @@ impl Server {
                         });
                     }
                     claims_keep(&mut claims);
-                    return Ok((account.account.id.clone(), response));
+                    return WalkOutcome::Served(account.account.id.clone(), response);
                 }
                 scope => {
                     let after = response.retry_after();
-                    if after > widest {
-                        widest = after;
+                    if after > *widest {
+                        *widest = after;
                     }
                     // WHO CLEARS IT decides the bench and the answer, not the
                     // status.
@@ -2362,11 +2691,27 @@ impl Server {
                         // the bridge answers with its own envelope, naming the
                         // condition and carrying the provider's own hint.
                         Clearer::Time | Clearer::Caller => {
+                            // A pair-scoped, time-cleared 429 is a THROTTLE:
+                            // the operator's measurement is that the gate behind
+                            // it opens in under five seconds, so the pair stands
+                            // down for the GATE — the provider's own Retry-After
+                            // when it stated one, `throttle_gate` otherwise —
+                            // and the request is queued for it rather than
+                            // failed. A provider trouble status keeps its short
+                            // stand-down, and every other limit (a quota window,
+                            // an unroutable model, a locked model) keeps the
+                            // cooldown floor it always had: those are not gates
+                            // that open in seconds.
+                            let queueable_limit = scope == LimitScope::Model
+                                && verdict.clearer == Clearer::Time
+                                && response.status == 429;
                             let bench = if upstream::is_provider_trouble(response.status) {
                                 // The operator's stand-down for a busy queue, not a
                                 // module constant: the daemon's pause is what
                                 // Config::tunables::overload_bench says it is.
                                 upstream::short_stand_down(after, self.config.tunables.overload_bench)
+                            } else if queueable_limit {
+                                upstream::throttle_gate(after, self.config.tunables.throttle_gate)
                             } else {
                                 upstream::limit_stand_down(after, self.config.cooldown)
                             };
@@ -2374,7 +2719,19 @@ impl Server {
                             // account-wide limit still takes the account out of
                             // rotation while the request is answered elsewhere.
                             // What the scope changes is the ANSWER, not the bench.
-                            self.bench_scope(&account.account.id, &call.model, scope, bench);
+                            let benched_until = self.bench_scope(
+                                &account.account.id,
+                                &call.model,
+                                scope,
+                                bench,
+                            );
+                            if queueable_limit {
+                                // The gate instant the bench itself wrote: the
+                                // queue waits for the SAME second the pair is
+                                // benched through, so a re-offer never lands
+                                // one second before the bench lifts.
+                                queueable.insert(account.account.id.clone(), benched_until);
+                            }
                             if scope == LimitScope::Account {
                                 limited = true;
                                 limited_reason = verdict.reason.clone().unwrap_or_default();
@@ -2426,53 +2783,42 @@ impl Server {
             // A hard block outranks the relayed answer: the client is told what
             // the operator must do, with no Retry-After to wait out, and the
             // provider's own words stay in the record where the operator reads
-            // them. The relay branch below cannot swallow it, which is what
-            // made this envelope unreachable before.
+            // them. The queue never holds a blocked request — this outcome
+            // returns before the queue arm sees it — because a condition only
+            // the operator clears is never something a five-second wait fixes.
             claims_keep(&mut claims);
-            return Err(ForwardError::Blocked {
-                account: blocked_account.clone(),
-                reason: block.reason.unwrap_or_default(),
-                action: block.action,
-                destination: block.destination,
-            });
+            return WalkOutcome::Blocked {
+                account: blocked_account,
+                verdict: block,
+            };
         }
-        if let Some(mut response) = last {
-            // Every account this request reached answered, so every claim it
-            // took stands for a request that account really carried.
-            claims_keep(&mut claims);
-            // The widest Retry-After across the rotation: a client that backs
-            // off should wait for the account that recovers last.
-            set_retry_after(&mut response.headers, widest);
-            let body = relayable_body(response.status, take_body(response.body)).0;
-            return Ok((
-                String::new(),
-                UpstreamResponse {
-                    status: response.status,
-                    headers: response.headers,
-                    body: UpstreamBody::Buffered(body),
-                },
-            ));
+        WalkOutcome::Limited {
+            last,
+            limited,
+            limited_reason,
+            cap_reason,
+            queueable,
         }
-        if limited {
-            claims_keep(&mut claims);
-            return Err(ForwardError::Limited {
-                retry_after: widest,
-                reason: limited_reason,
-            });
+    }
+
+    /// Holds the calling connection until a queued gate opens, bounded by the
+    /// queue's remaining budget and cut short by [`Server::stop`].
+    ///
+    /// The wait is the queue itself: this bridge is a thread per connection,
+    /// so a held request is a parked thread and nothing else, and the bound
+    /// is what keeps that honest — `budget` is what is left of
+    /// [`BridgeTunables::limit_queue`], and `ready_at` is the unix instant the
+    /// earliest throttled pair's bench lifts. The wait slices rather than
+    /// sleeping once so a shutdown during a queue returns the provider's
+    /// answer instead of parking a thread the daemon is waiting to join.
+    fn wait_for_gate(&self, ready_at: u64, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        while !self.stopped.load(Ordering::SeqCst) {
+            if now_secs() >= ready_at || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if let Some(reason) = cap_reason {
-            // No provider call was spent and nothing is benched: the request is
-            // refused with the constraint it violated named (rule 43), because
-            // an overflowed payload can never succeed as it stands.
-            return Err(ForwardError::Caller(reason));
-        }
-        // No provider ever answered — every account refused the connection or
-        // its body was unreadable — so every claim this request took is
-        // released on drop and no account carries a request it never saw.
-        Err(ForwardError::Unavailable(unavailable_message(
-            &call.model,
-            self.ineligible_reasons(&call.family, &call.model),
-        )))
     }
 
     /// ineligible_reasons explains, per account, why this model could not be
@@ -2606,11 +2952,26 @@ impl Server {
     /// a status is not always the whole story: AI21's missing credential arrives
     /// as a 400, which the status table files as the caller's error and would
     /// therefore bench nothing at all.
-    fn bench_scope(&self, account_id: &str, model: &str, scope: LimitScope, bench: Duration) {
+    ///
+    /// Returns the unix instant the bench lifts — the value written, not a
+    /// second reading of the clock — so a caller that must also schedule
+    /// against it (the rate-limit queue) maps the same instant the bench
+    /// holds. Zero when the scope is `None`: nothing was written.
+    fn bench_scope(
+        &self,
+        account_id: &str,
+        model: &str,
+        scope: LimitScope,
+        bench: Duration,
+    ) -> u64 {
         if scope == LimitScope::None {
-            return;
+            return 0;
         }
-        let until = now_secs() + bench.as_secs();
+        // Whole seconds, rounded UP: a sub-second stand-down (the operator
+        // may set a 500 ms gate) still benches for the next second rather
+        // than truncating to no bench at all, and a whole-second bench is
+        // unchanged. The Retry-After renderer rounds the same way.
+        let until = now_secs() + bench.as_secs() + u64::from(bench.subsec_nanos() > 0);
         // The key is resolved BEFORE the bench lock is taken: bench_key reads
         // the catalog (the `inner` lock), and holding the model-bench write lock
         // across that would nest two locks for no reason.
@@ -2627,6 +2988,7 @@ impl Server {
             let mut benches = write_guard(&state.model_benches);
             benches.entry(key).or_insert(until);
         }
+        until
     }
 
     /// Run serves until the listener closes or [`Server::stop`] is called.
@@ -4561,6 +4923,100 @@ mod tests {
         }
     }
 
+    /// An upstream that answers each connection with the NEXT scripted
+    /// answer — the last one repeating — and records every request it took.
+    ///
+    /// This is the shape a rate-limit gate has on the wire: `429` with no
+    /// hint, then `200` once the gate opens, which is what the queue waits
+    /// for. The one-shot `Loopback` answers a single connection and
+    /// `counting_upstream` answers the same status every time; neither can
+    /// express "refuse, then serve", which is the whole behaviour under test.
+    /// Each answer is `(status, body, retry_after_secs)` — 0 seconds means no
+    /// `Retry-After` header at all. A request past the end of the script is
+    /// answered with the last answer repeated: a retry storm shows up as the
+    /// call count, never as a test that blocks.
+    struct Scripted {
+        url: String,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn scripted_upstream(answers: Vec<(u16, &'static str, u64)>) -> Scripted {
+        assert!(
+            !answers.is_empty(),
+            "a scripted upstream needs at least one answer"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&log);
+        std::thread::spawn(move || {
+            let mut script = answers.into_iter();
+            let mut last = (200u16, "{}", 0u64);
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(request) = http::read_request(&mut stream) else {
+                    return;
+                };
+                let credential = request
+                    .header("Authorization")
+                    .unwrap_or("no credential")
+                    .to_string();
+                mutex_guard(&recorded).push(credential);
+                if let Some(answer) = script.next() {
+                    last = answer;
+                }
+                let (status, body, retry_after) = last;
+                let hint = if retry_after == 0 {
+                    String::new()
+                } else {
+                    format!("Retry-After: {retry_after}\r\n")
+                };
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{hint}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    http::reason_phrase(status),
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        Scripted {
+            url: format!("http://{address}"),
+            log,
+        }
+    }
+
+    impl Scripted {
+        fn url(&self) -> &str {
+            &self.url
+        }
+
+        /// How many requests this upstream has taken so far, without waiting:
+        /// the queue's bound is what this counts.
+        fn calls(&self) -> usize {
+            mutex_guard(&self.log).len()
+        }
+
+        /// Waits until this upstream has taken at least `expected` requests,
+        /// or fails the test: a queueable request re-offers, and a test that
+        /// asserts a retry must not race it.
+        fn wait_for_calls(&self, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.calls() < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "the provider saw {expected} requests, saw {}",
+                    self.calls()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
     /// A held upstream: it accepts one connection, reads the request, reports
     /// that it was contacted, then holds the answer until the test releases it.
     /// This is the only way to bench an account *while* the rotation is
@@ -5133,6 +5589,297 @@ mod tests {
         assert!(s.account_cooling("nvidia1", "nvidia/m"));
         assert!(!s.account_cooling("nvidia1", "nvidia/other"));
         assert!(!s.account_cooling("nvidia2", "nvidia/m"));
+    }
+
+    /// A bridge whose family has the given accounts and whose queue tunables
+    /// are set for a test's clock, not the operator's: a gate that opens in
+    /// five seconds cannot be waited out inside a suite, so the tests below
+    /// name their own gate, deadline, retries and capacity.
+    fn bridge_with_tunables(accounts: Vec<Account>, tunables: BridgeTunables) -> Server {
+        let mut s = bridge_with_accounts(accounts);
+        // The tunables are the operator's, per test; the cooldown stays the
+        // long one the harness already uses so an account-wide limit never
+        // lifts mid-test.
+        s.config.tunables = tunables;
+        s
+    }
+
+    /// The operator's requirement, end to end: a 429 whose gate opens in
+    /// seconds must QUEUE the request instead of failing it.
+    ///
+    /// "i would rather it also have a queue system so that if the current
+    /// probe system gets to the 429, it doesnt fail immediate cuz that gate
+    /// opens in less that 5s so it can be queued." The upstream answers 429
+    /// with no hint and then, once the gate is treated as open, the answer
+    /// the request came for. The client receives that answer — not a relayed
+    /// 429 — and the pair spent exactly one extra provider call to learn the
+    /// gate had opened.
+    #[test]
+    fn a_throttled_request_is_queued_and_served_when_the_gate_opens() {
+        let gated = scripted_upstream(vec![
+            (
+                429,
+                r#"{"error":{"message":"rate limited","code":429}}"#,
+                0,
+            ),
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"pong"}}]}"#,
+                0,
+            ),
+        ]);
+        let tunables = BridgeTunables {
+            throttle_gate: Duration::from_millis(300),
+            limit_queue: Duration::from_secs(5),
+            limit_queue_retries: 2,
+            limit_queue_capacity: 8,
+            ..BridgeTunables::default()
+        };
+        let s = bridge_with_tunables(vec![account_at("nvidia1", "nvidia", gated.url())], tunables);
+        let started = Instant::now();
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status,
+            200,
+            "the queued request is served when the gate opens: {:?}",
+            response
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains(r#""content":"pong""#), "{body}");
+        // The wait was the GATE, not the cooldown: a 120-second cooldown would
+        // have outlived the test, and the pair recovers in milliseconds.
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the queue held the request for the gate, not the cooldown: {:?}",
+            started.elapsed()
+        );
+        // Exactly one re-offer: the queue is bounded, not a poll.
+        gated.wait_for_calls(2);
+        assert_eq!(
+            gated.calls(),
+            2,
+            "one refused call and one served call, nothing more"
+        );
+        // The success lifted the bench, so the next request routes at once.
+        assert!(!s.account_cooling("nvidia1", "nvidia/m"));
+    }
+
+    /// A gate that never opens still answers, and the answer is bounded: the
+    /// request re-offers at most `limit_queue_retries` times inside
+    /// `limit_queue`, and then the provider's own limit relays with its
+    /// hint. A queue that kept re-offering would be the retry storm the
+    /// operator's agents were already living in, with extra steps.
+    #[test]
+    fn a_gate_that_never_opens_answers_the_limit_inside_the_bound() {
+        let gated = scripted_upstream(vec![(
+            429,
+            r#"{"error":{"message":"rate limited","code":429}}"#,
+            0,
+        )]);
+        let tunables = BridgeTunables {
+            throttle_gate: Duration::from_millis(200),
+            limit_queue: Duration::from_secs(2),
+            limit_queue_retries: 2,
+            limit_queue_capacity: 8,
+            ..BridgeTunables::default()
+        };
+        let s = bridge_with_tunables(vec![account_at("nvidia1", "nvidia", gated.url())], tunables);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(
+            response.status, 429,
+            "the provider's own answer relays when the queue is exhausted: {:?}",
+            response
+        );
+        // Initial walk plus the two retries the budget allowed — three calls,
+        // bounded, and no more.
+        gated.wait_for_calls(3);
+        assert_eq!(gated.calls(), 3, "the re-offers are bounded by the retries");
+        // The pair stays benched, so the family is not hammered while the
+        // gate is closed.
+        assert!(s.account_cooling("nvidia1", "nvidia/m"));
+    }
+
+    /// A stated Retry-After that does not fit the queue is honoured as the
+    /// provider's word and NOT re-offered: a window longer than the deadline
+    /// is a condition the bridge can predict will still be closed (rule 16),
+    /// so the limit relays with the provider's own hint instead.
+    #[test]
+    fn a_stated_window_longer_than_the_queue_is_relayed_not_re_offered() {
+        let gated = scripted_upstream(vec![(
+            429,
+            r#"{"error":{"message":"quota window","code":429}}"#,
+            3600,
+        )]);
+        let tunables = BridgeTunables {
+            throttle_gate: Duration::from_millis(200),
+            limit_queue: Duration::from_secs(2),
+            limit_queue_retries: 2,
+            limit_queue_capacity: 8,
+            ..BridgeTunables::default()
+        };
+        let s = bridge_with_tunables(vec![account_at("nvidia1", "nvidia", gated.url())], tunables);
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(response.status, 429);
+        let retry_after = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, value)| value.clone());
+        assert_eq!(
+            retry_after.as_deref(),
+            Some("3600"),
+            "the provider's own window travels with the relayed limit: {:?}",
+            response.headers
+        );
+        // Exactly one call: the bridge never re-offers into a window the
+        // provider stated.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            gated.calls(),
+            1,
+            "a gate that does not fit the deadline is not waited out"
+        );
+    }
+
+    /// Anthropic's spend cap is the hard block wearing a rate limit's
+    /// clothes: a 429 with `enforced_spend_limit_reached` and NO
+    /// `retry-after`, terminal until the calendar rolls. It is never queued —
+    /// no five-second wait clears it — and it becomes the blocked record with
+    /// the operator's action and destination, the way the corpus says.
+    #[test]
+    fn a_spend_cap_429_is_never_queued_and_becomes_a_blocked_record() {
+        let capped = scripted_upstream(vec![(
+            429,
+            r#"{"error":{"type":"api_error","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+            0,
+        )]);
+        let tunables = BridgeTunables {
+            throttle_gate: Duration::from_millis(200),
+            limit_queue: Duration::from_secs(2),
+            limit_queue_retries: 2,
+            limit_queue_capacity: 8,
+            ..BridgeTunables::default()
+        };
+        let s = bridge_with_tunables(vec![account_at("anthropic1", "anthropic", capped.url())], tunables);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "anthropic/m".to_string(),
+            family: "anthropic".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"anthropic/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status, 503,
+            "a hard block is the bridge's own answer, never a queued 429: {:?}",
+            response
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(body.contains("spend_cap_reached"), "{body}");
+        assert!(
+            body.contains("raise or remove the spend limit"),
+            "the operator's action is named (rule 43): {body}"
+        );
+        // One call, and the pair is benched as a block, not as a gate.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(capped.calls(), 1, "a hard block is never re-offered");
+        assert!(s.account_cooling("anthropic1", "anthropic/m"));
+    }
+
+    /// The queue's capacity is its other bound: past it a request is not held
+    /// at all — it takes the rotation path the bridge always took, which is
+    /// exactly today's behaviour. A queue that grew without bound under the
+    /// operator's 40 concurrent agents is how a bridge dies; a queue with a
+    /// capacity degrades, never dies. `0` turns the queue off.
+    #[test]
+    fn a_full_queue_degrades_to_the_rotation_path_without_holding_the_request() {
+        let gated = scripted_upstream(vec![(
+            429,
+            r#"{"error":{"message":"rate limited","code":429}}"#,
+            0,
+        )]);
+        let tunables = BridgeTunables {
+            throttle_gate: Duration::from_millis(200),
+            limit_queue: Duration::from_secs(2),
+            limit_queue_retries: 2,
+            limit_queue_capacity: 0,
+            ..BridgeTunables::default()
+        };
+        let s = bridge_with_tunables(vec![account_at("nvidia1", "nvidia", gated.url())], tunables);
+        let started = Instant::now();
+        let response = s.route(&post("/v1/chat/completions", &chat_body()));
+        assert_eq!(response.status, 429);
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "a request past the capacity is never held: {:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            gated.calls(),
+            1,
+            "no capacity, no re-offer: the rotation path is today's path"
+        );
+    }
+
+    /// An account-wide quota window is NOT a gate: the whole key is limited,
+    /// so the request is not held for this pair and the bridge answers with
+    /// its own 429 naming the condition (HMS's `daily_quota_exceeded`, a
+    /// Time fact at account scope). Queueing it would hold a request for a
+    /// window that rolls tomorrow.
+    #[test]
+    fn an_account_wide_quota_window_is_not_queued() {
+        let quota = scripted_upstream(vec![(
+            429,
+            r#"{"error":{"message":"Daily quota exceeded","code":"daily_quota_exceeded"}}"#,
+            0,
+        )]);
+        let tunables = BridgeTunables {
+            throttle_gate: Duration::from_millis(200),
+            limit_queue: Duration::from_secs(2),
+            limit_queue_retries: 2,
+            limit_queue_capacity: 8,
+            ..BridgeTunables::default()
+        };
+        let s = bridge_with_tunables(vec![account_at("hms1", "hms", quota.url())], tunables);
+        s.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: "hms/m".to_string(),
+            family: "hms".to_string(),
+            model: "m".to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string()],
+        }]);
+        let response = s.route(&post(
+            "/v1/chat/completions",
+            r#"{"model":"hms/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(
+            response.status, 429,
+            "the bridge owns the answer for an account-wide window: {:?}",
+            response
+        );
+        let body = String::from_utf8_lossy(&response.body).to_string();
+        assert!(
+            body.contains("daily_quota_exceeded"),
+            "the condition is named: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            quota.calls(),
+            1,
+            "a quota window is never re-offered on the queue's clock"
+        );
     }
 
     /// The LocalAI shape end to end: a self-hosted gateway answers a full
@@ -6346,6 +7093,59 @@ mod tests {
         assert_eq!(tunables.write_timeout, Duration::from_secs(60));
         assert_eq!(tunables.roster_ttl, Duration::from_secs(24 * 60 * 60));
         assert_eq!(tunables.models_timeout, Duration::from_secs(60));
+        // The rate-limit queue's defaults are the operator's own measurement:
+        // the provider's gate "opens in less that 5s", so five seconds is the
+        // gate and fifteen the deadline a request may be held for — enough
+        // for one gate plus a re-offer, bounded by the retries below.
+        assert_eq!(tunables.throttle_gate, Duration::from_secs(5));
+        assert_eq!(tunables.limit_queue, Duration::from_secs(15));
+        assert_eq!(tunables.limit_queue_capacity, 64);
+        assert_eq!(tunables.limit_queue_retries, 2);
+        // And the model policy the catalog serves is "all", the value every
+        // existing deployment already had.
+        assert_eq!(Config::default().models_policy, "all");
+    }
+
+    /// D5: the operator's model policy reaches the catalog. `free_only` used
+    /// to be dropped at the bridge boundary (the NAMED GAP at the catalog
+    /// fold assumed "all"), so an operator who set it was served a paid
+    /// catalog anyway. The catalog now carries it, and the tier gating applies
+    /// it per entry.
+    #[test]
+    fn the_operators_model_policy_reaches_the_catalog() {
+        let mixed = r#"{"data":[
+            {"id":"free-model","endpoint":"/v1/chat/completions"},
+            {"id":"paid-model","endpoint":"/v1/chat/completions","pricing":{"prompt":"0.000001","completion":"0.000002"}}
+        ]}"#;
+        let upstream = Loopback::json(mixed);
+        let account = Account {
+            id: "tokenharbor1".to_string(),
+            family: "tokenharbor".to_string(),
+            base_url: upstream.url().to_string(),
+            key: "k1".to_string(),
+            // A family whose listing mixes free and paid ids carries the
+            // marker, which is what makes the free entry free rather than
+            // free-by-default.
+            free_suffix: true,
+            api_key_header: String::new(),
+            extra_headers: BTreeMap::new(),
+        };
+        // free_only: the paid entry is served by no account while a free one
+        // is available. (No persisted state means no mixed-listing marker, so
+        // the free entry keeps its plain served id.)
+        let s = bridge_with_accounts(vec![account.clone()]);
+        s.config.models_policy = "free_only".to_string();
+        s.refresh_catalog().expect("refresh");
+        let catalog = s.catalog();
+        assert_eq!(catalog.len(), 1, "catalog = {catalog:?}");
+        assert_eq!(catalog[0].id, "tokenharbor/free-model");
+
+        // all (the default): both entries serve, which is what every
+        // existing deployment already had.
+        let s = bridge_with_accounts(vec![account]);
+        s.refresh_catalog().expect("refresh");
+        let catalog = s.catalog();
+        assert_eq!(catalog.len(), 2, "catalog = {catalog:?}");
     }
 
     /// The configured cooldown is the whole pause: a limit benches an

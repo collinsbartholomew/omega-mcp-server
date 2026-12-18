@@ -417,6 +417,28 @@ pub struct Bridge {
     /// OverloadBench is the short stand-down after an overload (a busy queue)
     /// on one account.
     pub overload_bench: Duration,
+    /// ThrottleGate is how long an (account, model) pair stands down after a
+    /// rate-limit throttle that carries no `Retry-After`: the provider's own
+    /// gate "opens in less that 5s" (the operator's measurement), which is
+    /// also how long the rate-limit queue holds a request before offering the
+    /// pair again. A provider that states its own wait has that honoured at
+    /// face value instead.
+    pub throttle_gate: Duration,
+    /// LimitQueue is the rate-limit queue's deadline: the most one request
+    /// may be held waiting for a throttled pair's gate to open before it
+    /// takes the rotation path the bridge always took (relay the limit, or
+    /// the bridge's own envelope).
+    pub limit_queue: Duration,
+    /// LimitQueueCapacity bounds how many requests may wait in the rate-limit
+    /// queue at once, process-wide. Past it a request is not held at all — it
+    /// takes the rotation path immediately, which is the behaviour the bridge
+    /// always had. `0` turns the queue off.
+    pub limit_queue_capacity: i64,
+    /// LimitQueueRetries bounds how many times one request may be re-offered
+    /// to a pair after a throttle, on top of the first attempt: a provider
+    /// that answers 429 on every re-offer cannot make the bridge spend
+    /// unbounded provider calls on one request (rule 16).
+    pub limit_queue_retries: i64,
     /// AcceptPoll is how long an accept call waits for a connection before it
     /// returns so the loop can re-check the stop flag.
     pub accept_poll: Duration,
@@ -1237,6 +1259,10 @@ impl SettingsJson for Bridge {
                 duration_field("call_timeout", self.call_timeout),
                 duration_field("warmup_budget", self.warmup_budget),
                 duration_field("overload_bench", self.overload_bench),
+                duration_field("throttle_gate", self.throttle_gate),
+                duration_field("limit_queue", self.limit_queue),
+                int_field("limit_queue_capacity", self.limit_queue_capacity, false),
+                int_field("limit_queue_retries", self.limit_queue_retries, false),
                 duration_field("accept_poll", self.accept_poll),
                 int_field("max_connections", self.max_connections, false),
                 duration_field("read_timeout", self.read_timeout),

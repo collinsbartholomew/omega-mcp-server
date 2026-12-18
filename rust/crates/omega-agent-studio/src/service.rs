@@ -97,7 +97,7 @@ pub mod probeshape;
 /// Result of probing all models for a single provider.
 type ProbeAllResults = (
     BTreeMap<String, ProbeResult>,
-    BTreeMap<String, BTreeMap<String, MediaResult>>,
+    BTreeMap<String, BTreeMap<String, MediaVerdict>>,
     bool,
 );
 
@@ -669,14 +669,57 @@ pub struct ProbeLimit {
     pub until: Stamp,
 }
 
-/// Whether a model answered a media prompt, and whether the answer was
-/// conclusive.
+/// What one modality probe established about a model.
 ///
-/// Go: `type mediaResult struct`.
+/// Go: `type mediaResult struct{ supported, known bool }` — two booleans that
+/// can say "reads this", "rejects this" and "inconclusive", and nothing else.
+/// The port adds the fourth state those two booleans could not express: the
+/// bytes were accepted, and the answer did not show the media was read.
+/// Collapsing that state into either boolean is exactly the Phase 1 defect —
+/// telling a client a thing the probe did not establish — so it stands on its
+/// own here and reaches the operator through the state file, the allowlist
+/// comment and the daemon log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MediaResult {
-    pub supported: bool,
-    pub known: bool,
+pub enum MediaVerdict {
+    /// The provider never answered conclusively: a rate limit, a transient
+    /// failure, a rejection that named no modality. Go's `known=false`.
+    #[default]
+    Unknown,
+    /// The model answered about the media content. The image fixture is
+    /// solid red and the audio fixture is silent, so "reads" means the answer
+    /// named what the fixture actually contains.
+    Reads,
+    /// The provider rejected the modality by name. Go's `known=true,
+    /// supported=false`.
+    Rejected,
+    /// The bytes were accepted and the answer did not show the media was
+    /// read. The third state: the request succeeded, so the model is not
+    /// text-only, and nothing in the answer shows it saw anything.
+    AcceptedButUnread,
+}
+
+impl MediaVerdict {
+    /// Whether the probe answered conclusively at all. Go: the `known` field.
+    pub fn known(self) -> bool {
+        !matches!(self, MediaVerdict::Unknown)
+    }
+
+    /// The word the provider state records for this modality.
+    ///
+    /// `None` is the inconclusive case, and the fold then keeps the word the
+    /// previous cycle established rather than dropping it: a rate limit
+    /// during one probe must not un-establish a fact an earlier probe paid
+    /// for. `"unclear"` is the third state's word — present in the state file
+    /// so a report can name it, distinct from `""` (never probed) and from
+    /// both established answers.
+    pub fn state_word(self) -> Option<&'static str> {
+        match self {
+            MediaVerdict::Unknown => None,
+            MediaVerdict::Reads => Some("yes"),
+            MediaVerdict::Rejected => Some("no"),
+            MediaVerdict::AcceptedButUnread => Some("unclear"),
+        }
+    }
 }
 
 /// Go: `func apiURL(base, path string) string`.
@@ -835,20 +878,417 @@ fn gen_ai_answered(body: &[u8]) -> bool {
         .any(|key| matches!(document.get(key), Some(Json::Array(items)) if !items.is_empty()))
 }
 
-/// A valid 1x1 transparent PNG.
+/// The image the media probe sends: an 8x8 solid-red truecolour PNG, built
+/// here in code rather than vendored as a base64 blob.
 ///
-/// Go: `const tinyPNG`.
-const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+/// Go ships a 1x1 transparent PNG constant. A single transparent pixel is a
+/// placeholder, not an image: no question about its content has an answer, so
+/// the only reading a probe could take was "the request came back 200". That
+/// is the reading that let a text-only model be registered as image-capable
+/// and a vision model be registered as blind. This fixture is a real image
+/// whose content is known and unmistakable — every one of its 64 pixels is
+/// pure red — so the probe can ask the model what it sees and read the
+/// verdict off the answer (see [`Prober::probe_chat_media`]).
+///
+/// Every byte is computed: the IDAT is a zlib stream of stored
+/// (uncompressed) deflate blocks, its Adler-32 is the zlib checksum, and each
+/// chunk carries its CRC-32. No table is vendored and no crate is needed.
+fn tiny_red_png() -> Vec<u8> {
+    const SIDE: usize = 8;
+    let mut raw = Vec::with_capacity(SIDE * (1 + SIDE * 3));
+    for _ in 0..SIDE {
+        raw.push(0); // filter type 0 (None) for this scanline
+        for _ in 0..SIDE {
+            raw.extend_from_slice(&[0xff, 0x00, 0x00]); // red
+        }
+    }
+    let mut png = Vec::with_capacity(raw.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    png.extend_from_slice(&png_chunk(b"IHDR", &png_ihdr(SIDE, SIDE)));
+    png.extend_from_slice(&png_chunk(b"IDAT", &zlib_stored(&raw)));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    png
+}
+
+/// The 13-byte IHDR payload for an 8-bit truecolour PNG.
+fn png_ihdr(width: usize, height: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(13);
+    data.extend_from_slice(&(width as u32).to_be_bytes());
+    data.extend_from_slice(&(height as u32).to_be_bytes());
+    // bit depth 8, colour type 2 (truecolour), compression 0, filter 0,
+    // no interlace.
+    data.extend_from_slice(&[8, 2, 0, 0, 0]);
+    data
+}
+
+/// One PNG chunk: length, type, data, and the CRC-32 of type+data.
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut spanned = kind.to_vec();
+    spanned.extend_from_slice(data);
+    let mut chunk = Vec::with_capacity(spanned.len() + 12);
+    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(kind);
+    chunk.extend_from_slice(data);
+    chunk.extend_from_slice(&crc32(&spanned).to_be_bytes());
+    chunk
+}
+
+/// A zlib stream whose deflate payload is stored (uncompressed) blocks.
+///
+/// Storing rather than compressing is what lets this function exist without a
+/// deflate implementation: a stored block carries its bytes verbatim, and the
+/// result stays a real zlib stream — header, stored blocks, Adler-32 — that
+/// any decoder accepts.
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    // zlib header: deflate method, 32K window, no dictionary. The check bits
+    // make (CMF * 256 + FLG) a multiple of 31, which 0x7801 is.
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    out.extend_from_slice(&[0x78, 0x01]);
+    let max_stored = 0xffff;
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let take = rest.len().min(max_stored);
+        let (block, tail) = rest.split_at(take);
+        // BFINAL=1 on the last block, BTYPE=00 (stored) on every block.
+        out.push(u8::from(tail.is_empty()));
+        out.extend_from_slice(&(take as u16).to_le_bytes());
+        out.extend_from_slice(&!(take as u16).to_le_bytes());
+        out.extend_from_slice(block);
+        rest = tail;
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+/// The Adler-32 checksum zlib streams end with.
+fn adler32(bytes: &[u8]) -> u32 {
+    const MODULUS: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in bytes {
+        a = (a + u32::from(*byte)) % MODULUS;
+        b = (b + a) % MODULUS;
+    }
+    (b << 16) | a
+}
+
+/// The CRC-32 (IEEE 802.3, the one PNG chunks carry), the table computed on
+/// each call rather than vendored.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (index, slot) in table.iter_mut().enumerate() {
+        let mut value = index as u32;
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                (value >> 1) ^ 0xedb8_8320
+            } else {
+                value >> 1
+            };
+        }
+        *slot = value;
+    }
+    let mut crc = 0xffff_ffff;
+    for byte in bytes {
+        crc = table[usize::from((crc ^ u32::from(*byte)) & 0xff)] ^ (crc >> 8);
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// The audio the media probe sends: a 16-sample silent 8-bit mono WAV at
+/// 8 kHz, built here in code.
+///
+/// The samples are silence — 0x80 is the midpoint of unsigned 8-bit PCM — so
+/// a model that hears has exactly one thing it can say, and the probe reads
+/// whether it says it. Go's constant is a 44-byte header with an empty data
+/// chunk; this one carries real (silent) samples, so the file is one a
+/// decoder opens rather than a header floating alone.
+fn tiny_silent_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 8000;
+    let samples = [0x80u8; 16];
+    let mut wav = Vec::with_capacity(44 + samples.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // the fmt chunk is 16 bytes
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes()); // byte rate: 8-bit mono
+    wav.extend_from_slice(&1u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&samples);
+    wav
+}
+
+/// The video the media probe sends: an ISO-BMFF file whose boxes are built
+/// here in code — `ftyp` naming the brands, `mdat` carrying a few bytes, each
+/// with its real size.
+///
+/// Go ships a base64 constant for this one and the constant is truncated:
+/// its `mdat` header claims 701 bytes and the blob carries 322, so the
+/// "minimal valid MP4" is not a whole file. The port builds the boxes with
+/// correct sizes instead of pasting someone else's bytes, and says plainly
+/// what this file is: a container with well-formed box headers and no
+/// essence. That is honest for a modality probe, whose question is whether
+/// the route accepts video bytes at all. A model that reads video would need
+/// a real stream, which no one-token probe can carry, so the video verdict
+/// stays structural — accepted bytes with an answering response, or a
+/// rejection that names the modality.
+fn tiny_mp4() -> Vec<u8> {
+    let mut ftyp = Vec::with_capacity(24);
+    ftyp.extend_from_slice(&24u32.to_be_bytes());
+    ftyp.extend_from_slice(b"ftyp");
+    ftyp.extend_from_slice(b"isom"); // major brand
+    ftyp.extend_from_slice(&0x0000_0200u32.to_be_bytes()); // minor version
+    ftyp.extend_from_slice(b"isom"); // compatible brands
+    ftyp.extend_from_slice(b"iso2");
+    ftyp.extend_from_slice(b"mp41");
+    let payload = [0u8; 8];
+    let mut mdat = Vec::with_capacity(8 + payload.len());
+    mdat.extend_from_slice(&(8 + payload.len() as u32).to_be_bytes());
+    mdat.extend_from_slice(b"mdat");
+    mdat.extend_from_slice(&payload);
+    [ftyp, mdat].concat()
+}
+
+/// Standard base64 with padding — the encoding every data URL speaks.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let bundle = u32::from(chunk[0]) << 16
+            | u32::from(chunk.get(1).copied().unwrap_or(0)) << 8
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        out.push(char::from(ALPHABET[(bundle >> 18) as usize & 63]));
+        out.push(char::from(ALPHABET[(bundle >> 12) as usize & 63]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[(bundle >> 6) as usize & 63])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[bundle as usize & 63])
+        } else {
+            '='
+        });
+    }
+    out
+}
 
 /// A valid one-second silent WAV header.
 ///
 /// Go: `const tinyWAV`.
-const TINY_WAV: &str = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
 
 /// A minimal valid MP4.
 ///
 /// Go: `const tinyMP4`.
-const TINY_MP4: &str = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAr1tZGF0AAAAMm1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAPoAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAOQdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAQAAAAAABAAAAAQAAAAEAABAAAAABAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAABAAAAABAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAABAAAAABAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAABAAAAA";
+
+/// The request body one modality probe sends.
+///
+/// The shape is Go's (`probeChatMedia`): model, one user message whose
+/// content array carries the media part and a text part, the smallest token
+/// budget that lets an answer exist, no stream. The fixtures and the text are
+/// the port's own: the image is solid red and the audio is silent, and each
+/// question names what the answer must say for the probe to read
+/// [`MediaVerdict::Reads`]. A successful probe costs one token's worth of
+/// generation, which is the whole point of its shape.
+fn media_probe_body(model_id: &str, modality: &str) -> Option<String> {
+    let content = match modality {
+        "image" => format!(
+            "[{{\"image_url\":{{\"url\":\"data:image/png;base64,{}\"}},\"type\":\"image_url\"}},{{\"text\":\"what color is this image? answer with one word\",\"type\":\"text\"}}]",
+            base64_encode(&tiny_red_png())
+        ),
+        "audio" => format!(
+            "[{{\"input_audio\":{{\"data\":\"{}\",\"format\":\"wav\"}},\"type\":\"input_audio\"}},{{\"text\":\"transcribe this audio, or say silence\",\"type\":\"text\"}}]",
+            base64_encode(&tiny_silent_wav())
+        ),
+        "video" => format!(
+            "[{{\"video_url\":{{\"url\":\"data:video/mp4;base64,{}\"}},\"type\":\"video_url\"}},{{\"text\":\"describe this video in one word\",\"type\":\"text\"}}]",
+            base64_encode(&tiny_mp4())
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"max_tokens\":16,\"stream\":false}}",
+        json::quote(model_id),
+        content
+    ))
+}
+
+/// Turns one modality probe's HTTP answer into a verdict.
+///
+/// Go: the `switch` at the end of `probeChatMedia`. The 200 branch is where
+/// the port goes further than Go: Go read "200 with choices" as supported,
+/// which is precisely the reading that registered text-only models as
+/// image-capable. Here the answer is read, because the fixtures make the
+/// right answer knowable.
+fn classify_media_answer(modality: &str, status: u16, body: &[u8]) -> MediaVerdict {
+    match status {
+        200 => match first_choice_text(body) {
+            Some(text) => read_media_answer(modality, &text),
+            None => MediaVerdict::Unknown,
+        },
+        400 | 422 => {
+            let lower = String::from_utf8_lossy(body).to_lowercase();
+            // Image-only models reject plain text in messages: the modality
+            // itself was accepted, which is the reading Go took.
+            if lower.contains("does not support text") {
+                return MediaVerdict::Reads;
+            }
+            if names_rejected_modality(modality, &lower) {
+                return MediaVerdict::Rejected;
+            }
+            // A rejection that named no modality says nothing about this
+            // modality: inconclusive, and the caller keeps the prior word.
+            MediaVerdict::Unknown
+        }
+        _ => MediaVerdict::Unknown,
+    }
+}
+
+/// Reads the model's answer against what the fixture actually contains.
+///
+/// The image fixture is solid red and the audio fixture is silent, so a model
+/// that reads the media has one knowable thing to say. An answer that says
+/// something else is not evidence of support — and not evidence of refusal
+/// either — so it lands in the third state: the bytes were accepted
+/// (the request came back 200) and the answer did not show the media was
+/// read. Video is structural: the fixture carries no essence a model could
+/// describe, so acceptance is all the bytes can establish, with a model that
+/// says outright it cannot process video reported as the third state.
+fn read_media_answer(modality: &str, text: &str) -> MediaVerdict {
+    let answer = text.to_lowercase();
+    match modality {
+        "image" => {
+            // Red, and the words a model uses for pure red.
+            let names_red = ["red", "crimson", "scarlet"]
+                .iter()
+                .any(|marker| answer.contains(*marker));
+            if names_red {
+                MediaVerdict::Reads
+            } else {
+                MediaVerdict::AcceptedButUnread
+            }
+        }
+        "audio" => {
+            let names_silence = [
+                "silent",
+                "silence",
+                "no speech",
+                "no audio",
+                "no sound",
+                "no audible",
+                "inaudible",
+                "nothing",
+                "quiet",
+                "blank",
+                "no voice",
+                "no words",
+                "no talking",
+            ]
+            .iter()
+            .any(|marker| answer.contains(*marker));
+            if names_silence {
+                MediaVerdict::Reads
+            } else {
+                MediaVerdict::AcceptedButUnread
+            }
+        }
+        "video" => {
+            if says_it_cannot(&answer) {
+                MediaVerdict::AcceptedButUnread
+            } else {
+                MediaVerdict::Reads
+            }
+        }
+        _ => MediaVerdict::Unknown,
+    }
+}
+
+/// Whether the provider's rejection names this modality. Go: the per-modality
+/// marker lists at the end of `probeChatMedia`.
+fn names_rejected_modality(modality: &str, lower: &str) -> bool {
+    match modality {
+        "image" => {
+            lower.contains("image")
+                || lower.contains("vision")
+                || lower.contains("multi-modal")
+                || lower.contains("modality")
+        }
+        "audio" => {
+            lower.contains("audio")
+                || lower.contains("audio tower")
+                || lower.contains("does not support audio")
+        }
+        "video" => lower.contains("video") || lower.contains("does not support video"),
+        _ => false,
+    }
+}
+
+/// Whether an answer says outright that it could not process the media.
+///
+/// The disclaimers are the models' own words: the phrases a text-only model
+/// reaches for when it is handed bytes it cannot read. An answer that merely
+/// fails to describe the content is the third state too; this only makes the
+/// structural modality (video, whose fixture carries no essence) able to name
+/// the third state rather than guess at it.
+fn says_it_cannot(lower: &str) -> bool {
+    [
+        "i cannot",
+        "i can't",
+        "i'm unable",
+        "i am unable",
+        "unable to",
+        "not able to",
+        "cannot see",
+        "can't see",
+        "cannot process",
+        "cannot analyze",
+        "cannot view",
+        "cannot watch",
+        "cannot transcribe",
+        "cannot understand",
+        "i do not see",
+        "i don't see",
+        "as a text",
+        "text-only",
+        "text only",
+        "language model",
+        "don't have the ability",
+        "no image was",
+        "no video was",
+    ]
+    .iter()
+    .any(|marker| lower.contains(*marker))
+}
+
+/// The text of a chat completion answer's first choice, or `None` when the
+/// answer carries none.
+///
+/// The content is read where providers put it: `choices[0].message.content`
+/// as a string or as an array of parts, and `choices[0].text` on the
+/// completion-style shape.
+fn first_choice_text(body: &[u8]) -> Option<String> {
+    let document = json::parse(body).ok()?;
+    let choices = match document.get("choices") {
+        Some(Json::Array(items)) if !items.is_empty() => items,
+        _ => return None,
+    };
+    let first = &choices[0];
+    if let Some(text) = first.get("text").and_then(Json::as_str) {
+        return Some(text.to_string());
+    }
+    let content = first.get("message").and_then(|m| m.get("content"))?;
+    match content {
+        Json::String(text) => Some(text.clone()),
+        Json::Array(parts) => parts
+            .iter()
+            .find_map(|part| part.get("text").and_then(Json::as_str).map(str::to_string)),
+        _ => None,
+    }
+}
 
 /// The one-megabyte cap Go's `io.LimitReader(resp.Body, 1<<20)` applies to
 /// every probe response.
@@ -1583,113 +2023,80 @@ impl Prober {
 
     /// Go: `func (p *Prober) probeChatMedia(ctx, modelID, modality) mediaResult`.
     ///
-    /// The payload is Go's, field order included: the structs keep their
-    /// declaration order and the maps (`image_url`, `input_audio`,
-    /// `video_url`, ...) come out the way `json.Marshal` sorts them.
+    /// Sends one modality's real bytes — the built fixtures, not a vendored
+    /// placeholder — and reads the answer rather than only the status:
+    ///
+    /// * a model that names what the fixture contains reads this modality
+    ///   ([`MediaVerdict::Reads`]);
+    /// * a provider that rejects the request and names the modality does not
+    ///   ([`MediaVerdict::Rejected`]);
+    /// * a provider that accepts the bytes and answers without showing the
+    ///   media was read is the third state
+    ///   ([`MediaVerdict::AcceptedButUnread`]), reported rather than
+    ///   collapsed into either boolean;
+    /// * anything else (a rate limit, a transient failure, a rejection that
+    ///   named no modality) is [`MediaVerdict::Unknown`], and the caller
+    ///   keeps whatever an earlier cycle established.
+    ///
+    /// Each modality gets its own deadline (Go's `mediaProbeContext`), so a
+    /// slow media endpoint cannot hold a provider slot for the whole cycle.
     fn probe_chat_media(
         &self,
         model_id: &str,
         modality: &str,
         deadline: Option<Stamp>,
-    ) -> MediaResult {
-        let content = match modality {
-            "image" => format!(
-                "[{{\"image_url\":{{\"url\":\"data:image/png;base64,{}\"}},\"type\":\"image_url\"}},{{\"text\":\"describe this image\",\"type\":\"text\"}}]",
-                TINY_PNG
-            ),
-            "audio" => format!(
-                "[{{\"input_audio\":{{\"data\":\"{}\",\"format\":\"wav\"}},\"type\":\"input_audio\"}},{{\"text\":\"transcribe this audio\",\"type\":\"text\"}}]",
-                TINY_WAV
-            ),
-            "video" => format!(
-                "[{{\"video_url\":{{\"url\":\"data:video/mp4;base64,{}\"}},\"type\":\"video_url\"}},{{\"text\":\"describe this video\",\"type\":\"text\"}}]",
-                TINY_MP4
-            ),
-            _ => return MediaResult::default(),
+    ) -> MediaVerdict {
+        let Some(body) = media_probe_body(model_id, modality) else {
+            return MediaVerdict::Unknown;
         };
+        let deadline = self.media_deadline(deadline);
         let timeout = match self.remaining(deadline) {
             Ok(timeout) => timeout,
-            Err(_) => return MediaResult::default(),
+            Err(_) => return MediaVerdict::Unknown,
         };
-        let body = format!(
-            "{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"max_tokens\":16,\"stream\":false}}",
-            json::quote(model_id),
-            content
-        );
-        let url = api_url(&self.base_url, "/chat/completions");
+        // The bytes travel to the route this model is served from, the same
+        // route its liveness probe used: a model the catalog serves from a
+        // named route would otherwise be media-probed on a route that 404s,
+        // and its verdict would come back unknown for a reason that has
+        // nothing to do with the model.
+        let url = api_url(&self.base_url, &self.route(model_id));
         if !self.acquire_slot(Self::instant_of(deadline)) {
-            return MediaResult::default();
+            return MediaVerdict::Unknown;
         }
-        let outcome = match self.request(
+        let verdict = match self.request(
             &url,
             body.as_bytes(),
             true,
             timeout,
             Credential::Bearer(&self.api_key),
         ) {
-            Ok((status, data, _)) => match status {
-                200 => {
-                    let document = match json::parse(&data) {
-                        Ok(document) => document,
-                        Err(_) => return MediaResult::default(),
-                    };
-                    let has_error = document
-                        .get("error")
-                        .is_some_and(|error| !matches!(error, Json::Null));
-                    let has_choices = matches!(
-                        document.get("choices"),
-                        Some(Json::Array(items)) if !items.is_empty()
-                    );
-                    if !has_error && has_choices {
-                        MediaResult {
-                            supported: true,
-                            known: true,
-                        }
-                    } else {
-                        MediaResult::default()
-                    }
-                }
-                400 | 422 => {
-                    let lower = String::from_utf8_lossy(&data).to_lowercase();
-                    // Image-only models reject plain text in messages.
-                    if lower.contains("does not support text") {
-                        return MediaResult {
-                            supported: true,
-                            known: true,
-                        };
-                    }
-                    let rejected = match modality {
-                        "image" => {
-                            lower.contains("image")
-                                || lower.contains("vision")
-                                || lower.contains("multi-modal")
-                                || lower.contains("modality")
-                        }
-                        "audio" => {
-                            lower.contains("audio")
-                                || lower.contains("audio tower")
-                                || lower.contains("does not support audio")
-                        }
-                        "video" => {
-                            lower.contains("video") || lower.contains("does not support video")
-                        }
-                        _ => false,
-                    };
-                    if rejected {
-                        MediaResult {
-                            supported: false,
-                            known: true,
-                        }
-                    } else {
-                        MediaResult::default()
-                    }
-                }
-                _ => MediaResult::default(),
-            },
-            Err(_) => MediaResult::default(),
+            Ok((status, data, _)) => classify_media_answer(modality, status, &data),
+            Err(_) => MediaVerdict::Unknown,
         };
         self.release_slot();
-        outcome
+        verdict
+    }
+
+    /// The deadline one modality probe runs under.
+    ///
+    /// Go: `func (p *Prober) mediaProbeContext(parent context.Context)
+    /// (context.Context, context.CancelFunc)` — the cycle stays the parent,
+    /// so cancellation still works, but each modality's own timeout bounds
+    /// it: a media model that answers slowly, or an endpoint that hangs, must
+    /// not hold a provider slot for the whole cycle context. Go installs the
+    /// timeout through `SetMediaTimeout` and derives the child context here;
+    /// the port carries both pieces, and this is where the configured field
+    /// is finally read.
+    fn media_deadline(&self, parent: Option<Stamp>) -> Option<Stamp> {
+        if self.media_timeout.is_zero() {
+            // No configured per-modality bound: the parent is the only limit.
+            return parent;
+        }
+        let media_limit = Stamp::now().add(self.media_timeout);
+        match parent {
+            Some(parent_limit) if parent_limit.before(media_limit) => Some(parent_limit),
+            _ => Some(media_limit),
+        }
     }
 
     /// Go: `func (p *Prober) probeAllFull(ctx, ids, concurrency, mediaTargets)`.
@@ -1704,7 +2111,7 @@ impl Prober {
         let workers = concurrency.max(1);
         let cursor = AtomicUsize::new(0);
         let results: Mutex<BTreeMap<String, ProbeResult>> = Mutex::new(BTreeMap::new());
-        let media: Mutex<BTreeMap<String, BTreeMap<String, MediaResult>>> =
+        let media: Mutex<BTreeMap<String, BTreeMap<String, MediaVerdict>>> =
             Mutex::new(BTreeMap::new());
 
         thread::scope(|scope| {
@@ -2330,13 +2737,19 @@ fn sanitize_state(state: &mut ProviderState) {
         if model.max_output_tokens < 0 {
             model.max_output_tokens = 0;
         }
-        if model.image_support != "yes" && model.image_support != "no" {
+        // The state vocabulary is three words and the empty one: "yes" and
+        // "no" are the probe's two conclusive answers, "unclear" is the third
+        // state — the bytes were accepted and the answer did not show the
+        // media was read — and "" means never probed. Anything else is a
+        // corrupted or hand-edited value and is cleared to "not probed",
+        // which is the only word that claims nothing.
+        if !matches!(model.image_support.as_str(), "yes" | "no" | "unclear") {
             model.image_support = String::new();
         }
-        if model.audio_support != "yes" && model.audio_support != "no" {
+        if !matches!(model.audio_support.as_str(), "yes" | "no" | "unclear") {
             model.audio_support = String::new();
         }
-        if model.video_support != "yes" && model.video_support != "no" {
+        if !matches!(model.video_support.as_str(), "yes" | "no" | "unclear") {
             model.video_support = String::new();
         }
     }
@@ -2505,6 +2918,16 @@ struct AllowlistMeta {
     /// that reason.
     context_windows: BTreeMap<String, i64>,
     images: BTreeMap<String, bool>,
+    /// The image-support word the state recorded, per model: "yes", "no",
+    /// "unclear" (the third state) or "" (never probed).
+    ///
+    /// The bool map above is what the `--supports-images` flag is decided
+    /// from, and a bool cannot carry the difference between "no" and "never
+    /// asked" — the difference between a fact and a gap. The word does, and
+    /// the rc writer turns it into the comment that names which one a model
+    /// is, so the file says what is known instead of asserting in every
+    /// direction at once.
+    image_words: BTreeMap<String, String>,
     reasoning: BTreeMap<String, bool>,
     max_output_tokens: BTreeMap<String, i64>,
 }
@@ -2512,6 +2935,7 @@ struct AllowlistMeta {
 fn meta_from_state(state: &ProviderState) -> AllowlistMeta {
     let mut context_windows = BTreeMap::new();
     let mut images = BTreeMap::new();
+    let mut image_words = BTreeMap::new();
     let mut reasoning = BTreeMap::new();
     let mut max_output = BTreeMap::new();
     for (id, model) in &state.models {
@@ -2523,6 +2947,7 @@ fn meta_from_state(state: &ProviderState) -> AllowlistMeta {
         // said, and saying "false" to a client is a stronger claim than the
         // evidence supports, so an unanswered model is reported as it is.
         images.insert(id.clone(), model.image_support == "yes");
+        image_words.insert(id.clone(), model.image_support.clone());
         reasoning.insert(id.clone(), model.thinking_toggle);
         if model.max_output_tokens > 0 {
             max_output.insert(id.clone(), model.max_output_tokens);
@@ -2536,6 +2961,7 @@ fn meta_from_state(state: &ProviderState) -> AllowlistMeta {
         keep_limited: false,
         context_windows,
         images,
+        image_words,
         reasoning,
         max_output_tokens: max_output,
     }
@@ -2864,7 +3290,7 @@ fn compute_plan_timed_with_errors(
     prev: &ProviderState,
     models: &[String],
     results: &BTreeMap<String, ProbeResult>,
-    media: &BTreeMap<String, BTreeMap<String, MediaResult>>,
+    media: &BTreeMap<String, BTreeMap<String, MediaVerdict>>,
     now: Stamp,
     recheck: Duration,
     prober: Option<&Prober>,
@@ -2884,38 +3310,36 @@ fn compute_plan_timed_with_errors(
     sanitize_state(&mut prev_mut);
     let previous_available = prev_mut.ok_count();
 
-    let set_media_support =
-        |ms: &mut ModelState, id: &str, media: &BTreeMap<String, BTreeMap<String, MediaResult>>| {
-            if let Some(model_media) = media.get(id) {
-                if let Some(im) = model_media.get("image")
-                    && im.known
-                {
-                    ms.image_support = if im.supported {
-                        "yes".to_string()
-                    } else {
-                        "no".to_string()
-                    };
-                }
-                if let Some(am) = model_media.get("audio")
-                    && am.known
-                {
-                    ms.audio_support = if am.supported {
-                        "yes".to_string()
-                    } else {
-                        "no".to_string()
-                    };
-                }
-                if let Some(vm) = model_media.get("video")
-                    && vm.known
-                {
-                    ms.video_support = if vm.supported {
-                        "yes".to_string()
-                    } else {
-                        "no".to_string()
-                    };
-                }
-            }
+    /// Records what this cycle's modality probes established. An
+    /// inconclusive probe (Unknown) leaves the previous cycle's word in place
+    /// rather than clearing it: a rate limit during one probe must not
+    /// un-establish a fact an earlier probe paid for, and the model stays a
+    /// media target until a probe answers conclusively.
+    let set_media_support = |ms: &mut ModelState,
+                             id: &str,
+                             media: &BTreeMap<String, BTreeMap<String, MediaVerdict>>,
+                             prior: Option<&ModelState>| {
+        let word = |verdict: MediaVerdict, previous: &str| -> String {
+            verdict
+                .state_word()
+                .map(str::to_string)
+                .unwrap_or_else(|| previous.to_string())
         };
+        if let Some(model_media) = media.get(id) {
+            if let Some(image) = model_media.get("image") {
+                let previous = prior.map(|p| p.image_support.as_str()).unwrap_or_default();
+                ms.image_support = word(*image, previous);
+            }
+            if let Some(audio) = model_media.get("audio") {
+                let previous = prior.map(|p| p.audio_support.as_str()).unwrap_or_default();
+                ms.audio_support = word(*audio, previous);
+            }
+            if let Some(video) = model_media.get("video") {
+                let previous = prior.map(|p| p.video_support.as_str()).unwrap_or_default();
+                ms.video_support = word(*video, previous);
+            }
+        }
+    };
 
     let successes: i64 = models
         .iter()
@@ -2976,7 +3400,7 @@ fn compute_plan_timed_with_errors(
                     media_checked_at,
                     ..ModelState::default()
                 };
-                set_media_support(&mut ms, id, media);
+                set_media_support(&mut ms, id, media, prior);
                 next.models.insert(id.clone(), ms);
             }
             Some(ProbeResult::Dead) => {
@@ -2992,7 +3416,7 @@ fn compute_plan_timed_with_errors(
                     last_error: failure_reason(id, ProbeResult::Dead),
                     ..ModelState::default()
                 };
-                set_media_support(&mut ms, id, media);
+                set_media_support(&mut ms, id, media, prior);
                 next.models.insert(id.clone(), ms);
             }
             Some(ProbeResult::Auth) => {
@@ -3053,7 +3477,7 @@ fn compute_plan_timed_with_errors(
                     last_error: failure_reason(id, ProbeResult::NotRouted),
                     ..ModelState::default()
                 };
-                set_media_support(&mut ms, id, media);
+                set_media_support(&mut ms, id, media, prior);
                 next.models.insert(id.clone(), ms);
             }
             Some(ProbeResult::Transient) | None => {
@@ -3069,7 +3493,7 @@ fn compute_plan_timed_with_errors(
                     last_error: failure_reason(id, ProbeResult::Transient),
                     ..ModelState::default()
                 };
-                set_media_support(&mut ms, id, media);
+                set_media_support(&mut ms, id, media, prior);
                 next.models.insert(id.clone(), ms);
             }
         }
@@ -3121,24 +3545,25 @@ fn compute_plan_timed_with_errors(
         }
     }
 
+    // THE REGISTRATION DECISION. The operator's rule: "before a model is ever
+    // registered that it must respond to a probe with a valid message as a
+    // response". A completion is the only fresh registration; a 404, a 400, a
+    // 200-with-an-error-body and a silent 200 are the model not being
+    // servable, and a 429, a busy queue, a credential refusal or an unprobed
+    // cycle establish nothing on their own — they keep a registration an
+    // earlier probe earned, and no more. The catch-all this replaced
+    // (`_ => available.push`) registered every model that answered anything
+    // at all, which is how 59 models that never answered validly reached
+    // nvidia's client allowlists while the state file recorded them as
+    // failures.
     let mut available: Vec<String> = Vec::with_capacity(models.len());
     for id in models {
-        let result = results.get(id);
-        match result {
-            None => {
-                available.push(id.clone());
-            }
-            Some(ProbeResult::NotRouted) => {}
-            Some(ProbeResult::Auth) => {
-                let prior = prev_mut.models.get(id);
-                if prior.map(|p| p.status != ModelStatus::Ok).unwrap_or(true) {
-                    continue;
-                }
-                available.push(id.clone());
-            }
-            _ => {
-                available.push(id.clone());
-            }
+        let previously_ok = prev_mut
+            .models
+            .get(id)
+            .is_some_and(|prior| prior.status == ModelStatus::Ok);
+        if capability::probe_registers(results.get(id).copied(), previously_ok) {
+            available.push(id.clone());
         }
     }
 
@@ -3972,6 +4397,31 @@ impl Service {
             }
         }
 
+        // The third state is reported, not collapsed: a model whose bytes
+        // were accepted without its answer showing the media was read is
+        // neither support nor refusal, and an operator needs to hear about
+        // exactly those, once per re-check window, rather than find them in a
+        // flag that says one of the two things it is not. (The media map
+        // only ever carries the models the fold named as targets.)
+        for (id, verdicts) in &media {
+            let unread: Vec<&str> = verdicts
+                .iter()
+                .filter(|(_, verdict)| **verdict == MediaVerdict::AcceptedButUnread)
+                .map(|(modality, _)| modality.as_str())
+                .collect();
+            if unread.is_empty() {
+                continue;
+            }
+            self.logger.info(
+                "media probe accepted the bytes but could not read them",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("model", id.clone()),
+                    Attr::string("modalities", unread.join(",")),
+                ],
+            );
+        }
+
         if prober.overloads() > 0 {
             self.pause_provider(&provider.id, now.add(self.cfg.overload_cooldown));
             self.logger.warn(
@@ -3985,18 +4435,32 @@ impl Service {
         }
 
         // Catalog entries the policy or the account tier filtered out are
-        // recorded with their reason.
+        // recorded with their reason — for a model already in state too: the
+        // write-back only ever ADDS a missing model, so the exact reason this
+        // cycle ("account plan does not serve this model (tier/allowance)")
+        // used to be dropped for a model the state already carried, and what
+        // surfaced instead was the schedule's own vocabulary ("no models due
+        // for probing"). A policy fact answering a scheduling question is the
+        // same defect class as a limit that cannot be read, so the state's
+        // `last_error` is refreshed in place whenever the reason changes.
         for (id, reason) in filtered_models(&catalog, &account, &policy, provider.has_pricing) {
-            if !previous.models.contains_key(&id) {
-                previous.models.insert(
-                    id.clone(),
-                    ModelState {
-                        status: ModelStatus::Fail,
-                        excluded: true,
-                        last_error: reason,
-                        ..ModelState::default()
-                    },
-                );
+            match previous.models.get_mut(&id) {
+                Some(model) => {
+                    if model.last_error != reason {
+                        model.last_error = reason;
+                    }
+                }
+                None => {
+                    previous.models.insert(
+                        id.clone(),
+                        ModelState {
+                            status: ModelStatus::Fail,
+                            excluded: true,
+                            last_error: reason,
+                            ..ModelState::default()
+                        },
+                    );
+                }
             }
         }
 
@@ -4761,6 +5225,29 @@ fn build_allowlist_meta(provider: &Provider, available: &[String], meta: &Allowl
         // support and no reasoning effort, because the client config is built
         // by reading this file rather than from state — and a fact absent
         // here cannot be present there.
+        //
+        // The image flag is a bool on the client surface, so the third
+        // state — bytes accepted, answer did not show the media was read —
+        // cannot be a value there. It is named in the comment instead, and
+        // the flag stays on the "not established" side, because advertising
+        // a capability the probe did not establish is the defect this probe
+        // exists to end. A model never probed says so too.
+        let word = meta
+            .image_words
+            .get(id.as_str())
+            .map(String::as_str)
+            .unwrap_or_default();
+        match word {
+            "unclear" => out.push_str(&format!(
+                "# image support accepted but unread {}/{} (image_support=unclear)\n",
+                provider.id, id
+            )),
+            "" => out.push_str(&format!(
+                "# image support unestablished {}/{} (never probed)\n",
+                provider.id, id
+            )),
+            _ => {}
+        }
         let mut line = format!(
             "model add {} --name {}",
             shell_quote(&ref_id),
@@ -4829,10 +5316,10 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// Go: `func mediaConclusive(media map[string]map[string]mediaResult, id string) bool`.
-fn media_conclusive(media: &BTreeMap<String, BTreeMap<String, MediaResult>>, id: &str) -> bool {
+fn media_conclusive(media: &BTreeMap<String, BTreeMap<String, MediaVerdict>>, id: &str) -> bool {
     media
         .get(id)
-        .is_some_and(|model_media| model_media.values().any(|result| result.known))
+        .is_some_and(|model_media| model_media.values().any(|verdict| verdict.known()))
 }
 
 /// Go: `func withoutExcludedNonChat(models []string, catalog modelCatalog) []string`.
@@ -5218,6 +5705,10 @@ mod tests {
         status: u16,
         retry_after: u64,
         body: String,
+        /// How long the handler holds the request before answering, in
+        /// milliseconds. The per-modality probe deadline is proved with it: a
+        /// media endpoint that hangs must not hold the cycle.
+        delay_ms: u64,
     }
 
     impl Answer {
@@ -5226,6 +5717,7 @@ mod tests {
                 status: 200,
                 retry_after: 0,
                 body: body.to_string(),
+                delay_ms: 0,
             }
         }
 
@@ -5236,6 +5728,11 @@ mod tests {
 
         fn with_retry_after(mut self, seconds: u64) -> Self {
             self.retry_after = seconds;
+            self
+        }
+
+        fn with_delay_ms(mut self, delay_ms: u64) -> Self {
+            self.delay_ms = delay_ms;
             self
         }
     }
@@ -5255,6 +5752,10 @@ mod tests {
         /// The request head — the request line and every header — of each
         /// request, so a test can prove where the credential travelled.
         heads: Arc<Mutex<Vec<String>>>,
+        /// The body of each request, in order. The modality probes are
+        /// asserted on their bytes — that a real PNG went out, not a
+        /// placeholder — so the harness records what the daemon sent.
+        bodies: Arc<Mutex<Vec<String>>>,
     }
 
     impl Loopback {
@@ -5273,6 +5774,7 @@ mod tests {
                 answers: Arc::new(Mutex::new(answers)),
                 requests: Arc::new(Mutex::new(Vec::new())),
                 heads: Arc::new(Mutex::new(Vec::new())),
+                bodies: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -5297,17 +5799,24 @@ mod tests {
             self.heads.lock().unwrap().clone()
         }
 
+        /// Every request body the daemon sent, in order.
+        fn bodies(&self) -> Vec<String> {
+            self.bodies.lock().unwrap().clone()
+        }
+
         fn start(&self) {
             let listener = self.listener.try_clone().unwrap();
             let answers = Arc::clone(&self.answers);
             let requests = Arc::clone(&self.requests);
             let heads = Arc::clone(&self.heads);
+            let bodies = Arc::clone(&self.bodies);
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let answers = Arc::clone(&answers);
                     let requests = Arc::clone(&requests);
                     let heads = Arc::clone(&heads);
-                    thread::spawn(move || Self::serve(stream, answers, requests, heads));
+                    let bodies = Arc::clone(&bodies);
+                    thread::spawn(move || Self::serve(stream, answers, requests, heads, bodies));
                 }
             });
         }
@@ -5317,6 +5826,7 @@ mod tests {
             answers: Arc<Mutex<BTreeMap<(String, String), Answer>>>,
             requests: Arc<Mutex<Vec<String>>>,
             heads: Arc<Mutex<Vec<String>>>,
+            bodies: Arc<Mutex<Vec<String>>>,
         ) {
             let mut text = String::new();
             let mut buf = [0u8; 8192];
@@ -5326,12 +5836,39 @@ mod tests {
                     Ok(read) => text.push_str(&String::from_utf8_lossy(&buf[..read])),
                 }
             }
-            let first = text.lines().next().unwrap_or_default().to_string();
+            let (head, mut body) = match text.split_once("\r\n\r\n") {
+                Some((head, rest)) => (head.to_string(), rest.as_bytes().to_vec()),
+                None => (text.clone(), Vec::new()),
+            };
+            // A POST body is read to its Content-Length, so a probe's payload
+            // is recorded in full: the modality tests assert on the bytes.
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while body.len() < content_length {
+                let mut buf = [0u8; 8192];
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => body.extend_from_slice(&buf[..read]),
+                }
+            }
+            body.truncate(content_length);
+            let first = head.lines().next().unwrap_or_default().to_string();
             let mut parts = first.split_whitespace();
             let method = parts.next().unwrap_or("GET").to_string();
             let path = parts.next().unwrap_or("/").to_string();
             requests.lock().unwrap().push(format!("{method} {path}"));
-            heads.lock().unwrap().push(text.clone());
+            heads.lock().unwrap().push(head);
+            bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
             // The answer is keyed by route, not by the query string beside it,
             // so a route whose contract carries a parameter is answered the
             // same way the one without is.
@@ -5345,7 +5882,12 @@ mod tests {
                     status: 404,
                     retry_after: 0,
                     body: String::new(),
+                    delay_ms: 0,
                 });
+            if answer.delay_ms > 0 {
+                // A media endpoint that hangs, for the per-modality deadline.
+                thread::sleep(Duration::from_millis(answer.delay_ms));
+            }
             let reason = match answer.status {
                 200 => "OK",
                 401 => "Unauthorized",
@@ -5397,6 +5939,125 @@ mod tests {
             client_base_url: base_url.to_string(),
             ..Default::default()
         }
+    }
+
+    /// The image the media probe sends is a real image, not a placeholder:
+    /// an 8x8 PNG every one of whose 64 pixels is pure red, built byte by
+    /// byte in the daemon's own code. The proof is the bytes themselves,
+    /// read back the way a decoder reads them — the signature, each chunk's
+    /// CRC-32, the zlib stream's Adler-32, and every scanline's filter byte
+    /// and pixels.
+    #[test]
+    fn the_image_the_probe_sends_is_a_real_eight_by_eight_red_png() {
+        let png = tiny_red_png();
+        assert_eq!(
+            &png[..8],
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            "the PNG signature"
+        );
+        let mut cursor = 8usize;
+        let mut ihdr = None;
+        let mut pixels = 0usize;
+        while cursor + 12 <= png.len() {
+            let length = u32::from_be_bytes(png[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = png[cursor + 4..cursor + 8].try_into().unwrap();
+            let data = &png[cursor + 8..cursor + 8 + length];
+            let crc = u32::from_be_bytes(
+                png[cursor + 8 + length..cursor + 12 + length]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(
+                crc,
+                crc32(&[kind.as_slice(), data].concat()),
+                "every chunk carries its CRC-32"
+            );
+            match kind {
+                [b'I', b'H', b'D', b'R'] => {
+                    assert_eq!(&data[..4], &8u32.to_be_bytes(), "width");
+                    assert_eq!(&data[4..8], &8u32.to_be_bytes(), "height");
+                    assert_eq!(
+                        data,
+                        &[0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0],
+                        "8x8, 8-bit truecolour, no interlace"
+                    );
+                    ihdr = Some(());
+                }
+                [b'I', b'D', b'A', b'T'] => {
+                    let mut decoder = flate2::read::ZlibDecoder::new(data);
+                    let mut raw = Vec::new();
+                    std::io::Read::read_to_end(&mut decoder, &mut raw)
+                        .expect("the IDAT is a real zlib stream");
+                    assert_eq!(
+                        raw.len(),
+                        8 * (1 + 8 * 3),
+                        "eight scanlines of one filter byte and 24 pixel bytes"
+                    );
+                    for row in 0..8 {
+                        let line = &raw[row * 25..(row + 1) * 25];
+                        assert_eq!(line[0], 0, "filter type None");
+                        for column in 0..8 {
+                            let pixel = &line[1 + column * 3..1 + column * 3 + 3];
+                            assert_eq!(pixel, &[0xff, 0x00, 0x00], "every pixel is pure red");
+                            pixels += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cursor += 12 + length;
+        }
+        assert_eq!(cursor, png.len(), "the file is exactly its chunks");
+        assert!(ihdr.is_some());
+        assert_eq!(pixels, 64);
+    }
+
+    /// The audio and video fixtures are built too: a WAV with a real fmt
+    /// chunk and silent samples, an MP4 whose box sizes are true.
+    #[test]
+    fn the_audio_and_video_fixtures_are_built_bytes_with_true_sizes() {
+        let wav = tiny_silent_wav();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+            wav.len() - 8,
+            "the RIFF size covers the rest of the file"
+        );
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        // The fmt chunk's own words, read at their fixed offsets.
+        let format = u16::from_le_bytes(wav[20..22].try_into().unwrap());
+        let channels = u16::from_le_bytes(wav[22..24].try_into().unwrap());
+        let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+        let byte_rate = u32::from_le_bytes(wav[28..32].try_into().unwrap());
+        let align = u16::from_le_bytes(wav[32..34].try_into().unwrap());
+        let bits = u16::from_le_bytes(wav[34..36].try_into().unwrap());
+        assert_eq!(
+            (format, channels, rate, byte_rate, align, bits),
+            (1, 1, 8000, 8000, 1, 8),
+            "PCM, mono, 8 kHz, 8-bit"
+        );
+        assert_eq!(&wav[36..40], b"data");
+        let data_length = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(data_length, 16);
+        assert_eq!(wav.len(), 44 + 16);
+        assert!(
+            wav[44..].iter().all(|sample| *sample == 0x80),
+            "unsigned 8-bit silence"
+        );
+
+        let mp4 = tiny_mp4();
+        assert_eq!(u32::from_be_bytes(mp4[0..4].try_into().unwrap()), 24);
+        assert_eq!(&mp4[4..8], b"ftyp");
+        assert_eq!(&mp4[8..12], b"isom");
+        assert_eq!(&mp4[12..16], &0x0000_0200u32.to_be_bytes());
+        assert_eq!(&mp4[16..20], b"isom");
+        assert_eq!(&mp4[20..24], b"iso2");
+        assert_eq!(&mp4[24..28], b"mp41");
+        assert_eq!(u32::from_be_bytes(mp4[28..32].try_into().unwrap()), 16);
+        assert_eq!(&mp4[32..36], b"mdat");
+        assert_eq!(mp4.len(), 44, "every box size is the real one");
     }
 
     /// GITHUBMODELS' route answers a plain-text `OK` on every route, with or
@@ -6664,5 +7325,679 @@ mod tests {
         assert!(head.contains("x-api-key: thk_test-key"), "{head}");
         assert!(!head.contains("authorization:"), "{head}");
         drop(upstream);
+    }
+
+    // -----------------------------------------------------------------
+    // The modality probe: real bytes, a readable answer, its own deadline,
+    // and a verdict the client config is built from.
+    // -----------------------------------------------------------------
+
+    /// What the probe puts on the wire for each modality: the built fixture
+    /// as a data URL, a question whose answer names the fixture's content,
+    /// and the smallest token budget an answer fits in.
+    #[test]
+    fn the_probe_sends_the_built_fixtures_and_a_checkable_question() {
+        let png = tiny_red_png();
+        let wav = tiny_silent_wav();
+        let mp4 = tiny_mp4();
+        let upstream = Loopback::new(&[(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"message":{"content":"Red"}}]}"#),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        assert_eq!(
+            prober.probe_chat_media("org/vlm", "image", None),
+            MediaVerdict::Reads
+        );
+        let bodies = upstream.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains(&format!("data:image/png;base64,{}", base64_encode(&png))),
+            "the image part carries the built PNG: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains(r#""text":"what color is this image? answer with one word""#),
+            "the question names the answer the verdict is read from: {}",
+            bodies[0]
+        );
+        assert!(bodies[0].contains(r#""max_tokens":16"#), "{}", bodies[0]);
+
+        upstream.set_answer(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"message":{"content":"(silence)"}}]}"#),
+        );
+        assert_eq!(
+            prober.probe_chat_media("org/ears", "audio", None),
+            MediaVerdict::Reads
+        );
+        let bodies = upstream.bodies();
+        assert!(
+            bodies[1].contains(&format!(
+                r#""data":"{}","format":"wav""#,
+                base64_encode(&wav)
+            )),
+            "the audio part carries the built WAV: {}",
+            bodies[1]
+        );
+
+        upstream.set_answer(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"message":{"content":"a street"}}]}"#),
+        );
+        assert_eq!(
+            prober.probe_chat_media("org/eyes", "video", None),
+            MediaVerdict::Reads
+        );
+        let bodies = upstream.bodies();
+        assert!(
+            bodies[2].contains(&format!("data:video/mp4;base64,{}", base64_encode(&mp4))),
+            "the video part carries the built MP4: {}",
+            bodies[2]
+        );
+
+        // A modality the probe has no fixture for never reaches the wire.
+        assert_eq!(
+            prober.probe_chat_media("org/x", "depth-map", None),
+            MediaVerdict::Unknown
+        );
+        assert_eq!(upstream.bodies().len(), 3, "no request was sent");
+    }
+
+    /// The three states a model can be in, and the fourth the two booleans
+    /// Go carried could not express. Go's TestProbeChatMedia covered the
+    /// first two and the inconclusive case; the third is the port's own.
+    #[test]
+    fn the_probe_reads_the_answer_not_only_the_status() {
+        let cases: Vec<(&str, u16, &str, MediaVerdict)> = vec![
+            // Reads: the answer names what the fixture contains.
+            (
+                "image",
+                200,
+                r#"{"choices":[{"message":{"content":"Red"}}]}"#,
+                MediaVerdict::Reads,
+            ),
+            (
+                "image",
+                200,
+                r#"{"choices":[{"message":{"content":"It is a solid **red** square."}}]}"#,
+                MediaVerdict::Reads,
+            ),
+            (
+                "audio",
+                200,
+                r#"{"choices":[{"message":{"content":"Silence. No speech in the audio."}}]}"#,
+                MediaVerdict::Reads,
+            ),
+            // Rejected: the provider named the modality.
+            (
+                "image",
+                400,
+                r#"{"error":{"message":"This model does not support image data."}}"#,
+                MediaVerdict::Rejected,
+            ),
+            (
+                "image",
+                400,
+                r#"{"object":"error","message":"Your model does not support multi-modal inputs"}"#,
+                MediaVerdict::Rejected,
+            ),
+            (
+                "audio",
+                400,
+                r#"{"error":{"message":"Audio input was provided but the model does not have an audio tower."}}"#,
+                MediaVerdict::Rejected,
+            ),
+            (
+                "video",
+                400,
+                r#"{"error":{"message":"This model does not support video input."}}"#,
+                MediaVerdict::Rejected,
+            ),
+            // An image-only model rejects the text part: the modality was
+            // accepted, which is the reading Go took.
+            (
+                "image",
+                400,
+                r#"{"object":"error","message":"Content cannot be a plain string. The model does not support text input."}"#,
+                MediaVerdict::Reads,
+            ),
+            // The third state: the bytes were accepted and the answer did
+            // not show the media was read.
+            (
+                "image",
+                200,
+                r#"{"choices":[{"message":{"content":"I'm an AI assistant and I cannot see images."}}]}"#,
+                MediaVerdict::AcceptedButUnread,
+            ),
+            (
+                "image",
+                200,
+                r#"{"choices":[{"message":{"content":"Sure! How can I help you today?"}}]}"#,
+                MediaVerdict::AcceptedButUnread,
+            ),
+            (
+                "video",
+                200,
+                r#"{"choices":[{"message":{"content":"As a text-based language model, I cannot watch videos."}}]}"#,
+                MediaVerdict::AcceptedButUnread,
+            ),
+            // Inconclusive: rate limits, transient failures, and rejections
+            // that named no modality. The caller keeps the prior word.
+            (
+                "image",
+                429,
+                r#"{"error":{"message":"rate limited"}}"#,
+                MediaVerdict::Unknown,
+            ),
+            (
+                "image",
+                400,
+                r#"{"error":{"message":"max_tokens too large"}}"#,
+                MediaVerdict::Unknown,
+            ),
+            (
+                "image",
+                500,
+                r#"{"error":{"message":"internal"}}"#,
+                MediaVerdict::Unknown,
+            ),
+            ("image", 200, r#"{"choices":[]}"#, MediaVerdict::Unknown),
+        ];
+        for (modality, status, body, want) in cases {
+            let upstream = Loopback::new(&[(
+                "POST",
+                "/v1/chat/completions",
+                Answer::ok(body).with_status(status),
+            )]);
+            let base_url = upstream.base_url();
+            upstream.start();
+            let prober = Prober::new(new_http_client(2), &base_url, "test-key");
+            let got = prober.probe_chat_media("org/m", modality, None);
+            assert_eq!(
+                got, want,
+                "{modality} {status} {body} gave {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    /// The content-shape reading: a 200 whose answer arrives as content
+    /// parts, or as `choices[0].text`, still reads.
+    #[test]
+    fn the_answer_is_read_where_providers_put_it() {
+        let upstream = Loopback::new(&[(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"message":{"content":[{"type":"text","text":"Red"}]}}]}"#),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+        let prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        assert_eq!(
+            prober.probe_chat_media("org/parts", "image", None),
+            MediaVerdict::Reads
+        );
+        upstream.set_answer(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"text":"Crimson"}]}"#),
+        );
+        assert_eq!(
+            prober.probe_chat_media("org/legacy", "image", None),
+            MediaVerdict::Reads
+        );
+    }
+
+    /// Each modality gets its own deadline (Go's `mediaProbeContext`): a
+    /// media endpoint that hangs cannot hold a provider slot — and the
+    /// cycle — for the whole probe budget.
+    #[test]
+    fn a_hung_media_endpoint_does_not_hold_the_cycle() {
+        let upstream = Loopback::new(&[(
+            "POST",
+            "/v1/chat/completions",
+            Answer::ok(r#"{"choices":[{"message":{"content":"Red"}}]}"#).with_delay_ms(4_000),
+        )]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        prober.set_media_timeout(Duration::from_millis(250));
+        // The cycle's own deadline is minutes away: the modality's is the one
+        // that must fire.
+        let parent = Some(Stamp::now().add(Duration::from_secs(600)));
+        let started = Instant::now();
+        let verdict = prober.probe_chat_media("org/hung", "image", parent);
+        assert_eq!(
+            verdict,
+            MediaVerdict::Unknown,
+            "a hung endpoint answers nothing, so the verdict is unknown"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the per-modality deadline fired, not the cycle's: {:?}",
+            started.elapsed()
+        );
+        let requests = upstream.requests();
+        assert_eq!(requests.len(), 1, "the request was made, and abandoned");
+    }
+
+    /// A per-modality timeout never outlives the cycle it runs inside: the
+    /// parent still bounds it.
+    #[test]
+    fn the_media_deadline_never_outlives_its_parent() {
+        let prober = Prober::new(new_http_client(2), "http://127.0.0.1:1", "test-key");
+        assert_eq!(prober.media_deadline(None), None, "no parent, no bound");
+
+        let far_parent = Stamp::now().add(Duration::from_secs(600));
+        let mut prober = prober;
+        prober.set_media_timeout(Duration::from_millis(250));
+        let media = prober.media_deadline(Some(far_parent)).expect("a bound");
+        assert!(
+            media.before(far_parent),
+            "the shorter per-modality bound wins over the cycle's"
+        );
+
+        let near_parent = Stamp::now().add(Duration::from_millis(50));
+        assert_eq!(
+            prober.media_deadline(Some(near_parent)),
+            Some(near_parent),
+            "the cycle's own deadline still bounds a modality"
+        );
+
+        let unbounded = Prober::new(new_http_client(2), "http://127.0.0.1:1", "test-key");
+        assert_eq!(
+            unbounded.media_deadline(Some(far_parent)),
+            Some(far_parent),
+            "no configured per-modality timeout: the parent is the only limit"
+        );
+    }
+
+    /// Cost discipline (rule 16): the media bytes go out only for the models
+    /// the fold decided are worth probing, and a liveness pass costs nothing
+    /// extra. Go's TestProbeAllFullSkipsMediaWithoutTarget.
+    #[test]
+    fn media_bytes_are_sent_only_for_the_models_the_fold_decided() {
+        let catalog = r#"{"data":[{"id":"org/a"},{"id":"org/b"}]}"#;
+        let upstream = Loopback::new(&[
+            ("GET", "/v1/models", Answer::ok(catalog)),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Answer::ok(r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let prober = Prober::new(new_http_client(2), &base_url, "test-key");
+        let ids = vec!["org/a".to_string(), "org/b".to_string()];
+        let (results, media, _timed_out) =
+            prober.probe_all_full(&ids, 2, &BTreeMap::new(), None, &AtomicBool::new(false));
+        assert_eq!(results.len(), 2, "both models are probed for liveness");
+        assert!(media.is_empty(), "no model is a media target");
+        for body in upstream.bodies() {
+            assert!(
+                !body.contains("image_url")
+                    && !body.contains("input_audio")
+                    && !body.contains("video_url"),
+                "no media bytes were sent: {body}"
+            );
+        }
+
+        let targets: BTreeMap<String, bool> = BTreeMap::from([("org/a".to_string(), true)]);
+        let (results, media, _timed_out) =
+            prober.probe_all_full(&ids, 2, &targets, None, &AtomicBool::new(false));
+        assert_eq!(results.len(), 2);
+        let verdicts = media.get("org/a").expect("the target carries verdicts");
+        assert!(verdicts.contains_key("image"), "image was probed");
+        assert!(verdicts.contains_key("audio"), "audio was probed");
+        assert!(verdicts.contains_key("video"), "video was probed");
+        assert!(
+            !media.contains_key("org/b"),
+            "a model the fold did not name is not probed for media"
+        );
+        let media_bodies = upstream
+            .bodies()
+            .into_iter()
+            .filter(|body| body.contains("image_url"))
+            .count();
+        assert_eq!(media_bodies, 1, "exactly one model's image bytes went out");
+    }
+
+    /// The fold: what the probe established reaches the state and the client
+    /// config; the third state is reported rather than collapsed; an
+    /// inconclusive probe does not un-establish what an earlier one paid for.
+    #[test]
+    fn the_fold_records_what_the_probe_established_and_keeps_what_it_did_not() {
+        let now = Stamp::now();
+        let models = vec![
+            "org/reads".to_string(),
+            "org/blind".to_string(),
+            "org/refuses".to_string(),
+            "org/quiet".to_string(),
+        ];
+        let results: BTreeMap<String, ProbeResult> = models
+            .iter()
+            .map(|id| (id.clone(), ProbeResult::Ok))
+            .collect();
+        let media: BTreeMap<String, BTreeMap<String, MediaVerdict>> = BTreeMap::from([
+            (
+                "org/reads".to_string(),
+                BTreeMap::from([("image".to_string(), MediaVerdict::Reads)]),
+            ),
+            (
+                "org/blind".to_string(),
+                BTreeMap::from([("image".to_string(), MediaVerdict::AcceptedButUnread)]),
+            ),
+            (
+                "org/refuses".to_string(),
+                BTreeMap::from([("image".to_string(), MediaVerdict::Rejected)]),
+            ),
+            (
+                "org/quiet".to_string(),
+                BTreeMap::from([("image".to_string(), MediaVerdict::Unknown)]),
+            ),
+        ]);
+        let prev = ProviderState {
+            models: BTreeMap::from([
+                (
+                    "org/quiet".to_string(),
+                    ModelState {
+                        image_support: "yes".to_string(),
+                        ..ModelState::default()
+                    },
+                ),
+                (
+                    "org/refuses".to_string(),
+                    ModelState {
+                        image_support: "yes".to_string(),
+                        ..ModelState::default()
+                    },
+                ),
+            ]),
+            ..ProviderState::default()
+        };
+
+        let plan = compute_plan_timed_with_errors(
+            &prev,
+            &models,
+            &results,
+            &media,
+            now,
+            Duration::from_secs(3600),
+            None,
+        );
+        assert_eq!(plan.state.models["org/reads"].image_support, "yes");
+        assert_eq!(
+            plan.state.models["org/blind"].image_support, "unclear",
+            "the third state is a word of its own, not a yes or a no"
+        );
+        assert_eq!(plan.state.models["org/refuses"].image_support, "no");
+        assert_eq!(
+            plan.state.models["org/quiet"].image_support, "yes",
+            "an inconclusive probe keeps the word the earlier probe established"
+        );
+
+        // What the client config is then built from: true only for the
+        // model that reads, and a comment naming the gap or the third state
+        // wherever the flag is not an established yes.
+        let meta = meta_from_state(&plan.state);
+        let provider = account_provider("probe1", "http://127.0.0.1:1");
+        let rc = build_allowlist_meta(&provider, &models, &meta);
+        let reads = rc
+            .lines()
+            .find(|line| line.contains("org/reads"))
+            .expect("the model is registered");
+        assert!(reads.contains("--supports-images true"), "{reads}");
+        assert!(
+            rc.contains("model add probe1/org/blind --name org/blind --supports-images false"),
+            "the third state is not advertised as a capability: {rc}"
+        );
+        assert!(
+            rc.contains(
+                "# image support accepted but unread probe1/org/blind (image_support=unclear)"
+            ),
+            "and it is named rather than hidden: {rc}"
+        );
+        assert!(
+            rc.contains("model add probe1/org/refuses --name org/refuses --supports-images false"),
+            "{rc}"
+        );
+        assert!(
+            !rc.contains("# image support"),
+            "an established no carries no gap to report: {rc}"
+        );
+    }
+
+    /// The declared capability is a floor, not a ceiling: a provider that
+    /// says `capabilities.vision: true` is stating a fact, and a probe's
+    /// conclusive verdict always wins over it (a wrong declaration cannot
+    /// outlive one probe cycle). Its absence still means nothing — which is
+    /// why the probe exists.
+    #[test]
+    fn a_declared_vision_capability_is_a_floor_and_the_probe_still_wins() {
+        let mut state = ProviderState {
+            models: BTreeMap::from([
+                ("org/declared".to_string(), ModelState::default()),
+                (
+                    "org/probed-no".to_string(),
+                    ModelState {
+                        image_support: "no".to_string(),
+                        ..ModelState::default()
+                    },
+                ),
+            ]),
+            ..ProviderState::default()
+        };
+        let mut catalog = ModelCatalog::default();
+        catalog.vision.insert("org/declared".to_string(), true);
+        catalog.vision.insert("org/probed-no".to_string(), true);
+
+        apply_catalog_meta(&mut state, &catalog);
+        assert_eq!(
+            state.models["org/declared"].image_support, "yes",
+            "the provider's own statement is a fact, not a hint to ignore"
+        );
+        assert_eq!(
+            state.models["org/probed-no"].image_support, "no",
+            "a conclusive probe beats the declaration: it sent the bytes"
+        );
+    }
+
+    /// End to end: a model that answers about the image stops being
+    /// registered as blind. This is the Phase 1 defect — the state file said
+    /// `image_support: ""` and every client config said `--supports-images
+    /// false` for a model that takes images.
+    #[test]
+    fn a_model_that_reads_images_is_registered_as_taking_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let upstream = Loopback::new(&[
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"org/a"}]}"#),
+            ),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Answer::ok(r#"{"choices":[{"message":{"content":"Red"}}]}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("bespoke1", &base_url)];
+        let (logger, _lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        assert!(
+            report.providers[0].applied,
+            "{:?} requests: {:?}",
+            report.providers[0].reason,
+            upstream.requests()
+        );
+
+        let state_path = tmp.path().join("state/providers/bespoke1.state.json");
+        let state_text = std::fs::read_to_string(&state_path).expect("the state was saved");
+        let state: serde_json::Value = serde_json::from_str(&state_text).unwrap();
+        assert_eq!(
+            state["models"]["org/a"]["image_support"], "yes",
+            "the probe established it from the bytes the model answered about"
+        );
+
+        let rc = std::fs::read_to_string(config_dir.join("bespoke1-models.rc"))
+            .expect("the allowlist was written");
+        assert!(
+            rc.contains("--supports-images true"),
+            "the client config stops saying false: {rc}"
+        );
+        assert!(
+            !rc.contains("# image support"),
+            "an established capability carries no gap comment: {rc}"
+        );
+    }
+
+    /// The third state end to end: the bytes were accepted, the answer did
+    /// not show the image was read, and every surface says so — the state
+    /// file's word, the rc comment, and the daemon's log line — while the
+    /// client flag stays on the not-established side.
+    #[test]
+    fn a_model_that_takes_the_bytes_but_cannot_read_them_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let upstream = Loopback::new(&[
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"org/a"}]}"#),
+            ),
+            (
+                "POST",
+                "/v1/chat/completions",
+                Answer::ok(
+                    r#"{"choices":[{"message":{"content":"I'm an AI assistant and I cannot see images."}}]}"#,
+                ),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("bespoke1", &base_url)];
+        let (logger, lines) = capturing_logger();
+        let service = Service::new(cfg, logger).unwrap();
+
+        let report = service.run_cycle();
+        assert!(
+            report.providers[0].applied,
+            "{:?}",
+            report.providers[0].reason
+        );
+
+        let state_path = tmp.path().join("state/providers/bespoke1.state.json");
+        let state_text = std::fs::read_to_string(&state_path).expect("the state was saved");
+        let state: serde_json::Value = serde_json::from_str(&state_text).unwrap();
+        assert_eq!(
+            state["models"]["org/a"]["image_support"], "unclear",
+            "the third state survives in the state file"
+        );
+
+        let rc = std::fs::read_to_string(config_dir.join("bespoke1-models.rc"))
+            .expect("the allowlist was written");
+        assert!(
+            rc.contains("model add bespoke1/org/a --name org/a --supports-images false"),
+            "a capability nobody established is not advertised: {rc}"
+        );
+        assert!(
+            rc.contains(
+                "# image support accepted but unread bespoke1/org/a (image_support=unclear)"
+            ),
+            "and the third state is named where an operator reads it: {rc}"
+        );
+
+        let log = lines.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+        assert!(
+            log.contains("\"msg\":\"media probe accepted the bytes but could not read them\""),
+            "the daemon says so in the log: {log}"
+        );
+        assert!(log.contains("\"model\":\"org/a\""), "{log}");
+    }
+
+    /// The cadence: the media bytes are a provider call, so the fold decides
+    /// who is worth one, and a model no modality has answered for keeps
+    /// being asked until one does — the recheck window is never consumed by
+    /// silence, which is how a capability stays hidden for six hours.
+    #[test]
+    fn a_model_no_modality_answered_for_keeps_being_probed_on_every_cycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let upstream = Loopback::new(&[
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"org/a"}]}"#),
+            ),
+            (
+                "POST",
+                "/v1/chat/completions",
+                // A live model whose answer carries no text: liveness reads
+                // the non-empty choices, and every modality probe reads
+                // "inconclusive" — exactly Go's rate-limited case.
+                Answer::ok(r#"{"choices":[{"message":{"role":"assistant"}}]}"#),
+            ),
+        ]);
+        let base_url = upstream.base_url();
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &base_url);
+        cfg.config_dir = config_dir.to_string_lossy().to_string();
+        cfg.providers = vec![account_provider("bespoke1", &base_url)];
+        let service = Service::new(cfg, Logger::default_logger()).unwrap();
+
+        let first = service.run_cycle();
+        assert!(
+            first.providers[0].applied,
+            "{:?}",
+            first.providers[0].reason
+        );
+        let media_requests = || {
+            upstream
+                .bodies()
+                .into_iter()
+                .filter(|body| body.contains("image_url"))
+                .count()
+        };
+        assert_eq!(media_requests(), 1, "the new model was probed");
+
+        let second = service.run_cycle();
+        assert!(
+            second.providers[0].applied,
+            "{:?}",
+            second.providers[0].reason
+        );
+        assert_eq!(
+            media_requests(),
+            2,
+            "a model no modality answered for is asked again rather than left \
+             unestablished until the recheck window elapses"
+        );
     }
 }

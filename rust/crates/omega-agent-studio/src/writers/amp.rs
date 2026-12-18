@@ -161,57 +161,18 @@ fn entry_value(server: &ServerSpec, skipped: &mut Vec<Skipped>) -> Option<serde_
     Some(serde_json::Value::Object(value))
 }
 
-/// Blanks out JSONC comments so the document can be fed to a strict JSON
-/// parser for the pre-read, without moving any byte the merge will edit.
-/// (`crate::writers::merge`'s own stripper is private; a nested-key client
-/// needs one, and this is the same rule. Reported to the merge's owner.)
+/// Blanks out JSONC comments so the document can be fed to a strict JSON parser
+/// for the pre-read, without moving any byte the merge will edit — now the
+/// shared stripper, so amp no longer hand-rolls a fourth copy of the
+/// string-aware rule. (`crate::writers::merge`'s own stripper is private; a
+/// nested-key client needs one, and this is the same rule, shared.)
+///
+/// Comments only, never a trailing comma: the pre-read mirrors what the merge
+/// has always accepted, which is `crate::recovery::strip_jsonc_comments`. An
+/// unterminated block comment is the one form that reader refuses; it becomes an
+/// empty string here, which the parse below reads as a refusal to overwrite.
 fn strip_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    let mut in_string = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => {
-                in_string = true;
-                out.push(b as char);
-                i += 1;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < bytes.len()
-                    && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/'))
-                {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            _ => {
-                out.push(b as char);
-                i += 1;
-            }
-        }
-    }
-    out
+    crate::recovery::strip_jsonc_comments(src).unwrap_or_default()
 }
 
 /// The descriptor from the settings entry, unadjusted: the entry's path, its

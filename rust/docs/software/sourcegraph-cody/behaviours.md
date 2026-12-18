@@ -26,7 +26,7 @@ pagination, idempotency, and every scenario that changes what a call should do.
 | Fixture endpoints | The e2e mock exposes `/.api/client-config`, `/.api/completions/stream`, `/.api/completions/code`, `/.test/completions/triggerRateLimit[/free\|/pro\|/enterprise]` | The gateway surface Cody expects: client-config + completions/stream + completions/code | Cody `vscode/test/fixtures/mock-server.ts` |
 | client-config flags | `/.api/client-config` returns `chatEnabled`, `autoCompleteEnabled`, `customCommandsEnabled`, `attributionEnabled`, `attribution`, `modelsAPIEnabled` (when server-sent LLMs are configured), `userShouldUseEnterprise` | Feature gating is server-driven | Cody `vscode/test/fixtures/mock-server.ts` (lines 391-410) |
 | Auth path | Dotcom/enterprise auth via `lib/shared/src/auth` (+ referral tokens); `AvailabilityError` vs credential errors are distinguished deliberately | An unreachable endpoint is not an auth failure | Cody `lib/shared/src/sourcegraph-api/errors.ts` |
-| Token storage | The Cody Agent's `AgentSecretStorage.ts` stores agent secrets; the Copilot adapter path in codecompanion reads the same GitHub Copilot credential files (`hosts.json`/`apps.json`/`auth.db`) | Credential lookup is layered across Cody and Copilot CLIs | Cody repo tree (`agent/src/AgentSecretStorage.ts`), codecompanion's copilot token module for the shared format |
+| Token storage | The Cody Agent's secret storage implements VS Code's `SecretStorage`: `AgentStatelessSecretStorage` keeps secrets in a per-process in-memory map, and `AgentClientManagedSecretStorage` delegates to the agent process over the JSON-RPC channel (`secrets/get`, `secrets/store`, `secrets/delete`) — so the agent binary owns the secret bytes, not the extension. | Credential custody for the Cody Agent is the agent process, reached through a documented RPC surface. | Cody `agent/src/AgentSecretStorage.ts` in `sourcegraph/cody-public-snapshot` (the reachable Cody source — `sourcegraph/cody` itself 404s; see the note below) — classes `AgentStatelessSecretStorage` and `AgentClientManagedSecretStorage` |
 | Error identity across module boundaries | `isRateLimitError` accepts both `instanceof RateLimitError` and `name === 'RateLimitError'` because `instanceof` failed in `autocomplete/execute` — the class is re-exported across bundles | Rate-limit detection must not rely on `instanceof` alone | Cody `lib/shared/src/sourcegraph-api/errors.ts` (comment at `isRateLimitError`) |
 | Telemetry events | The chat rate-limit e2e expects events including `cody.abuseUsageLimitCTA:shown` and `cody.extension:installed`, `cody.auth.login:firstEver`, etc. | Rate-limit display is itself an instrumented event | Cody `vscode/test/e2e/chat-rateLimit.test.ts` |
 
@@ -37,3 +37,25 @@ pagination, idempotency, and every scenario that changes what a call should do.
 - **The Cody Agent (new client) behaviours** — the `agent/` TypeScript sources and
   the Rust binary were not inspected.
 - **Cody CLI exit codes** — not found.
+
+## Source reachability note (2026-12-17)
+
+Every `Cody <path>` citation in this folder is a path in the Cody monorepo. As of
+2026-12-17 `github.com/sourcegraph/cody` returns **404** — the monorepo is no longer
+publicly reachable under that name. The paths still resolve in
+**`sourcegraph/cody-public-snapshot`** (archived; contains `vscode/package.json`,
+`lib/shared/src/…`, `vscode/src/configuration.ts`, `vscode/test/fixtures/mock-server.ts`,
+`agent/src/AgentSecretStorage.ts` and `.vscode/cody.json` — every path cited here — and
+was re-checked against this folder's rows on 2026-12-17: e.g. `errors.ts` really carries
+the `isRateLimitError` comment about `instanceof` failing). Treat that snapshot as the
+citation of record until a successor repository is published; a row whose path is absent
+from the snapshot should be re-marked unverified rather than assumed.
+
+One row was corrected on 2026-12-17 for **cross-client contamination**: the token-storage
+row's second half ("the Copilot adapter path in codecompanion reads the same GitHub
+Copilot credential files (`hosts.json`/`apps.json`/`auth.db`") was sourced from
+codecompanion.nvim's adapter. Verified against the Cody snapshot: **no Cody source
+references `hosts.json`, `apps.json` or `auth.db`** — Cody's own credential surface is the
+`AgentSecretStorage` pair described in the row. The GitHub-Copilot credential-file lookup
+is codecompanion.nvim's behaviour and is documented there
+(`rust/docs/software/codecompanionnvim/behaviours.md`, messages.md), not here.

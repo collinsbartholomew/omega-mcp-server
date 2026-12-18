@@ -218,6 +218,16 @@ pub trait BridgeRuntime: Send + Sync + 'static {
 /// Go: `startBridge(ctx, cfg, logger) context.CancelFunc`.
 pub struct StartedBridge {
     running: Arc<AtomicBool>,
+    /// The runtime the thread serves through, kept so `stop` can end the
+    /// serve loop. The `running` flag alone cannot: the thread reads it
+    /// once, before `serve`, and the accept loop inside checks no other
+    /// flag but the runtime's own stop. Without this field a stop that
+    /// lands while the bridge is serving joins a thread that can never
+    /// finish — the deadlock that froze a running daemon's first settings
+    /// reload, which is how one deployment stopped applying config, stopped
+    /// probing and stopped discovering providers while its bridge kept
+    /// serving the stale catalog.
+    runtime: Option<Arc<dyn BridgeRuntime>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -226,6 +236,13 @@ impl StartedBridge {
     /// followed by a goroutine exit does.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        // The flag stops the thread only before it serves; once inside the
+        // accept loop, the runtime's own stop is what returns it. Go's
+        // cancel function reaches the server through the context; this is
+        // the port's equivalent reach.
+        if let Some(runtime) = &self.runtime {
+            runtime.stop();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -245,6 +262,7 @@ pub fn start_bridge(
     if !cfg.bridge_enabled {
         return StartedBridge {
             running: Arc::new(AtomicBool::new(true)),
+            runtime: None,
             handle: None,
         };
     }
@@ -255,12 +273,16 @@ pub fn start_bridge(
         );
         return StartedBridge {
             running: Arc::new(AtomicBool::new(true)),
+            runtime: None,
             handle: None,
         };
     };
     let running = Arc::new(AtomicBool::new(true));
     let flag = Arc::clone(&running);
     let runtime = Arc::clone(&runtime);
+    // The guard keeps a handle on the runtime so `stop` can reach the serve
+    // loop; the clone above belongs to the thread.
+    let guard_runtime = Arc::clone(&runtime);
     let cfg = cfg.clone();
     let logger = Arc::clone(logger);
     let handle = std::thread::Builder::new()
@@ -291,7 +313,11 @@ pub fn start_bridge(
             }
         })
         .ok();
-    StartedBridge { running, handle }
+    StartedBridge {
+        running,
+        runtime: Some(guard_runtime),
+        handle,
+    }
 }
 
 /// One pass of the idle loop, under the daemon lock.
@@ -1613,5 +1639,55 @@ mod tests {
         assert!(taken.is_ok(), "the wait proceeds once the sync lets go");
         drop(taken);
         bridge.stop();
+    }
+
+    /// Stopping a bridge that is genuinely serving must end it through the
+    /// runtime's own stop, not through a flag the serve loop never reads.
+    ///
+    /// The test above sets the fake's `done` by hand before stopping, so it
+    /// cannot see this. A guard that only sets its own `running` flag and
+    /// joins hangs here forever: the serve loop reads no flag but the
+    /// runtime's. That is the reload deadlock a running daemon hit — the
+    /// first settings reload called `old.stop()` inside the reload arm, the
+    /// join never returned, and everything behind it (cycles, refreshes,
+    /// reloads, provider discovery) stopped while the stale bridge went on
+    /// serving. The stop runs on its own thread, so a regression fails this
+    /// test instead of hanging the suite.
+    #[test]
+    fn stopping_a_serving_bridge_returns_rather_than_hanging() {
+        let served = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let runtime: Arc<dyn BridgeRuntime> = Arc::new(ServingFake {
+            served: Arc::clone(&served),
+            done: Arc::clone(&done),
+        });
+        let cfg = Config {
+            bridge_enabled: true,
+            ..Config::default()
+        };
+        let logger = Arc::new(Logger::default_logger());
+        let mut bridge = start_bridge(&cfg, &logger, Some(runtime));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !served.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the fake bridge must reach serve before the stop is tested"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Nothing outside the stop sets `done`: reaching the serve loop is
+        // entirely the guard's job.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            bridge.stop();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "stop() did not return: the guard set its own flag and joined a \
+             serve loop that reads no flag, which is the reload deadlock"
+        );
     }
 }

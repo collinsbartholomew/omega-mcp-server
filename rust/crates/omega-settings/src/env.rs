@@ -634,6 +634,35 @@ fn apply_env_rest(settings: &mut Settings, lookup: &dyn Fn(&str) -> String) -> R
         "OMEGA_BRIDGE_OVERLOAD_BENCH_SECONDS",
         1_000_000_000,
     )?;
+    // The rate-limit queue's four knobs, each with the floor below which it
+    // stops bounding anything: a gate of a second would re-offer before the
+    // provider's own window opens, and a capacity or retry count of zero
+    // turns the queue off (which is a setting, so the floor is zero and the
+    // bridge reads it as "no queue").
+    set_seconds(
+        &mut settings.bridge.throttle_gate,
+        lookup,
+        "OMEGA_BRIDGE_THROTTLE_GATE_SECONDS",
+        1_000_000_000,
+    )?;
+    set_seconds(
+        &mut settings.bridge.limit_queue,
+        lookup,
+        "OMEGA_BRIDGE_LIMIT_QUEUE_SECONDS",
+        1_000_000_000,
+    )?;
+    set_int(
+        &mut settings.bridge.limit_queue_capacity,
+        lookup,
+        "OMEGA_BRIDGE_LIMIT_QUEUE_CAPACITY",
+        0,
+    )?;
+    set_int(
+        &mut settings.bridge.limit_queue_retries,
+        lookup,
+        "OMEGA_BRIDGE_LIMIT_QUEUE_RETRIES",
+        0,
+    )?;
     set_seconds(
         &mut settings.bridge.accept_poll,
         lookup,
@@ -918,6 +947,13 @@ mod tests {
                 ("OMEGA_BRIDGE_CALL_TIMEOUT_SECONDS", "600"),
                 ("OMEGA_BRIDGE_WARMUP_BUDGET_SECONDS", "45"),
                 ("OMEGA_BRIDGE_OVERLOAD_BENCH_SECONDS", "15"),
+                // The rate-limit queue's four knobs, the same one-off
+                // channel. Zero is a setting for the capacity and the
+                // retries (no queue, no re-offers) and is held.
+                ("OMEGA_BRIDGE_THROTTLE_GATE_SECONDS", "7"),
+                ("OMEGA_BRIDGE_LIMIT_QUEUE_SECONDS", "25"),
+                ("OMEGA_BRIDGE_LIMIT_QUEUE_CAPACITY", "16"),
+                ("OMEGA_BRIDGE_LIMIT_QUEUE_RETRIES", "1"),
                 ("OMEGA_BRIDGE_ACCEPT_POLL_SECONDS", "2"),
                 ("OMEGA_BRIDGE_MAX_CONNECTIONS", "128"),
                 ("OMEGA_BRIDGE_READ_TIMEOUT_SECONDS", "30"),
@@ -931,6 +967,10 @@ mod tests {
         assert_eq!(settings.bridge.call_timeout.0, 600 * second);
         assert_eq!(settings.bridge.warmup_budget.0, 45 * second);
         assert_eq!(settings.bridge.overload_bench.0, 15 * second);
+        assert_eq!(settings.bridge.throttle_gate.0, 7 * second);
+        assert_eq!(settings.bridge.limit_queue.0, 25 * second);
+        assert_eq!(settings.bridge.limit_queue_capacity, 16);
+        assert_eq!(settings.bridge.limit_queue_retries, 1);
         assert_eq!(settings.bridge.accept_poll.0, 2 * second);
         assert_eq!(settings.bridge.max_connections, 128);
         assert_eq!(settings.bridge.read_timeout.0, 30 * second);

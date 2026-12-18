@@ -1,0 +1,39 @@
+# Headless mode | Junie Documentation — vendored excerpt (Junie documentation)
+
+Upstream page: https://junie.jetbrains.com/docs/junie-headless.html
+Fetched 2026-12-17 from the live page; page revision date in the page footer: 15 December 2026.
+sha256 of the raw upstream HTML: 5132e6c6ccb3ebc0b40d39a5cd4feb56a7a41a4dfa34dbb84114a61354733c60
+Complete text of the page's main content region (site navigation, scripts and styles
+dropped), section headings preserved. Quoted verbatim; the rust/docs/software/junie
+rows cite these sections by heading.
+
+---
+
+Junie Help
+ Headless mode
+ You can run Junie CLI in headless mode without interactive UI in CI/CD environments and build pipelines. Such integration will automatically trigger AI code reviews or other prompts as part of your CI or build pipeline.
+ Installation
+ curl -fsSL https://junie.jetbrains.com/install.sh | bash
+ powershell -NoProfile -Command "iex (irm 'https://junie.jetbrains.com/install.ps1')"
+ Authentication token
+ Junie CLI requires an authentication token to run. To generate a personal token, go to junie.jetbrains.com/cli . Note that Junie API-key authentication does not include Junie Lite .
+ For organizations using AI Seats in JetBrains Console, you can authenticate headlessly with a JetBrains Console Service Account that has been granted AI access. Set JUNIE_SERVICE_ACCOUNT_ID and JUNIE_SERVICE_ACCOUNT_SECRET (and optionally JUNIE_WORKSPACE_ID to target a non-default workspace):
+JUNIE_SERVICE_ACCOUNT_ID="..." JUNIE_SERVICE_ACCOUNT_SECRET="..." junie "Review and fix any code quality issues in the latest commit"
+ Service account credentials are used in memory for the current run only and are never persisted to disk or the system keychain.
+ Usage
+ Authenticate Junie CLI using the --auth option and run the junie command with your prompt as a positional argument:
+junie --auth="$JUNIE_API_KEY" "Review and fix any code quality issues in the latest commit"
+ To make the task's prompt text, token count, and cost available to scripts after the run, add --log-prompt-usage . Junie appends a structured line to <Junie Home>/logs/log-prompt-<date>-pid-<pid>.log ; the option can also be enabled with JUNIE_LOG_PROMPT_USAGE=true .
+junie --auth="$JUNIE_API_KEY" --log-prompt-usage "Review and fix any code quality issues in the latest commit"
+ To list all available command options, run:
+junie --help
+ For the full list of available options and environment variables, see reference .
+ Project trust
+ Both interactive and non-interactive launches (one-shot prompts, piped-input tasks, ACP, Gateway, and child repository roots) enforce project trust before loading <project>/.junie inputs (configuration, MCP servers, extensions, agents, commands, skills, and guidelines).
+ If the workspace has a valid stored trust marker under <Junie Home>/trust (or is a verified linked Git worktree of a trusted repository), Junie loads its .junie configuration automatically. Otherwise, Junie isolates <project>/.junie in a temporary directory and prints a notice to stderr .
+ In trusted CI/CD pipelines or automation where interactive trust prompts cannot run, opt in for the current process with --trust-project or JUNIE_TRUST_PROJECT=true :
+junie --auth="$JUNIE_API_KEY" --trust-project "Review and fix any code quality issues in the latest commit"
+ --trust-project ( JUNIE_TRUST_PROJECT=true ) applies only to the current process without writing persistent markers under <Junie Home>/trust , and still refuses to trust the user home directory. Ambient CI=true is intentionally not auto-trusted because fork pull request workflows also set CI=true on untrusted checkouts.
+ To persist trust on a developer machine, start junie interactively and select Trust this project or Trust all projects in <parent> . Delete the corresponding marker under <Junie Home>/trust to revoke exact or inherited parent trust for the next launch.
+ 15 December 2026
+ Cache management CLI reference

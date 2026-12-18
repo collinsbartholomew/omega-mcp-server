@@ -1,0 +1,212 @@
+# config.json | Junie Documentation — vendored excerpt (Junie documentation)
+
+Upstream page: https://junie.jetbrains.com/docs/junie-cli-configuration.html
+Fetched 2026-12-17 from the live page; page revision date in the page footer: 15 December 2026.
+sha256 of the raw upstream HTML: 60b4da30c7c0ba8dea8cd0fe58e2f46b636de40556bf90700753a5a5d0e0de92
+Complete text of the page's main content region (site navigation, scripts and styles
+dropped), section headings preserved. Quoted verbatim; the rust/docs/software/junie
+rows cite these sections by heading.
+
+---
+
+Junie Help
+ config.json
+ Junie CLI can load settings from JSON configuration files in addition to command-line flags and environment variables. Configuration files are useful when you want to keep shared project defaults in the repository or define personal defaults once for all projects.
+ Default configuration locations
+ By default, Junie CLI looks for config.json in these locations:
+ User scope : ~/.junie/config.json 
+ Project scope : <project-root>/.junie/config.json 
+ The project-level configuration is intended for settings that should be shared with the whole team. The user-level configuration is intended for personal defaults on your machine.
+ Project trust
+ Interactive Junie CLI sessions ask for a trust decision before loading project configuration from a project that has no valid stored trust marker:
+ Keep untrusted — continue with isolated temporary project Junie storage.
+ Trust this project — trust only the canonical project directory.
+ Trust all projects in <parent> — trust the canonical parent directory and projects below it.
+ Junie canonicalizes project and scope paths and resolves symbolic links before evaluating trust. Exact trust applies only to that project. Parent trust applies to projects at or below the displayed canonical parent, using path-aware containment rather than string-prefix matching. A valid exact or ancestor marker lets a matching project start without another prompt.
+ An untrusted project remains the workspace for ordinary file operations, but Junie does not implicitly load project configuration, MCP servers, hooks, extensions, models, plans, demos, custom agents or commands, skills, root or project Junie guidelines, project memory, or automatic migration/onboarding sources. Instead, Junie uses a writable temporary project Junie directory outside the repository. MCP servers, skills, and commands added during the session use that directory and are removed when the CLI process closes. Global sources under Junie Home remain enabled.
+ After the interactive UI opens an untrusted project, its startup header explains that project files remain available while project-provided Junie configuration is not loaded.
+ Paths supplied explicitly through CLI options or environment variables, including --config-location , remain enabled because the user selected them deliberately.
+ Junie stores only a project-trust authentication key in macOS Keychain, Windows Credential Manager, or Linux Secret Service. If native secure storage is unavailable or unusable, the key is kept in an owner-only authentication-key file inside the same trust directory instead, so your decision is remembered on headless machines and in containers. Each exact-project or parent-directory scope has a separate authenticated marker under <Junie Home>/trust ; the default location is ~/.junie/trust . The marker contains its kind and canonical path, but cannot grant trust unless its integrity code matches that key. Deleting an exact marker revokes that project; deleting a parent marker revokes inherited trust for projects below it on the next CLI process. Keeping a project untrusted does not create a denial marker.
+ If a marker still cannot be written and verified, the trust selection applies to the current run only, and Junie says so once so that you know it will ask again next launch. Neither the key nor trust markers are written to settings.json or the plaintext secure_credentials.json fallback.
+ Interactive UI launches always resolve project trust and prompt when no valid exact-project, ancestor, or verified linked Git worktree marker exists. Non-interactive JSON, ACP, and Gateway launches (as well as child repository roots) also enforce project trust: if no valid trust marker or verified linked Git worktree trust exists, they keep the project untrusted and isolate <project-root>/.junie (printing a notice to stderr in headless runs when .junie files are skipped). In trusted automation or CI pipelines, pass --trust-project or set JUNIE_TRUST_PROJECT=true to trust the project directory for the current process without writing persistent trust markers (the user home directory is never trusted, and ambient CI=true does not grant trust automatically).
+ Configuration precedence
+ config.json layers are merged together, and command-line flags override their values. When the same setting is defined in multiple layers, Junie resolves it in this order (highest priority first):
+ Command-line flags
+ Inline JSON from the JUNIE_PROXY_CONFIG environment variable
+ Explicit configuration files passed with --config-location (later files override earlier ones)
+ Project configuration from <project-root>/.junie/config.json when the CLI project is trusted
+ User configuration from ~/.junie/config.json 
+ For example, if ~/.junie/config.json sets "model": "sonnet" , the project config sets "model": "gpt" , and you run junie --model opus , the effective model is opus .
+ User settings stored in ~/.junie/settings.json are a separate channel and are not part of this config.json merge. There is no single global precedence across both channels: settings such as the model, provider, brave mode, and effort each resolve through their own consumer path, so a value from config.json does not simply override, or get overridden by, a value from settings.json .
+ Add extra configuration files
+ To load additional configuration files, use --config-location . You can specify it multiple times:
+junie \
+ --config-location /opt/company/junie/config.json \
+ --config-location ./configs/junie.local.json
+ Explicit configuration locations are loaded even when the CLI project is untrusted.
+ To disable loading from the default user and project locations, use --config-default-locations false .
+ For CI, you can use the equivalent environment variables:
+ Environment variable
+ CLI equivalent
+ Description
+ JUNIE_CONFIG_LOCATION
+ --config-location
+ Additional configuration file paths. Can be specified multiple times.
+ JUNIE_CONFIG_DEFAULT_LOCATIONS
+ --config-default-locations
+ Enable or disable loading config.json from the default user and project locations. Defaults to true .
+ Supported configuration fields
+ The following JSON fields are currently supported in config.json :
+ Field
+ Description
+ model 
+ Default model to use. For supported built-in model IDs and custom model profiles, see Model selection and Custom LLM models .
+ effort 
+ Default reasoning effort for the configured model . Requires model , which can come from another configuration file. An effort you choose for that model takes precedence, and other models are not affected.
+ provider 
+ Default BYOK provider. For supported provider values, see LLM providers .
+ brave 
+ Enables brave mode by default.
+ flags 
+ Additional feature flags.
+ mcp-locations 
+ Extra folders where Junie should search for MCP configurations.
+ mcp-default-locations 
+ Enable or disable the default MCP locations.
+ extensions-default-location 
+ Override the default extensions directory ( ~/.junie/extensions ).
+ skill-locations 
+ Extra folders where Junie should search for agent skills.
+ skill-default-locations 
+ Enable or disable the default skill locations.
+ command-locations 
+ Extra folders where Junie should search for custom slash commands.
+ command-default-locations 
+ Enable or disable the default custom slash command locations.
+ agent-locations 
+ Extra folders where Junie should search for custom agents.
+ agent-default-locations 
+ Enable or disable the default custom agent locations.
+ model-locations 
+ Extra folders where Junie should search for custom model profiles.
+ model-default-locations 
+ Enable or disable the default model locations.
+ auto-update 
+ Enable or disable automatic update checks.
+ guidelines-location 
+ Path to the guidelines file Junie should use.
+ byok 
+ Default BYOK API keys for supported providers.
+ proxies 
+ Custom proxy endpoints for routing LLM traffic.
+ hooks 
+ Shell commands to run on session lifecycle events. See Hooks .
+ Relative paths in config.json are resolved relative to the folder that contains that configuration file.
+ For safety, hooks and brave from the default project configuration file are ignored. Use ~/.junie/config.json for personal hooks and brave mode, or pass a configuration file explicitly with --config-location .
+ Keymap and shortcuts
+ Junie CLI adapts its bundled shortcuts to your operating system, terminal, and keyboard protocol in all builds.
+ Keymap selection and shortcut editing are available in Early Access. See Customize keyboard shortcuts to get started.
+ The stable build uses bundled shortcuts and compatibility overlays only. It leaves your saved keymap selection, personal presets, and shortcut overrides unchanged without applying them. Junie CLI does not read project-local ./.junie/keybindings.json files.
+ Keymap selection and Auto mode
+ In /settings , select Keymap ( selectedKeymap in ~/.junie/settings.json ) to choose how base shortcuts are resolved:
+ Auto (default): starts from default and merges every matching built-in and custom overlay ordered by priority ( 10 OS, 20 IDE, 30 multiplexer, 100 default for custom drop-in overlays):
+ macos promotes macOS Cmd and Option editing chords while keeping Legacy fallbacks.
+ windows matches both native Windows and WSL ( WSL_DISTRO_NAME / WSL_INTEROP ), promoting alt+v for image paste when the Windows host terminal owns Ctrl+V .
+ jetbrains-ide matches JetBrains IDE Terminal on Windows, Linux, and WSL (promoting alt+n ahead of ctrl+n for notifications, promoting alt+v / alt+shift+v for image paste, appending ctrl+x as a non- Esc cancel fallback, and adding silent alt+o/r/b/t fallbacks when Override IDE shortcuts is disabled).
+ jetbrains-ide-macos matches JetBrains IDE Terminal on macOS (keeping Option+Left / Option+Right ahead of Ctrl+Left / Ctrl+Right and appending ctrl+x as a non- Esc cancel fallback).
+ tmux , zellij , and screen detect $TMUX , $ZELLIJ , and $STY and move conflicting multiplexer prefix/mode shortcuts onto conflict-free chords.
+ Bundled keymaps : /settings shows Auto , Default , manual built-in presets such as Emacs (which uses "extends": "auto" to inherit your OS/terminal overlays while mapping Ctrl+B/F/P/N/K/D in input ), and the environment overlays matching your current OS, terminal, and protocol. Any custom keymaps and any previously saved keymap from synced settings are also preserved.
+ Custom keymaps : a preset can declare "extends": "auto" (or a specific preset ID), "priority" , and "when" ( os , terminal , protocol , envPresent , envAbsent , envEquals ). Presets with a when block participate in Auto matching automatically (default priority 100 ); presets without when are manual-only. Unknown os , terminal , or protocol values trigger startup warnings.
+ Editing shortcuts in /settings 
+ At the top of the Keymap screen, a live 1-line status header shows the resolved keymap chain and detected keyboard protocol (for example, Keymap: Auto (macOS + tmux) · Protocol: Kitty or Legacy (...) ), followed by a search box and a grouped table ( Global , Text Selection , Chat , Prompt Input , Viewport Scroll ). Each row displays its bindings in true priority order; the first binding supported by your current terminal is highlighted as the active UI hint, unsupported Kitty chords appear dimmed, and later supported fallbacks appear muted (or Not set ).
+ Search and list navigation stay active together: start typing immediately to filter by action name, context, action ID, or shortcut chord (spacing and aliases are normalized, so ctrl+n , Ctrl + N , ctrl n , cmd+backspace , and super+backspace all match) while the first matching action stays highlighted.
+ Select an action with Up or Down (context headers are skipped automatically), then use Left and Right to highlight any shortcut on the row. Small ‹ and › markers appear only around the highlighted shortcut, and only for directions that are available; click a marker to move that binding earlier or later. Other shortcuts, + , and Not set have no reorder markers.
+ You can also reorder the highlighted shortcut with Ctrl+B / Ctrl+F , Ctrl+Left / Ctrl+Right , or Alt+Left / Alt+Right if your terminal forwards them. These editor controls are not configurable in the keymap. For example, tmux uses Ctrl+B as its default prefix.
+ Hover over a row to highlight it and reveal its + without changing keyboard selection. Click + (or Not set on an unbound row) to start recording a new shortcut immediately. To replace a shortcut, click it to select it, then press Enter . Clicking the action name selects the row without recording.
+ Press the new combination (including modified letters, symbols, arrows, Enter , Tab , Backspace , Delete , Home , End , PageUp , PageDown , or function keys). A valid combination starts saving immediately, without running the action or requiring Enter confirmation. Fixed controls take priority where they handle the key. For example, Tab still completes input in the prompt, even if you bind it to another action.
+ After the save succeeds, capture returns to browsing with row, shortcut position, and scroll position preserved. Validation errors and status notices appear in a fixed status line below the table so rows never jump.
+ While browsing the table:
+ Remove shortcut : press Ctrl+X to remove the highlighted shortcut (required actions such as global.quit and input.submit must keep at least one shortcut).
+ Restore default : press Ctrl+R to remove your diff overrides for the selected action and restore the active keymap's default shortcuts.
+ Clear search / back : press Esc to clear a non-empty search query; when the query is empty, Esc returns to /settings .
+ The separate Restore All Defaults footer action below the table divider (reached with Tab / Shift+Tab from anywhere, or by pressing Down past the last shortcut row) shows how many shortcuts are customized and asks for confirmation in the status area below it before clearing your overrides in ~/.junie/keybindings.json while keeping your selected Keymap .
+ Shortcuts that cannot be reported by the current Legacy terminal protocol (such as Cmd+* , Shift+Enter , Ctrl+Enter , Ctrl+M , Ctrl+I , Ctrl+H , Ctrl+Z , Ctrl+Shift+<key> , and Ctrl+<digit> ) appear subtly dimmed in Edit Keymap and show an inactive-protocol notice in the status line when highlighted.
+ Syntax, conflicts, and validation
+ See Configurable actions for the context keys and action names used in keymap files.
+ Combine modifiers ( ctrl , alt , shift , super , hyper , meta ) with ASCII keys or named keys ( enter , tab , escape , backspace , delete , insert , space , up , down , left , right , home , end , pageup , pagedown , f1 – f12 ). Aliases control ( ctrl ), option / opt ( alt ), and cmd / command ( super ) are accepted; saved bindings use canonical tokens.
+ If keybindings.json changes before the shortcut editor saves an edit, Junie CLI keeps the file on disk. Review the updated shortcuts and retry your edit.
+ Edit Keymap checks for conflicts within the action's context and across Global , Chat , Prompt Input , and Viewport Scroll , which can be active together. Text Selection is checked separately, so its shortcuts can take priority while text is selected.
+ Multiple keys can bind to the same action in one context in explicit array priority order (replacing an existing binding preserves its priority position); reverse-lookup hints automatically skip chords unsupported by the current terminal protocol ( Super / Hyper / Meta , Shift+Enter , Ctrl+Enter , Ctrl+H/I/M/Z , Ctrl+Shift+<char> , Ctrl+<digit> , and macOS Ctrl+Backspace under Legacy) and display the first supported binding (updating live if Kitty keyboard protocol support is detected asynchronously after startup).
+ Malformed JSON, unknown contexts, unknown action names, invalid key specs, duplicate bindings within the same context and file, missing preset IDs, or attempts to unbind required actions ( global.quit , input.submit ) never crash Junie CLI: valid defaults remain active and concise startup warnings are surfaced.
+ Terminal limitations and capture feedback
+ On macOS, the editor and shortcut hints display option for alt and cmd for super ; saved bindings use portable tokens ( alt , super ). Terminal emulators, operating systems, or multiplexers may intercept or normalize certain combinations before Junie CLI receives them. When a terminal reports modifier-only presses, the active cell shows neutral partial feedback (such as ctrl + shift + ); otherwise it stays at Recording… until a completed combination arrives. On macOS, if pressing Option + a letter produces a composed character (such as ∫ or ø ) instead of Alt+<letter> , capture displays inline guidance to enable Use Option as Meta in your terminal settings. Lock-only and key-release reports are ignored.
+ Customizations ( customizations.json )
+ For personal prompt overrides and low-level tuning keys separate from config.json and settings.json , you can create ~/.junie/customizations.json . Junie CLI never creates or modifies this file automatically, and it never loads a project-local .junie/customizations.json .
+ When a customization key maps to a parameter that can also be set via CLI flags or environment variables, it has the lowest override priority:
+ Command-line flags
+ Environment variables
+ ~/.junie/customizations.json 
+ Built-in defaults
+ The file is a flat JSON object containing primitive values ( string , boolean , or number ). Unknown keys or entries with incompatible value types are ignored with a warning in the logs.
+ Key
+ Type
+ Description
+ task.title.instructions 
+ string 
+ Replaces the default task title summarization instructions used for automatic session/task titles and /title . Ignored when blank.
+{
+ "task.title.instructions": "Return a concise 2-4 word title (max 32 chars). Front-load ticket IDs if present. Return ONLY the title."
+}
+ Example configuration file
+{
+ "model": "sonnet",
+ "effort": "high",
+ "provider": "anthropic",
+ "brave": false,
+ "flags": [],
+ "mcp-locations": ["./mcp", "./shared/mcp"],
+ "mcp-default-locations": true,
+ "skill-locations": ["./skills"],
+ "skill-default-locations": true,
+ "command-locations": ["./commands"],
+ "command-default-locations": true,
+ "agent-locations": ["./agents"],
+ "agent-default-locations": true,
+ "model-locations": ["./models"],
+ "model-default-locations": true,
+ "auto-update": true,
+ "guidelines-location": "./team-guidelines.md",
+ "byok": {
+ "anthropic": "sk-ant-...",
+ "openai": "sk-..."
+ },
+ "proxies": [
+ {
+ "name": "my-proxy",
+ "kind": "Ingrazzio",
+ "api-url": "https://my-ingrazzio-instance.example.com",
+ "headers": ["X-Custom-Header: value"]
+ }
+ ],
+ "hooks": {
+ "SessionStart": [
+ {
+ "matcher": "startup",
+ "hooks": [
+ { "type": "command", "command": "aws sso login --profile dev" }
+ ]
+ }
+ ]
+ }
+}
+ How configuration combines with other features
+ Configuration files control discovery for several other Junie CLI features:
+ MCP configuration 
+ Agent skills 
+ Custom slash commands 
+ Custom LLM models 
+ Guidelines and memory 
+ Hooks 
+ For the exact command-line flags, see CLI reference .
+ 15 December 2026
+ Integration with JetBrains IDEs Add commands to Action Allowlist

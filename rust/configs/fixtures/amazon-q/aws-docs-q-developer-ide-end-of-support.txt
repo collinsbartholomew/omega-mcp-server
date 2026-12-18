@@ -1,0 +1,32 @@
+# AWS docs page q-developer-ide-end-of-support — vendored excerpt
+
+Upstream: https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/q-developer-ide-end-of-support.html (fetched 2026-12-17).
+sha256 of the raw upstream HTML: f6da1bbbac6f1f5560c2e071ed71328d00d5335599ec037d0d88db9c6e6d9fe2
+Complete text of the page's main content (site navigation, scripts and styles dropped),
+section headings preserved. The 2026-12-14 audit read these pages live from its host;
+they are vendored here so the rows citing them resolve without a network fetch.
+
+---
+
+Amazon Q Developer IDE plugins end of support - Amazon Q Developer 
+ View a markdown version of this page 
+ Amazon Q Developer IDE plugins end of support - Amazon Q Developer 
+ Documentation Amazon Q User Guide 
+ Migrating from Amazon Q Developer to Kiro 
+ Amazon Q Developer IDE plugins end of support
+ On April 30, 2027, AWS will discontinue support for Amazon Q Developer IDE plugins. 
+ For capabilities similar to Amazon Q Developer IDE plugins, explore Kiro to access the latest models 
+ and features, including agentic coding, chat and MCP support.
+ Migrating from Amazon Q Developer to Kiro
+ If you've been using Amazon Q Developer in your IDE, everything you rely on today (inline suggestions, 
+ chat, and code generation) is available in Kiro. For migration steps, see 
+ Migrating from Amazon Q Developer to Kiro on the Kiro website.
+ Document Conventions 
+ What is Amazon Q Developer?
+ Getting started
+ Did this page help you? - Yes
+ Thanks for letting us know we're doing a good job!
+ If you've got a moment, please tell us what we did right so we can do more of it.
+ Did this page help you? - No
+ Thanks for letting us know this page needs work. We're sorry we let you down.
+ If you've got a moment, please tell us how we can make the documentation better.

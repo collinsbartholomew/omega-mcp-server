@@ -175,6 +175,33 @@ pub(crate) fn limit_stand_down(after: Duration, cooldown: Duration) -> Duration 
     if after > cooldown { after } else { cooldown }
 }
 
+/// How long a pair throttled by a rate limit stands down before the request
+/// that drew the limit is offered to it again: the provider's own
+/// `Retry-After` when it stated one, and the operator's measured gate
+/// otherwise.
+///
+/// The measurement the operator gave: the provider's rate-limit gate "opens
+/// in less than 5s". The 30-second bench this pair used to take — the whole
+/// `cooldown`, via [`limit_stand_down`]'s floor — is six times a gate that
+/// clears in seconds, and while it holds, the request the operator's agent
+/// sent has already failed: a `429` relayed for a condition that would have
+/// cleared before the client's next backoff. The live logs showed 585
+/// pair-benches on one model in six minutes for exactly that reason.
+///
+/// A stated hint is the provider's own word for when the gate opens and is
+/// honoured at face value, the way [`limit_stand_down`]'s rule already reads
+/// HMS's `Retry-After: 30512`: a bench shorter than the window the provider
+/// named is a re-offer the bridge can predict will be refused (rule 16). What
+/// this function refuses to do is apply the cooldown floor to a THROTTLE: the
+/// floor is a quota-window bench (a spent grant, a monthly cap), and a
+/// per-model rate limit is a gate, not a window.
+///
+/// `gate` is the operator's bound for a provider that states nothing —
+/// `BridgeTunables::throttle_gate`, 5 s by default.
+pub(crate) fn throttle_gate(after: Duration, gate: Duration) -> Duration {
+    if after > Duration::ZERO { after } else { gate }
+}
+
 /// Seconds to put in a Retry-After header; 0 means "no hint to send".
 pub(crate) fn retry_after_seconds(d: Duration) -> u64 {
     if d.is_zero() {
@@ -183,29 +210,46 @@ pub(crate) fn retry_after_seconds(d: Duration) -> u64 {
     d.as_secs() + u64::from(d.subsec_nanos() > 0)
 }
 
-/// Reads the Retry-After header (whole seconds or an HTTP-date).
+/// Reads the Retry-After header (whole seconds or an HTTP-date), taking the
+/// WIDEST when an answer carries more than one.
+///
+/// DEFECT E4b (P-66), fixed: this used to read the FIRST matching header with
+/// `.find(...)`, while the contract (PROVIDER-STATUS-ARCHITECTURE.md: "the
+/// last provider answer is relayed with the widest `Retry-After`") asks for
+/// the widest. A first-wins read let `set_retry_after` LOWER the hint it
+/// relays, and it matters more now that the hint is also what the rate-limit
+/// queue waits for: a hint read too short re-offers a request into a gate the
+/// provider said was still closed.
 pub(crate) fn retry_after_from(headers: &[(String, String)]) -> Duration {
-    let raw = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-        .map(|(_, value)| value.trim().to_string())
-        .unwrap_or_default();
-    if raw.is_empty() {
-        return Duration::ZERO;
-    }
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return Duration::from_secs(seconds);
-    }
-    if let Some(at) = parse_http_date(&raw) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if at > now {
-            return Duration::from_secs(at - now);
+    let mut widest = Duration::ZERO;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("retry-after") {
+            continue;
+        }
+        let raw = value.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let hint = if let Ok(seconds) = raw.parse::<u64>() {
+            Duration::from_secs(seconds)
+        } else if let Some(at) = parse_http_date(raw) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if at > now {
+                Duration::from_secs(at - now)
+            } else {
+                Duration::ZERO
+            }
+        } else {
+            Duration::ZERO
+        };
+        if hint > widest {
+            widest = hint;
         }
     }
-    Duration::ZERO
+    widest
 }
 
 /// Parses the IMF-fixdate form (`Sun, 06 Nov 1994 08:49:37 GMT`), the only
@@ -1034,6 +1078,81 @@ mod tests {
             retry_after_from(&[("Retry-After".to_string(), String::new())]),
             Duration::ZERO
         );
+    }
+
+    /// A throttle's bench is the GATE, not the cooldown: the operator's
+    /// measurement is that the provider's rate-limit gate opens in under five
+    /// seconds, so a 30-second stand-down parks a pair six times longer than
+    /// the condition lasts — and the request that drew the limit fails in the
+    /// meantime. A provider that states the wait has its answer honoured at
+    /// face value, exactly the way `limit_stand_down` honours HMS's
+    /// `Retry-After: 30512`.
+    #[test]
+    fn a_throttle_stands_down_for_the_gate_and_honours_a_stated_wait() {
+        let gate = Duration::from_secs(5);
+        // No hint: the operator's measured gate, never the cooldown floor.
+        assert_eq!(
+            throttle_gate(Duration::ZERO, gate),
+            gate,
+            "a provider that states no wait gets the measured gate, not the cooldown"
+        );
+        // A stated hint is the provider's own word for when the gate opens.
+        assert_eq!(
+            throttle_gate(Duration::from_secs(12), gate),
+            Duration::from_secs(12),
+            "a stated Retry-After is honoured at face value"
+        );
+        // A stated hint SHORTER than the gate is still the provider's word:
+        // re-offering earlier than the provider asked is a call the bridge can
+        // predict will be refused (rule 16).
+        assert_eq!(
+            throttle_gate(Duration::from_secs(2), gate),
+            Duration::from_secs(2)
+        );
+        // The contrast with a real limit's arithmetic is the whole point: a
+        // quota window floors at the cooldown, a throttle does not.
+        assert_eq!(
+            limit_stand_down(Duration::ZERO, Duration::from_secs(30)),
+            Duration::from_secs(30),
+            "a quota window keeps the cooldown floor"
+        );
+        assert_eq!(
+            throttle_gate(Duration::ZERO, Duration::from_secs(30)),
+            Duration::from_secs(5),
+            "a throttle benches for the gate, which is what the queue waits for"
+        );
+    }
+
+    /// DEFECT E4b (P-66), fixed: the widest hint wins when an answer carries
+    /// more than one `Retry-After`. The contract (PROVIDER-STATUS-ARCHITECTURE.md)
+    /// relays the WIDEST hint, and the rate-limit queue now waits for the hint
+    /// too, so a first-wins read would both lower the relayed header and
+    /// re-offer into a gate the provider said was still closed.
+    #[test]
+    fn the_widest_retry_after_wins_when_an_answer_carries_several() {
+        let two_hints = vec![
+            ("Retry-After".to_string(), "10".to_string()),
+            ("Retry-After".to_string(), "60".to_string()),
+        ];
+        assert_eq!(retry_after_from(&two_hints), Duration::from_secs(60));
+        // Position no longer decides: the reversed order reads the same.
+        let reversed = vec![
+            ("Retry-After".to_string(), "60".to_string()),
+            ("Retry-After".to_string(), "10".to_string()),
+        ];
+        assert_eq!(retry_after_from(&reversed), Duration::from_secs(60));
+        // A single hint is unaffected.
+        assert_eq!(
+            retry_after_from(&[("Retry-After".to_string(), "45".to_string())]),
+            Duration::from_secs(45)
+        );
+        // An unparseable hint beside a good one does not win and does not
+        // erase the good one: it reads as no hint.
+        let mixed = vec![
+            ("retry-after".to_string(), "soon".to_string()),
+            ("Retry-After".to_string(), "7".to_string()),
+        ];
+        assert_eq!(retry_after_from(&mixed), Duration::from_secs(7));
     }
 
     /// An upstream answer with an empty body is never passed through as a

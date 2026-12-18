@@ -809,7 +809,15 @@ fn detect_provider_quota_exhausted(
 
 // ------------------------------------------------------- the read-side helpers
 
-/// A document parsed with the artifact's declared JSON dialect.
+/// A document read in the artifact's declared JSON dialect — the one shape gate
+/// every reading detector goes through.
+///
+/// The dialect follows the artifact's shape and the two must never be crossed:
+/// a `Shape::Jsonc` file goes through the tolerant reader (comments and trailing
+/// commas accepted), every other shape through the strict one. Routing here,
+/// once, is what keeps a commented settings file from being silently unread —
+/// the false negative `detect_provider_endpoint_dead`, `detect_plugin_mcp_broken`
+/// and `detect_schema_drift` each exhibited before this gate learned the shape.
 fn artifact_json_document(artifact: &Artifact) -> Option<serde_json::Value> {
     if artifact.shape == Shape::Jsonc {
         return crate::recovery::jsonc_document(&fs::read(&artifact.path).ok()?);
@@ -817,12 +825,20 @@ fn artifact_json_document(artifact: &Artifact) -> Option<serde_json::Value> {
     json_document(&artifact.path)
 }
 
-/// A parsed JSON document, or `None` when the path is absent or does not parse.
+/// A parsed strict-JSON document, or `None` when the path is absent, empty, or
+/// does not parse — the bare JSON read, kept deliberately strict.
 ///
-/// The tolerant parse: this is what distinguishes a *semantic* failure
-/// (`SCHEMA-DRIFT`, which needs the document) from a *syntactic* one
-/// (`CONFIG-CORRUPT`, which this returns `None` for so the shape detector can
-/// name it).
+/// This is the **strict** parse, not the tolerant one (the old doc comment
+/// claimed otherwise, which is how the gap hid). A `Shape::Json` file carrying
+/// a comment or a trailing comma is malformed JSON, and calling it so is
+/// `CONFIG-CORRUPT`'s job — it must never be silently accepted. The tolerant
+/// parse is the `Shape::Jsonc` branch of [`artifact_json_document`], which posts
+/// through [`crate::recovery::jsonc_document`], the shared reader that strips
+/// both.
+///
+/// Reading a document is what separates a *semantic* failure (`SCHEMA-DRIFT`,
+/// which needs the document) from a *syntactic* one (`CONFIG-CORRUPT`, which
+/// this returns `None` for so the shape detector can name it).
 fn json_document(path: &str) -> Option<serde_json::Value> {
     let bytes = fs::read(path).ok()?;
     if bytes.is_empty() {
@@ -1201,6 +1217,73 @@ mod tests {
         assert_eq!(
             classify_with(&artifact, "/home/omega", &Probe::bare()),
             Some(FailureClass::ConfigCorrupt)
+        );
+    }
+
+    /// A `Shape::Jsonc` file with a comment still reaches the reading detector:
+    /// a strict parse would silently no-op on the comment, which is the false
+    /// negative this routing closes. A whole, readable file with an
+    /// unresolvable stdio command is `PLUGIN-MCP-BROKEN`, comments and all.
+    #[test]
+    fn a_commented_jsonc_config_still_reaches_the_reading_detectors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.jsonc");
+        std::fs::write(
+            &path,
+            b"{\n  // the operator's own note\n  \
+              \"mcp\": { \"omega\": { \"command\": \"definitely-not-on-path\" } }\n}",
+        )
+        .expect("write");
+        let artifact = Artifact {
+            mcp_entry_key: Some("mcp"),
+            ..bare_artifact(&path, Shape::Jsonc)
+        };
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            Some(FailureClass::PluginMcpBroken),
+            "a commented JSONC registration is read, not silently skipped"
+        );
+    }
+
+    /// The same reachability for `PROVIDER-ENDPOINT-DEAD`: a dead host named in a
+    /// commented JSONC block is condemned, where the strict parse would have
+    /// returned `None` and left a genuinely dead provider unexamined. This is the
+    /// exact case both copilot-chat and cody hit on real hosts.
+    #[test]
+    fn a_commented_jsonc_dead_host_is_endpoint_dead() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.jsonc");
+        std::fs::write(
+            &path,
+            b"{\n  // provider block\n  \
+              \"settings\": { \"providers\": { \"gh\": { \
+              \"apiHost\": \"https://models.github.ai/inference/v1\" } } }\n}",
+        )
+        .expect("write");
+        let artifact = bare_artifact(&path, Shape::Jsonc);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            Some(FailureClass::ProviderEndpointDead)
+        );
+    }
+
+    /// A `Shape::Json` file carrying a comment is malformed JSON and reads as
+    /// `CONFIG-CORRUPT` — the strict parse is kept, so the JSONC tolerance never
+    /// turns a plain `.json` file's stray comment into a silent acceptance.
+    #[test]
+    fn a_json_file_with_a_comment_is_corrupt_not_silently_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            b"{\n  // a comment a strict .json parser does not accept\n  \"settings\": {}\n}",
+        )
+        .expect("write");
+        let artifact = bare_artifact(&path, Shape::Json);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            Some(FailureClass::ConfigCorrupt),
+            "strict JSON stays strict: a stray comment is corruption, not a shrug"
         );
     }
 

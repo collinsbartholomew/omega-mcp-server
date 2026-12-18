@@ -221,6 +221,19 @@ change that violates a rule below is wrong even if its tests pass.
     registration. A hand-written table of model names, categories or
     capabilities is a bug, not a shortcut. *Enforced by:* the probe path in
     `internal/autosvc/probe.go` and its Rust counterpart.
+38a. **A model is registered only after it answers a probe with a valid
+    message.** The operator's rule, verbatim: "before a model is ever
+    registered that it must respond to a probe with a valid message as a
+    response". A 200-with-an-error-body, a silent 200, a 429, a 404, a 400 and
+    a timeout are all "did not answer validly"; only a completion registers a
+    model, and a model the provider stopped serving (`Dead`, `NotRouted`) is
+    never registered on a later cycle until one answers. A condition about the
+    ACCOUNT or the ENDPOINT (a rate limit, a busy queue, a credential refusal,
+    an unprobed cycle) stands a registration an earlier probe established by —
+    that is the asymmetry: entry requires a valid answer, and only a valid
+    answer re-opens it. *Enforced by:* `capability::probe_registers`
+    (`rust/crates/omega-agent-studio/src/capability.rs`), consulted per model by
+    `service.rs`'s registration fold.
 39. **No hardcoded model, provider or config entries.** Models, providers,
     families, endpoints and config entries are data (settings entries), never
     literal values in code. A provider family is a settings entry, a model is a
@@ -239,7 +252,19 @@ change that violates a rule below is wrong even if its tests pass.
 42. **A busy or overloaded provider is waited out, not propagated.** A queue
     full, a rate limit or a 5xx is retried or benched for the short interval and
     the rotation continues; the client never sees a hard failure for a
-    condition that a five-second wait would have cleared.
+    condition that a five-second wait would have cleared. The operator's
+    2026-12-17 instruction sharpened the rate-limit half: a pair-scoped 429
+    that time clears is a GATE (his measurement: it opens in under five
+    seconds), so the request is **queued** for it — bounded by
+    `bridge.limit_queue` (the deadline), `bridge.limit_queue_capacity` (how
+    many requests may wait at once; past it the rotation path answers at once)
+    and `bridge.limit_queue_retries` (the re-offer bound, so a provider that
+    keeps refusing cannot make the bridge burn unbounded calls, rule 16) — and
+    a HARD BLOCK (the operator clears it: a spend cap, an exhausted account) is
+    never queued: it becomes the blocked record with the operator's action and
+    destination. *Enforced by:* `upstream::throttle_gate` and the queue arm of
+    `Server::forward_chat` (`rust/crates/omega-bridge/src/server.rs`), each shape
+    asserted in that module's tests.
 43. **Every error message names the real cause.** A "no eligible account"
     answer that does not say which account, which limit and until when is a
     defect: the operator cannot act on it and neither can the client.

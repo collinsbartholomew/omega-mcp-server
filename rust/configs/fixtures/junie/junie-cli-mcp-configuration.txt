@@ -1,0 +1,143 @@
+# Add and configure MCP servers | Junie Documentation — vendored excerpt (Junie documentation)
+
+Upstream page: https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html
+Fetched 2026-12-17 from the live page; page revision date in the page footer: 15 December 2026.
+sha256 of the raw upstream HTML: 0dbbb6d6ca14dd10b0833d17aba56d27e70a841684460b1363c3137ab0392f00
+Complete text of the page's main content region (site navigation, scripts and styles
+dropped), section headings preserved. Quoted verbatim; the rust/docs/software/junie
+rows cite these sections by heading.
+
+---
+
+Junie Help
+ Add and configure MCP servers
+ You can connect Junie CLI to external tools via Model Context Protocol (MCP). To make MCP servers available to other agents in Air, see Configure shared MCP servers in JetBrains Air .
+ The files .junie/mcp/mcp.json and ~/.junie/mcp/mcp.json configure Junie-only MCP servers, including Junie in ACP sessions.
+ Only connect MCP servers from sources you trust. Local ( stdio ) MCP servers execute commands on your machine with your user account permissions, and remote MCP servers receive tool inputs and session context. Review project-scoped MCP configurations carefully before trusting a repository.
+ The /mcp slash command shows the list of configured MCP servers and the MCP Installation Assistant to guide you through adding, editing, or troubleshooting configs for MCP servers.
+ In ACP (Agent Client Protocol) clients, /mcp lists Junie-local MCP servers (with runtime status and source) and any MCP servers the client passed for the session. Use /mcp <server> to inspect the tools discovered for one server (quote the server name as /mcp "authorize" if a server is named authorize ), or /mcp authorize [<server>] to complete OAuth sign-in in your browser for servers with Authorization required status. Neither /mcp nor /mcp <server> edits the configuration.
+ Configure Junie-only servers in .junie/mcp/mcp.json or ~/.junie/mcp/mcp.json , or use the interactive Junie CLI /mcp screen. If a Junie-local server and a client-provided server have the same name, Junie uses its local configuration.
+ Configure shared MCP servers in JetBrains Air
+ Use Air settings to share MCP servers with Air agents that support the server's transport.
+ Open Settings | AI | Air | MCP Servers .
+ Select Edit MCPs .
+ Add the server to the mcpServers object in ~/.jetbrains/mcp/mcp.json . Save the file.
+ Reload the list.
+ Make sure the server's checkbox is selected. Air turns on new servers by default.
+ Click OK to save the settings.
+ Start a new Air session.
+ Use "command" for a local stdio server or "url" for a remote HTTP server. For HTTP servers, add "headers" if necessary and omit "type" . Do not use "type": "remote" . For a JSON example, see Air's MCP documentation .
+ MCP Installation Assistant
+ Junie's MCP Installation Assistant is an AI helper that streamlines and simplifies the process of adding new MCP servers. It guides you through adding MCP servers from a registry of pre-configured servers or from scratch.
+ When adding a server from the registry, Junie CLI automatically configures the correct command or URL and prompts the user for any required secrets or environment variables.
+ When adding a server from scratch, it searches the official MCP registry for the proper server configuration, prompts for parameters, env variables, secrets, or API tokens if needed, adds the server configuration to the mcp.json file, and verifies the server startup.
+ Add an MCP server
+ Use the /mcp command to open the MCP server configuration screen.
+ Press Ctrl+A to open and search the list of pre-configured MCP servers.
+ If the MCP server you need is not on the list, press Ctrl+A once again and follow Installation Assistant's prompts to set up the server configuration from scratch.
+ Select the server installation scope:
+ Project scope : MCP server configs are stored in the .junie/mcp/mcp.json file at the root of your project. This file can be checked into version control and shared across all team members.
+ For project-scope installations, avoid sharing secrets or sensitive environment variables if the .junie/mcp/mcp.json file is committed to version control.
+ User scope : user-scope MCP configs are stored in ~/.junie/mcp/mcp.json and available across all projects on your machine while remaining private to your user account.
+ Select the server connection type:
+ Remote : connect to a hosted server via HTTP/HTTPS.
+ Junie CLI connects to an MCP server hosted on a remote machine or service.
+ Local : run on your machine (Docker, npx, or binary).
+ Junie CLI starts an MCP server instance locally, e.g. using the npx command or via Docker.
+ In a trusted project, configured local servers start from the project root. In an untrusted project, user-scope servers can still start. Junie CLI runs them from an isolated directory or Junie Home outside the project. Relative paths in local server commands resolve from the server's working directory.
+ OAuth authorization
+ Remote MCP servers that require OAuth authorization are added to the list of configured servers with an Authorization required status.
+ In the interactive Junie CLI, use MCP Installation Assistant to set up OAuth authorization:
+ Select the server on the list to open its configuration menu.
+ Select → Authorize and then follow the steps to login in the respective server's browser page that opens.
+ Verify that the server's status has changed to Active .
+ In ACP clients such as JetBrains Air and AI Assistant, authorize a pending server in either of two ways:
+ Run /mcp authorize [<server>] while idle to run browser OAuth directly without starting a model turn.
+ Prompt Junie to use the server when the ACP client supports URL elicitation and runs on the same machine as the agent; Junie requests browser sign-in inline and continues using the server in the same turn.
+ OAuth credentials for remote MCP servers use an endpoint identity: url , custom headers , and oauth settings. One authorization can serve projects, Git worktrees, and subagent directories with the same identity.
+ Project scope: Deleting or editing a URL server preserves stored shared credentials. Junie cannot see all other projects and worktrees locally.
+ User scope: Deleting a URL server or changing its endpoint identity can remove old credentials. Removal requires that no remaining server in any locally known scope, custom folder, or extension shares the old identity.
+ Command credential cleanup is unchanged.
+ Legacy URL credentials migrate or are removed only when their exact old key matches the current project and server configuration. Existing protectedResource and OAuth validation still applies. Unknown legacy header ownership prevents migration or pruning across projects. Once an owned legacy entry is promoted to the canonical endpoint key, the credential is shared normally.
+ Add an MCP server from JSON configuration
+ To add a server only to Junie, edit .junie/mcp/mcp.json for the project or ~/.junie/mcp/mcp.json for your user account.
+ The mcp.json file uses the following JSON structure:
+{
+ "mcpServers": {
+ "Context7": {
+ "command": "npx",
+ "args": ["-y", "@upstash/context7-mcp"],
+ "env": {
+ "ENV_VAR": "value"
+ }
+ },
+ "RemoteServer": {
+ "url": "https://mcp.example.com/v1",
+ "headers": {
+ "Authorization": "Bearer token"
+ }
+ }
+ }
+}
+ Junie CLI imports manually added Junie configurations and enables them by default. To verify that the server is available to Junie CLI and active, use the /mcp command.
+ Request timeout
+ By default, Junie CLI waits up to 60 seconds for an MCP server to respond to a request. This limit applies to every request to the server: the startup handshake, listing tools, and each tool call. If a server needs more time, for example, for long-running tools or a slow first start via npx or Docker, set the optional timeout field on that server in milliseconds :
+{
+ "mcpServers": {
+ "SlowServer": {
+ "url": "https://mcp.example.com/v1",
+ "timeout": 900000
+ }
+ }
+}
+ The value must be between 1000 (1 second) and 3600000 (1 hour). Values outside this range are ignored, a warning is logged, and the 60-second default is used. Note that the value is in milliseconds, not seconds: "timeout": 60 is rejected instead of being treated as one minute.
+ OAuth callback port
+ By default, Junie CLI starts its local OAuth loopback callback server ( http://localhost:<port>/callback ) on the first available port in 62345 – 62364 . If an OAuth provider requires a fixed pre-registered redirect port, set the optional oauth.callbackPort integer field ( 1 – 65535 ):
+{
+ "mcpServers": {
+ "CustomOAuthServer": {
+ "url": "https://mcp.example.com/v1",
+ "oauth": {
+ "clientId": "your-client-id",
+ "callbackPort": 8080
+ }
+ }
+ }
+}
+ Values outside 1 – 65535 are ignored, a warning is logged, and Junie uses the default port range.
+ If the specified callbackPort is already in use, OAuth authorization fails immediately with the port and bind error instead of falling back to 62345 – 62364 .
+ Custom ports outside 62345 – 62364 require useHostedCallback = false (the default); combining useHostedCallback = true with a port outside 62345 – 62364 fails OAuth before launching the browser. When clientId is not set and callbackPort is outside 62345 – 62364 , Junie skips Client ID Metadata Document discovery and falls back to Dynamic Client Registration (or requires an explicit clientId ).
+ List configured MCP servers
+ To list all configured MCP servers, as well as reconnect, disable/enable, modify, or delete existing configurations, use the /mcp command. The list shows:
+ MCP server name.
+ Installation scope (project or user).
+ Server status (Starting/Active/Inactive/Disabled/Failed/Authorization required/Approval required).
+ Servers that are neither Active nor Disabled can be either Inactive or Failed .
+ The Inactive status indicates that the server is correctly configured and enabled but is not currently running.
+ The Failed status indicates that an error occurred while attempting to connect to the server, the server cannot be started or crashes while running. This could be due to invalid configuration, authentication failure, missing dependencies, or server's runtime crash.
+ Configuration for Junie-only MCP servers is stored in the mcp.json file at the following default locations:
+ Project scope (Junie only) : .junie/mcp/mcp.json at the root of your project.
+ User scope (Junie only) : ~/.junie/mcp/mcp.json on your machine.
+ You can control where Junie searches for MCP configurations using the following command-line options:
+ Option
+ Default
+ Description
+ --mcp-default-locations 
+ true 
+ Enable or disable adding MCP servers from default locations (per user / per project).
+ --mcp-location <path> 
+ —
+ Additional folders where MCP servers should be found. Can be specified multiple times.
+ Enable or disable an MCP server
+ The MCP servers connected via MCP Installation Assistant or imported from the mcp.json file are enabled by default.
+ To disable a server, list all the configured servers with the /mcp command, select the necessary server, and then select the → Disable action. To enable a previously disabled server, use → Enable .
+ Reconnect to an MCP server
+ If an enabled server is Failed or Inactive , for example, after its connection dropped, you can retry the connection in one step instead of disabling and re-enabling the server. List all the configured servers with the /mcp command, select the necessary server, and then select the → Reconnect action. The action is not available for Active , Starting , or Disabled servers, or for servers that Junie has not tried to start yet. For servers with the Authorization required status, use → Authorize instead. For project-scoped servers with the Approval required status (for example, servers that Junie added during a chat, or newly added or modified server commands after git pull or in an unapproved branch worktree), review the command or URL and use → Approve instead.
+ JetBrains IDE database tools
+ This feature is currently in the Early Access Program . To try it, install the Early Access version of Junie CLI.
+ When an EAP build of Junie is connected to a JetBrains IDE with Database Tools and SQL support and at least one configured data source in the current project, Junie automatically detects and exposes the IDE's built-in database MCP tools:
+ Connection and schema discovery : list_database_connections , test_database_connection , list_database_schemas , list_schema_object_kinds , list_schema_objects , and get_database_object_description .
+ SQL query execution and data inspection : execute_sql_query , preview_table_data , list_recent_sql_queries , and cancel_sql_query .
+ If the connected project has no configured IDE data sources (or the IDE probe does not respond in time), Junie omits these tools automatically so they do not consume context space.
+ 15 December 2026
+ Agent skills Add and configure extensions

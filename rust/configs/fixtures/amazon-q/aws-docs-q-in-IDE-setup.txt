@@ -1,0 +1,247 @@
+# AWS docs page q-in-IDE-setup — vendored excerpt
+
+Upstream: https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/q-in-IDE-setup.html (fetched 2026-12-17).
+sha256 of the raw upstream HTML: c02f8bbd998b572995772e6cc4b3f8930d0009bc67c6a13ef8e956db547de7ea
+Complete text of the page's main content (site navigation, scripts and styles dropped),
+section headings preserved. The 2026-12-14 audit read these pages live from its host;
+they are vendored here so the rows citing them resolve without a network fetch.
+
+---
+
+Installing the Amazon Q Developer extension or plugin in your IDE - Amazon Q Developer 
+ View a markdown version of this page 
+ Installing the Amazon Q Developer extension or plugin in your IDE - Amazon Q Developer 
+ Documentation Amazon Q User Guide 
+ Supported IDE versions In Eclipse IDEs In JetBrains IDEs In Visual Studio Code In Visual Studio IAM principals in your AWS console 
+ Installing the Amazon Q Developer extension or plugin in your IDE
+ End of support notice
+ On April 30, 2027, AWS will discontinue support for Amazon Q Developer IDE plugins. For capabilities similar to Amazon Q Developer IDE plugins, explore Kiro to access the latest models and features, including agentic coding, chat and MCP support. For more information, see Amazon Q Developer IDE plugins end of support .
+ To set up Amazon Q Developer in your integrated development environment (IDE), complete the following steps.
+ After installing the Amazon Q extension or plugin, authenticate through IAM Identity Center or AWS Builder ID. You can use
+ Amazon Q for free, without an AWS account, by authenticating with Builder ID. 
+ To get started, download the Amazon Q extension or plugin for your IDE:
+ Download Amazon Q for Eclipse 
+ Download Amazon Q for Visual Studio Code 
+ Download Amazon Q for JetBrains
+ IDEs 
+ Download Amazon Q in the AWS Toolkit for Visual Studio 
+ Note
+ In general, the default duration for a session that is authenticated through IAM Identity Center is 8 hours.
+ However, in the case of Amazon Q, the default session lasts 90 days (if you set up IAM Identity Center on April 18,
+ 2024 or later). For more information refer to How to extend the session duration for Amazon Q in the IDE in the
+ AWS IAM Identity Center User Guide 
+ To sign in and authenticate, complete the steps in this section.
+ Steps
+ Prerequisite: Supported IDE versions 
+ Authenticating in Eclipse IDEs 
+ Authenticating in JetBrains IDEs 
+ Authenticating in Visual Studio Code 
+ Authenticating in Visual Studio 
+ Using an IAM principal in your AWS console 
+ Prerequisite: Supported IDE versions
+ The minimum version of Eclipse supported by Amazon Q is 2024-06 (4.32).
+ The minimum version of JetBrains IDEs (including IntelliJ and
+ PyCharm) supported by Amazon Q is 2024.3. 
+ The minimum version of Visual Studio Code supported by Amazon Q is 1.85.0.
+ Only Visual Studio for Windows is supported by Amazon Q. The minimum version of Visual Studio
+ supported is Visual Studio 2022 version 17.7. All Visual Studio 2022 editions are supported.
+ Authenticating in Eclipse IDEs
+ You can authenticate for free with AWS Builder ID or with IAM Identity Center with a Amazon Q Developer Pro subscription.
+ Choose your authentication method to see steps to start using Amazon Q in Eclipse.
+ Builder ID 
+ This procedure does not require you to have Builder ID. If you have not yet signed up for
+ Builder ID, you will have the opportunity to do so during the sign-in process.
+ Install the Amazon Q
+ plugin in Eclipse.
+ Choose the Amazon Q icon in the IDE toolbar.
+ An Amazon Q tab opens in the IDE. Under Choose a sign-in
+ option , choose Personal account , and then choose
+ Continue . You are redirected to your browser.
+ Follow the instructions in your browser to authenticate with Builder ID. When you've
+ completed authentication, return to the Eclipse IDE.
+ To begin using Amazon Q, choose the Amazon Q icon to open the chat Amazon Q panel.
+ IAM Identity Center 
+ Before you begin this procedure, your administrator should have:
+ Created an identity for you in IAM Identity Center
+ Subscribed that identity to Amazon Q Developer Pro
+ After your identity has been subscribed to Amazon Q Developer Pro, complete the following steps
+ to authenticate:
+ Install the Amazon Q
+ plugin in Eclipse.
+ Choose the Amazon Q icon in the IDE toolbar.
+ An Amazon Q tab opens in the IDE. Under Choose a sign-in
+ option , choose Company account , and then
+ choose Continue .
+ Enter the Start URL that your administrator got from the Amazon Q subscription console .
+ Choose the AWS Region in which your administrator set up your IAM Identity Center
+ instance .
+ Choose Continue . You are redirected to your browser.
+ Follow the instructions in your browser to authenticate with IAM Identity Center. When you've
+ completed authentication, return to the Eclipse IDE.
+ To begin using Amazon Q, choose the Amazon Q icon to open the chat Amazon Q panel.
+ Authenticating in JetBrains IDEs
+ You can authenticate for free with AWS Builder ID or with IAM Identity Center with a Amazon Q Developer Pro subscription.
+ Choose your authentication method to see steps to start using Amazon Q in your JetBrains IDE.
+ Builder ID 
+ This procedure does not require you to have Builder ID. If you have not yet signed up for
+ Builder ID, you will have the opportunity to do so during the sign-in process.
+ Install the Amazon Q plugin in your JetBrains IDE.
+ Choose the Amazon Q icon in your IDE.
+ The icon will be on the side of the interface by default.
+ Follow the instructions in your browser to authenticate with Builder ID.
+ To begin using Amazon Q, choose the Amazon Q icon to chat with Amazon Q, or choose
+ Amazon Q from the IDE navigation bar.
+ IAM Identity Center 
+ Before you begin this procedure, your administrator should have:
+ Created an identity for you in IAM Identity Center
+ Subscribed that identity to Amazon Q Developer Pro
+ After your identity has been subscribed to Amazon Q Developer Pro, complete the following steps
+ to authenticate:
+ Install the Amazon Q plugin in your JetBrains IDE.
+ Choose the Amazon Q icon in your IDE.
+ The icon will be on the side of the interface by default.
+ Choose Company account .
+ Provide the Start URL that your administrator got from the Amazon Q subscription console .
+ Provide the AWS Region in which your administrator set up your IAM Identity Center 
+ instance .
+ Choose Continue . The focus will switch to your web
+ browser.
+ Follow the instructions in your browser to authenticate with IAM Identity Center, and then return
+ to the IDE.
+ If your administrator has configured more than one Amazon Q Developer profile, you will see
+ the profiles you have access to. Choose the profile that meets your current working
+ needs, or that your administrator has instructed you to use. For more information
+ about profiles, see What is the Amazon Q Developer profile? .
+ If there is only one profile available, that profile will automatically be chosen
+ and you can begin using Amazon Q.
+ To change your Amazon Q Developer profile, choose Amazon Q from the
+ IDE navigation bar, and then choose Change profile . From the
+ window that appears, choose the profile you'd like to use. 
+ To begin using Amazon Q, choose the Amazon Q icon to chat with Amazon Q, or choose
+ Amazon Q from the IDE navigation bar.
+ Authenticating in Visual Studio Code
+ You can authenticate for free with AWS Builder ID or with IAM Identity Center with a Amazon Q Developer Pro subscription.
+ Choose your authentication method to see steps to start using Amazon Q in VS Code.
+ Builder ID 
+ This procedure does not require you to have Builder ID. If you have not yet signed up for
+ Builder ID, you will have the opportunity to do so during the sign-in process.
+ Install the Amazon Q extension in VS Code.
+ Choose the Amazon Q icon in your IDE.
+ The icon will be on the side of the interface by default.
+ Follow the instructions in your browser to authenticate with Builder ID.
+ To begin using Amazon Q, choose the Amazon Q icon to chat with Amazon Q, or choose
+ Amazon Q from the IDE navigation bar.
+ IAM Identity Center 
+ Before you begin this procedure, your administrator should have:
+ Created an identity for you in IAM Identity Center
+ Subscribed that identity to Amazon Q Developer Pro
+ After your identity has been subscribed to Amazon Q Developer Pro, complete the following steps
+ to authenticate:
+ Install the Amazon Q extension in VS Code.
+ Choose the Amazon Q icon in your IDE.
+ The icon will be on the side of the interface by default.
+ Choose Company account .
+ Provide the Start URL that your administrator got from the Amazon Q subscription console .
+ Provide the AWS Region in which your administrator set up your IAM Identity Center 
+ instance .
+ Choose Continue . The focus will switch to your web
+ browser.
+ Follow the instructions in your browser to authenticate with IAM Identity Center, and then return
+ to the IDE.
+ If your administrator has configured more than one Amazon Q Developer profile, you will see
+ the profiles you have access to. Choose the profile that meets your current working
+ needs, or that your administrator has instructed you to use. For more information
+ about profiles, see What is the Amazon Q Developer profile? .
+ If there is only one profile available, that profile will automatically be chosen
+ and you can begin using Amazon Q.
+ To change your Amazon Q Developer profile, choose Amazon Q from the
+ IDE navigation bar, and then choose Change profile . From the
+ command palette, choose the profile you'd like to use. 
+ To begin using Amazon Q, choose the Amazon Q icon to chat with Amazon Q, or choose
+ Amazon Q from the IDE navigation bar.
+ Authenticating in Visual Studio
+ To connect to your AWS accounts from the Toolkit for Visual Studio, open the Getting Started with the
+ AWS Toolkit User Interface (connection UI) by completing the following
+ procedure.
+ From the Visual Studio main menu, expand Extensions then expand the
+ AWS Toolkit .
+ From the AWS Toolkit menu options choose Getting
+ Started .
+ The Getting Started with the AWS Toolkit connection UI opens in
+ Visual Studio.
+ You can authenticate for free with AWS Builder ID or with IAM Identity Center with a Amazon Q Developer Pro subscription.
+ Choose your authentication method to see steps to start using Amazon Q in Visual Studio.
+ Builder ID 
+ From Visual Studio, expand Extensions from the main menu and
+ then expand the AWS Toolkit sub-menu.
+ Choose Getting started . The Getting
+ Started tab opens in the Visual Studio editor window. 
+ In the Amazon Q section, choose Enable .
+ From the Free Tier section, choose the Sign up or
+ Sign in button. 
+ Confirm that you want to open the AWS Authorize request portal in your default
+ web browser. 
+ Follow the prompts in your default web browser. You're notified when the
+ authorization process is complete, and it's safe to close your browser and return to
+ Visual Studio.
+ IAM Identity Center 
+ From Visual Studio, expand Extensions from the main menu and
+ then expand the AWS Toolkit sub-menu.
+ Choose Getting started . The Getting
+ Started tab opens in the Visual Studio editor window. 
+ In the Amazon Q section, choose Enable . You
+ will fill out the Professional Tier section to authenticate.
+ The credentials profile is made up of the Profile Name, Start URL, Profile Region,
+ or SSO Region provided by an administrator at your company or organization. For
+ detailed information about IAM Identity Center credentials, see What is IAM Identity Center? in the
+ IAM Identity Center User Guide .
+ If you have an existing credentials profile, choose it from the dropdown menu in
+ the Professional tier panel, and then choose Connect .
+ To create a new credentials profile, fill out the following fields from the
+ Professional tier section:
+ In the Profile Name text field, enter the name of the
+ IAM Identity Center profile you want to authenticate with.
+ In the Start URL text field, enter the start URL that's
+ attached to your IAM Identity Center credentials.
+ From the Profile Region (defaults to us-east-1) 
+ drop-down menu, choose the AWS Region that's defined by the IAM Identity Center user profile
+ you're authenticating with.
+ From the SSO Region (defaults to us-east-1) drop-down
+ menu, choose the SSO Region that's defined by your IAM Identity Center
+ credentials, then choose the Connect button to open the
+ Log in with AWS IAM Identity Center dialog.
+ Confirm that you want to open the AWS Authorize request portal in your default
+ web browser.
+ Follow the prompts in your default web browser. You're notified when the
+ authorization process is complete, and it's safe to close your browser and return to
+ Visual Studio.
+ A Sign into Amazon Q window appears. In the credentials profile
+ dropdown, choose the profile you used to authenticate in the previous steps. 
+ If your administrator has configured more than one Amazon Q Developer profile, you are then
+ prompted to choose a Q Developer profile from the dropdown menu. Choose the profile
+ that meets your current working needs, or that your administrator has instructed you
+ to use. For more information about profiles, see What is the Amazon Q Developer profile? .
+ If there is only one profile available, that profile will automatically be chosen
+ and you can begin using Amazon Q.
+ To change your Amazon Q Developer profile, choose Amazon Q from the
+ IDE navigation bar, and then choose Change Q Developer Profile .
+ From the window that appears, choose the profile you'd like to use. 
+ You can also change your profile by choosing the overflow menu in the
+ chat panel header, and then choosing Change Q Developer
+ Profile .
+ For more information about authenticating in the Toolkit for Visual Studio, see Getting Started in
+ the AWS Toolkit for Visual Studio User Guide .
+ Using an IAM principal in your AWS console
+ Depending on how you use AWS, you may be accustomed to using your IAM credentials to sign in
+ to the console for all AWS services. However, you cannot use Amazon Q Developer in the IDE as an IAM
+ principal, or with an IAM role. You must authenticate with credentials from either IAM Identity Center or
+ Builder ID.
+ Document Conventions 
+ In your IDE
+ Chatting about code
+ Did this page help you? - Yes
+ Thanks for letting us know we're doing a good job!
+ If you've got a moment, please tell us what we did right so we can do more of it.
+ Did this page help you? - No
+ Thanks for letting us know this page needs work. We're sorry we let you down.
+ If you've got a moment, please tell us how we can make the documentation better.

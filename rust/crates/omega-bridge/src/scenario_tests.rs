@@ -164,26 +164,31 @@ fn defect_e3_is_auth_label_overmatch_a_key_format_error_benches_the_whole_accoun
     assert_eq!(limit_scope(400), LimitScope::None);
 }
 
-/// DEFECT E4b (P-66): `retry_after_from` is first-wins while the contract asks
-/// for the widest.
+/// DEFECT E4b (P-66) — FIXED 2026-12-17 by the rate-limit queue work.
 ///
-/// `retry_after_from` reads the hint with `.find(...)`, so when an answer
-/// carries more than one `Retry-After` header it returns the FIRST, not the
-/// widest. `set_retry_after` (server.rs) compares this first-wins value against
-/// the rotation's widest and can therefore LOWER the hint it relays.
+/// `retry_after_from` used to read the hint with `.find(...)`, so when an
+/// answer carries more than one `Retry-After` header it returned the FIRST,
+/// not the widest, and `set_retry_after` (server.rs) could LOWER the hint it
+/// relays — a contract (`PROVIDER-STATUS-ARCHITECTURE.md`: "the last provider
+/// answer is relayed with the widest `Retry-After`") the pinned test below
+/// recorded as violated. It is fixed because the queue now also waits for the
+/// hint: a first-wins read would re-offer a request into a gate the provider
+/// said was still closed.
+///
+/// This test was the pin; it is updated deliberately, the way the
+/// defect-gap convention requires, and it now asserts the fixed behaviour.
 #[test]
 fn defect_e4b_retry_after_from_is_first_wins_while_the_contract_asks_for_the_widest() {
     let two_hints = vec![
         ("Retry-After".to_string(), "10".to_string()),
         ("Retry-After".to_string(), "60".to_string()),
     ];
-    // PINNED DEFECT: first-wins reads 10, not the widest 60.
+    // FIXED: the widest wins, in either order.
     assert_eq!(
         retry_after_from(&two_hints),
-        Duration::from_secs(10),
-        "DEFECT E4b (pinned): the first Retry-After wins, not the widest"
+        Duration::from_secs(60),
+        "DEFECT E4b (fixed): the widest Retry-After wins"
     );
-    // Position, not magnitude, decides: reversed order still reads the first.
     let reversed = vec![
         ("Retry-After".to_string(), "60".to_string()),
         ("Retry-After".to_string(), "10".to_string()),
@@ -191,9 +196,9 @@ fn defect_e4b_retry_after_from_is_first_wins_while_the_contract_asks_for_the_wid
     assert_eq!(
         retry_after_from(&reversed),
         Duration::from_secs(60),
-        "DEFECT E4b (pinned): position decides, so the first header (60) wins here"
+        "DEFECT E4b (fixed): position no longer decides; the widest does"
     );
-    // A single hint is unaffected — the defect only shows with duplicates.
+    // A single hint is unaffected — the defect only showed with duplicates.
     assert_eq!(
         retry_after_from(&[(
             "Retry-After".to_string(),

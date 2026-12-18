@@ -719,6 +719,21 @@ impl Settings {
                 self.bridge.overload_bench, self.bridge.cooldown
             ));
         }
+        // The rate-limit queue: a deadline shorter than one gate means no
+        // throttle can ever be waited out — the queue exists on paper and
+        // every request takes the rotation path anyway. That is a coherent
+        // setting only when the operator meant it, and a queue that cannot
+        // serve one request is worth a sentence saying so.
+        if self.bridge.limit_queue_capacity > 0
+            && self.bridge.limit_queue < self.bridge.throttle_gate
+        {
+            notes.push(format!(
+                "bridge.limit_queue: {} is shorter than bridge.throttle_gate ({}); a throttled \
+                 request can never be held for one full gate, so the queue degrades to the \
+                 rotation path on every request",
+                self.bridge.limit_queue, self.bridge.throttle_gate
+            ));
+        }
         notes
     }
 }

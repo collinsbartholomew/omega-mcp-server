@@ -1,4 +1,4 @@
-# Provider inventory for the Rust port — 100 families
+# Provider inventory for the Rust port — 100 families researched, 101 shipped
 
 **Verification date: 2026-12-13.** Every row was verified that day against first-party docs,
 first-party SDK/repository READMEs, or a live unauthenticated HTTP probe of the provider's own
@@ -147,8 +147,11 @@ page/README; `flag` = do not ship until confirmed.
 | HMS | 100milionseek | hms- | https://100milionseek.top/v1 | chat | true | true | - | existing family in defaults.rs. probe:401. has_pricing + free_suffix per defaults (catalog mixes free/paid ids). |
 | COARENA | Coarena | coa_ | https://coarena.ai/api/v1 | responses | false | true | - | existing family in defaults.rs. flag: live probe (2026-12-13) returned 503 {"error":"maintenance_mode"} — site in maintenance; do not ship until confirmed. Paid catalog; family-level models="all". |
 | ANYSCALE | Anyscale | none documented | https://api.endpoints.anyscale.com/v1 | chat | false | false | - | flag: live probe returned 404 ("Thank you for using Anyscale") — Anyscale Endpoints service is sunset. Do not ship until confirmed. |
+| AGENTROUTER | AgentRouter | sk- | https://agentrouter.org/v1 | chat | false | false | - | restored family: the fifth the Go daemon shipped (`omega/internal/settings/defaults.go`); the port's inventory extension dropped it, so no `AGENTROUTER_AGENT_*` account was discovered after the binary swap. probe:401 unauthenticated; live probe with the operator's key (2026-12-17): GET /v1/models answers 200 to the bare `x-api-key` credential under the Claude Code wire-image headers (the WAF refuses a bearer token there) — one model, `deepseek-v4.1-flash`, which completes on /v1/chat/completions under both auth shapes. Catalog carries no per-model `endpoint` field: the standard chat surface is the whole surface. |
 
-**Row count: 100. Verified (base URL proven by live probe or first-party docs): 92. Flagged (do not
+**Row count: 101 — the 100 researched families plus AGENTROUTER, restored from the Go daemon's
+shipped defaults and re-verified live on 2026-12-17. Verified (base URL proven by live probe or
+first-party docs): 93. Flagged (do not
 ship until confirmed): 8** — VERTEXAI (pattern unverified), WRITER (WAF-blocked, bespoke), GITEEAI
 (302 redirect), DMXAPI (expired TLS cert), YI01 (410 service closed), LIGHTNINGAI (moved, 403),
 COARENA (503 maintenance mode), ANYSCALE (404 sunset).

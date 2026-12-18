@@ -1,0 +1,47 @@
+# Bring Your Own Key (BYOK) | Junie Documentation — vendored excerpt (Junie documentation)
+
+Upstream page: https://junie.jetbrains.com/docs/byok.html
+Fetched 2026-12-17 from the live page; page revision date in the page footer: 15 December 2026.
+sha256 of the raw upstream HTML: ea2b612bd8bfa738ffb607f775ecc926574379a6aa01dd822d7756692bc8c66f
+Complete text of the page's main content region (site navigation, scripts and styles
+dropped), section headings preserved. Quoted verbatim; the rust/docs/software/junie
+rows cite these sections by heading.
+
+---
+
+Junie Help
+ Bring Your Own Key (BYOK)
+ Junie CLI supports using your own API keys from third-party LLM providers. Instead of relying on a JetBrains AI subscription, you can connect directly to providers like OpenAI, Anthropic, Google, xAI, Meta, OpenRouter, GitHub Copilot, or LiteLLM.
+ How it works
+ With BYOK, Junie sends requests to LLMs using your API key directly. All usage is billed by the provider — no JetBrains AI subscription is required.
+ You can also combine BYOK with a JetBrains Account or Junie API key. If a model is available through both your BYOK key and your JetBrains subscription, the BYOK key takes priority, and the requests are billed to your provider.
+ Connect an external LLM provider
+ Run the /account slash command in an active Junie session, or select Use your own API key on the welcome screen.
+ Select a provider from the list and paste your API key when prompted.
+ Once connected, use /model to see and switch between available models.
+ Supported providers
+ Provider
+ Key type
+ OpenAI
+ API key
+ Anthropic
+ API key
+ Google
+ API key
+ xAI
+ API key
+ Meta
+ API key
+ OpenRouter
+ API key
+ GitHub Copilot
+ GitHub Copilot CLI
+ LiteLLM
+ Proxy URL and optional API key (under Use custom models and endpoints )
+ For step-by-step setup instructions, see the provider-specific guides below.
+ OpenRouter 
+ GitHub Copilot 
+ LiteLLM 
+ Connect a custom LLM provider 
+ 15 December 2026
+ Quickstart OpenRouter

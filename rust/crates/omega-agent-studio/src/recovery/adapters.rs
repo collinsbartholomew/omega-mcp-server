@@ -82,19 +82,35 @@ pub enum Shape {
     /// **Do not add a parse of this shape without reading the caveat below.**
     /// `serde_yaml` 0.9 is a dependency of this crate and parses YAML **1.2**,
     /// but aider accepts `~/.aider.conf.yml` on PyYAML, which is YAML **1.1**.
-    /// A 1.2 parser rejects a file aider runs happily: the boolean-ish keys
-    /// `yes:` / `no:` / `on:` / `off:`, 1.1 sexagesimal `=`, and PyYAML's
-    /// `1_000`, `0o7` and `.5` number forms. A detector arm of a single
-    /// `serde_yaml::from_str` would therefore report a working configuration as
-    /// corrupt — a false positive on the common case, which is worse than the
-    /// gap it closes. Any YAML arm has to be per documented path, and the
-    /// `yes:`-key case is schema drift rather than corruption, because that is
-    /// what the client's own behaviour says it is.
+    /// A detector arm of a single `serde_yaml::from_str` cannot be the gate for
+    /// a 1.1 client: read below what that arm does and does not accept, because
+    /// the difference decides whether a YAML arm invents a client's tolerance.
+    /// Any YAML arm has to be per documented path, and the `yes:`-key case is
+    /// schema drift rather than corruption, because that is what the client's
+    /// own behaviour says it is.
     ///
-    /// Today this variant is declared and nothing parses it. `is_whole` in
-    /// `runner.rs` answers `true` for it, meaning "nothing to repair by
-    /// parsing", which is the honest answer for a shape this registry cannot
-    /// read.
+    /// A per-path arm is gated on [`Artifact::yaml_1_2`], which is the adapter's
+    /// own record that the client reads YAML **1.2** — verified from the client's
+    /// parser, not assumed from the file extension. `continue_` sets it: Continue
+    /// parses `config.yaml` with the `yaml` npm package (`core/util/paths.ts:5`,
+    /// `packages/config-yaml/src/load/unroll.ts:34`) at a default options set,
+    /// which is YAML 1.2. `goose` does not, and neither do the other YAML
+    /// clients today, so those artifacts stay declared-but-unparsed.
+    ///
+    /// What the 1.2 grammar actually rejects, read off serde_yaml 0.9's own
+    /// resolver (`src/de.rs:925-975`, `src/de.rs:1120-1145`): a *tagged* scalar
+    /// whose value does not match the tag, and nothing else. Every 1.1-only form
+    /// — the boolean-ish `yes` / `no` / `on` / `off`, 1.1 sexagesimal `190:20:30`,
+    /// PyYAML's `1_000`, `0o7` and `.5` — resolves to a **string** under 1.2,
+    /// identically in serde_yaml and in eemeli's `yaml`, so a 1.2 reader accepts
+    /// the file a 1.1 client runs. The hazard for a 1.1 client is therefore not a
+    /// false corruption report: it is that the reader silently *reinterprets* a
+    /// `yes:` key as the string `"yes"` where the client means `true`. That is
+    /// schema drift, and drift is a finding to name, not bytes to rewrite.
+    ///
+    /// [`Artifact::yaml_1_2`] off means `is_whole` in `runner.rs` answers `true`
+    /// for the shape, meaning "nothing to repair by parsing", which is the honest
+    /// answer for a shape this registry cannot read.
     Yaml,
     /// A shell rc or an `.env` file of assignments.
     ShellRc,
@@ -121,6 +137,40 @@ pub fn shape_is_parseable(shape: Shape) -> bool {
         shape,
         Shape::Json | Shape::Jsonc | Shape::Toml | Shape::Yaml | Shape::ShellRc
     )
+}
+
+/// Whether the bytes parse and their top level is the mapping a YAML config
+/// needs.
+///
+/// The same semantic check [`crate::recovery::json_is_whole`] makes for JSON,
+/// under the grammar the artifact's own client reads — which is why this is only
+/// reached for an artifact that declares [`Artifact::yaml_1_2`]. Call it for a
+/// YAML 1.1 client and it would silently reinterpret that client's booleans as
+/// strings, which is a false all-clear dressed as a parse.
+///
+/// An empty or whitespace-only document is whole, not corrupt: Continue rewrites
+/// an empty `config.yaml` from `defaultConfig` rather than failing
+/// (`continue/behaviours.md:43`, `core/util/paths.ts` `getConfigYamlPath`).
+/// A comment-only file is *not* whole — `YAML.parse` of it is null, the zod
+/// schema refuses, and Continue calls that fatal (`messages.md:21`).
+///
+/// The top-level mapping requirement is the client's own, not this tool's
+/// preference: Continue's `editConfigYaml` skips a non-object with
+/// `config.yaml is not a valid object` (`core/util/paths.ts`), goose's strict
+/// load surfaces a non-mapping root as an error
+/// (`goose/behaviours.md:32`), and the report names the class either way.
+pub fn yaml_is_whole(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if text.trim().is_empty() {
+        return true;
+    }
+    serde_yaml::from_str::<serde_yaml::Value>(text)
+        .is_ok_and(|document| document.is_mapping())
 }
 
 /// The client's own backup set, which decides who may prune it.
@@ -300,6 +350,24 @@ pub struct Artifact {
     /// licence; the runner still refuses it for irreversible artifacts or
     /// unresearched clients and re-validates the bytes after writing.
     pub resets_to_empty: bool,
+    /// Whether this artifact's client reads **YAML 1.2**, which is the grammar
+    /// this registry's YAML reader speaks — so a parse of it is a semantic check
+    /// rather than a guess.
+    ///
+    /// Deny-by-default, and deliberately per-artifact rather than per-shape: the
+    /// file extension does not decide the grammar, the client's parser does.
+    /// `continue_` sets it, because Continue parses `config.yaml` with the `yaml`
+    /// npm package at its default options — YAML 1.2. `goose` leaves it off
+    /// because goose's own loader is cited by the corpus
+    /// (`goose/behaviours.md:32`, `crates/goose/src/config/base.rs`) but is not
+    /// vendored on this disk, so the grammar is not established at the depth a
+    /// parse needs; an unset flag keeps that artifact reported-but-unread, which
+    /// is the honest state for a file the tool cannot prove it round-trips.
+    ///
+    /// Setting this for a YAML 1.1 client would be the mirror error to the one
+    /// this field exists to prevent: the detector would misread that client's
+    /// `yes:` as the string `"yes"` and call a working configuration whole.
+    pub yaml_1_2: bool,
 }
 
 impl Artifact {
@@ -327,6 +395,7 @@ impl Artifact {
             default_roots: &[],
             lock_name: None,
             resets_to_empty: false,
+            yaml_1_2: false,
         }
     }
 
@@ -373,6 +442,35 @@ impl Adapter {
     /// registered adapter cannot become writable by omitting a redundant flag.
     pub fn never_auto(&self, class: FailureClass) -> bool {
         self.unresearched || !self.self_heals.contains(&class)
+    }
+
+    /// The classes this client hides: it raises nothing itself, so the tool is
+    /// the only alarm the class has (design §2, "the buckets decide the
+    /// shouting"). Reading this is a *reporting* decision; it is never a write
+    /// licence, which stays `self_heals` under [`Adapter::never_auto`].
+    pub fn hides_silently(&self, class: FailureClass) -> bool {
+        self.degrades_silently.contains(&class)
+    }
+
+    /// The classes that stop this client outright, so the operator meets the
+    /// wall before the report if the tool is silent. Also a reporting decision,
+    /// never a write licence.
+    pub fn stops_outright(&self, class: FailureClass) -> bool {
+        self.fatal.contains(&class)
+    }
+
+    /// Whether a report must raise `class` for this client as an alarm.
+    ///
+    /// Both buckets mean the same thing to a report — the client will not raise
+    /// the class on its own — so they collapse to one answer that
+    /// [`crate::recovery::report::Weight`] carries. They differ only in *why* the
+    /// client will not speak up (it stops, versus it keeps running silently), and
+    /// that reason stays in the adapter's own annotations. Collapsing is what
+    /// lets a client that names one class in *both* buckets (librechat and
+    /// roo-code name `ConfigCorrupt` as fatal in one artifact and silent in
+    /// another) report it once, at one weight, instead of twice.
+    pub fn alarms_on(&self, class: FailureClass) -> bool {
+        self.hides_silently(class) || self.stops_outright(class)
     }
 }
 
@@ -861,7 +959,23 @@ pub fn continue_(home: &str) -> Adapter {
             Artifact {
                 id: "config",
                 path: home_path(home, ".continue/config.yaml"),
-                shape: Shape::Json,
+                // `config.yaml` is YAML, and it is the file `getPrimaryConfigFilePath`
+                // returns ahead of the legacy `config.json` — declaring it `Shape::Json`
+                // asserted the tool could parse bytes a JSON reader rejects, which
+                // is both a false corruption report on ordinary YAML and a
+                // round-trip claim the registry cannot keep. (`continue/behaviours.md:20`.)
+                shape: Shape::Yaml,
+                // Continue is the one client whose YAML *grammar* is established
+                // from its own parser rather than inferred from the extension: it
+                // reads this file with the `yaml` npm package at default options
+                // (`core/package.json:125` `"yaml": "^2.4.2"`,
+                // `core/util/paths.ts:5,268` and
+                // `packages/config-yaml/src/load/unroll.ts:34` `YAML.parse`), and
+                // that package parses YAML **1.2** — the same grammar
+                // `serde_yaml` 0.9 reads. So a parse here is a semantic check
+                // under the client's own grammar, and the 1.1 footgun that keeps
+                // `Shape::Yaml` unparsed elsewhere does not apply.
+                yaml_1_2: true,
                 gate_installed: true,
                 schema: Some(SchemaFacts {
                     version_keys: &[],
@@ -945,7 +1059,17 @@ pub fn goose(home: &str) -> Adapter {
             Artifact {
                 id: "config",
                 path: home_path(&config, "config.yaml"),
-                shape: Shape::Json,
+                // The same misdeclaration `continue_` carried: `config.yaml` is
+                // YAML, so `Shape::Json` asserted a JSON reading of bytes a JSON
+                // reader rejects. (`goose/behaviours.md:21,84,100`.)
+                shape: Shape::Yaml,
+                // `yaml_1_2` stays off. Goose's loader is cited by the corpus
+                // (`base.rs:215-219` `load_strict`) but `crates/goose` is not
+                // vendored on this disk, so the grammar is a Rust inference
+                // rather than a verified fact, and a 1.2 reading of it would be
+                // a guess. The artifact is reported and never parsed, which is
+                // the honest state until the loader is read. The `yaml_1_2`
+                // field's own doc names what would close it.
                 gate_installed: true,
                 schema: Some(SchemaFacts {
                     version_keys: &[],
@@ -966,7 +1090,10 @@ pub fn goose(home: &str) -> Adapter {
             Artifact {
                 id: "relocation",
                 path: home_path(&config, "config.yaml"),
-                shape: Shape::Json,
+                // The same file as `config`, reached through the relocation
+                // detector: `GOOSE_PATH_ROOT` moves the whole tree.
+                // (`goose/behaviours.md:24,30,104`.)
+                shape: Shape::Yaml,
                 gate_installed: false,
                 relocation_vars: &["GOOSE_PATH_ROOT"],
                 default_roots: &[".config/goose"],
@@ -1841,5 +1968,227 @@ mod tests {
             !artifact.gate_installed,
             "discovery follows the relocated root; a repair never writes under it"
         );
+    }
+
+    /// One vendored client-config fixture, read as text, the same way the
+    /// integration suite reads them.
+    fn config_fixture(client: &str, file: &str) -> String {
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        loop {
+            let candidate = dir.join("configs").join("fixtures").join(client);
+            if candidate.join(file).is_file() {
+                return std::fs::read_to_string(candidate.join(file)).unwrap_or_else(|error| {
+                    panic!("cannot read fixture {}/{file}: {error}", candidate.display())
+                });
+            }
+            assert!(dir.pop(), "no fixture dir above the crate root");
+        }
+    }
+
+    /// **The defect this file carries, fixed.** `continue_`'s `config.yaml` was
+    /// declared `Shape::Json`, which made a working YAML config a corruption
+    /// report. The shape, the path and the grammar now agree with the client.
+    #[test]
+    fn continue_declares_the_yaml_its_own_loader_reads() {
+        let adapter = by_slug("/home/omega", "continue").expect("the continue adapter");
+        let config = adapter
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.id == "config")
+            .expect("the config artifact");
+        assert!(
+            config.path.ends_with(".continue/config.yaml"),
+            "the documented path: {}",
+            config.path
+        );
+        assert_eq!(
+            config.shape,
+            Shape::Yaml,
+            "a YAML file is not a JSON file, whatever JSON is a subset of"
+        );
+        assert!(
+            config.yaml_1_2,
+            "Continue's `yaml` package parses 1.2, so this artifact is the one \
+             the registry's reader may parse"
+        );
+    }
+
+    /// The sweep that keeps this class of defect out of the registry for good:
+    /// every artifact named by a `.yaml` or `.yml` path declares the YAML shape.
+    /// A misdeclaration here is silent — the detector reads the artifact under
+    /// the wrong grammar, so a valid file is a report and a broken one is not.
+    #[test]
+    fn no_yaml_path_is_declared_as_another_shape() {
+        let mut offenders = Vec::new();
+        for adapter in all("/home/omega") {
+            for artifact in &adapter.artifacts {
+                let is_yaml = [".yaml", ".yml"]
+                    .iter()
+                    .any(|extension| artifact.path.ends_with(extension));
+                if is_yaml && artifact.shape != Shape::Yaml {
+                    offenders.push(format!(
+                        "{} {}/{} declares {:?}",
+                        adapter.slug,
+                        artifact.id,
+                        artifact.path,
+                        artifact.shape
+                    ));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "declared as something other than YAML: {offenders:?}"
+        );
+    }
+
+    /// **The false-positive test the task demands.** The vendored valid Continue
+    /// config is whole under the registry's YAML reader, so a valid config is
+    /// never reported corrupt. The vendored *invalid* fixture is also whole,
+    /// because it is schema-invalid, not YAML-invalid: Continue refuses it in
+    /// its zod layer with a `fatal: true` validation error, which is a different
+    /// class from a document that will not parse. Conflating the two would make
+    /// the detector invent a tolerance the client does not have.
+    #[test]
+    fn a_valid_continue_config_is_not_reported_corrupt() {
+        for name in ["valid.config.yaml", "invalid.config.yaml"] {
+            let text = config_fixture("continue", name);
+            assert!(
+                yaml_is_whole(text.as_bytes()),
+                "{name} is a well-formed YAML mapping, so a parse of it is no \
+                 finding: the config-yaml package refuses it (or not) in its \
+                 schema layer, which is not this arm's question"
+            );
+        }
+    }
+
+    /// The full documented surface in one file: `models[]`, the `mcpServers`
+    /// **array**, the `${{ inputs.* }}` template placeholders Continue leaves
+    /// unresolved in the raw text, and the anchors a hand-written config uses.
+    /// All of it is YAML 1.2, so all of it is whole.
+    #[test]
+    fn the_documented_continue_surface_is_whole() {
+        let config = "\
+name: Omega bridge config
+version: \"1.0.0\"
+schema: v1
+models:
+  - title: Omega bridge
+    provider: openai
+    model: nvidia/z-ai/glm-5.3-flash
+    apiBase: http://127.0.0.1:8091/v1
+    apiKey: ${OMEGA_BRIDGE_AUTH_TOKEN}
+    contextLength: 1048576
+    capabilities:
+      tools: true
+      uploadImage: true
+mcpServers:
+  - name: SQLite MCP
+    command: npx
+    args:
+      - \"-y\"
+      - \"mcp-sqlite\"
+      - \"/path/to/your/database.db\"
+";
+        assert!(
+            yaml_is_whole(config.as_bytes()),
+            "the documented config.yaml is whole: {config}"
+        );
+
+        // A template variable is a plain scalar to a 1.2 parser, so an
+        // unresolved `${{ inputs.* }}` is not a parse error.
+        let templated = "apiKey: ${{ inputs.apiKey }}\n";
+        assert!(yaml_is_whole(templated.as_bytes()), "{templated}");
+    }
+
+    /// The YAML 1.1 forms a 1.2 reader must **not** condemn. It reads them as
+    /// strings, which is what Continue's own 1.2 parser does, so none of them
+    /// is a corruption report — and the test names them so a future change to
+    /// the reader cannot quietly start rejecting a working config.
+    #[test]
+    fn yaml_1_1_forms_are_strings_to_a_1_2_reader_not_corruption() {
+        let config = "\
+enable_it: yes
+disable_it: no
+switch_on: on
+switch_off: off
+underscored: 1_000
+leading_dot: .5
+sexagesimal: 190:20:30
+octal: 0o7
+";
+        assert!(
+            yaml_is_whole(config.as_bytes()),
+            "a 1.1-shaped config is well-formed YAML and must be whole: {config}"
+        );
+        let document = serde_yaml::from_str::<serde_yaml::Value>(config)
+            .expect("the same bytes under serde_yaml");
+        for (key, value) in [
+            ("enable_it", "yes"),
+            ("disable_it", "no"),
+            ("switch_on", "on"),
+            ("switch_off", "off"),
+            ("underscored", "1_000"),
+            ("sexagesimal", "190:20:30"),
+        ] {
+            assert_eq!(
+                document[key],
+                serde_yaml::Value::String(value.to_string()),
+                "{key} resolves to a string under YAML 1.2"
+            );
+        }
+    }
+
+    /// The negative side of the same arm: a document that will not parse, and a
+    /// document whose top level is not a mapping, are not whole. The latter is
+    /// the client's own rule and not this tool's preference — Continue's
+    /// `editConfigYaml` skips a non-object with `config.yaml is not a valid
+    /// object` and its schema load calls it fatal, and goose's strict load
+    /// surfaces the same root as an error.
+    #[test]
+    fn broken_or_non_mapping_yaml_is_not_whole() {
+        // An unterminated flow sequence: the file stops inside `[`.
+        assert!(!yaml_is_whole(b"models: [\n"));
+        // An unterminated quoted scalar.
+        assert!(!yaml_is_whole(b"name: \"unterminated\n"));
+        // A mapping continued at a deeper indent with no key of its own.
+        assert!(!yaml_is_whole(b"name: omega\n  bridge: true\n"));
+        // A list at the root: parses, but there is no mapping to read.
+        assert!(!yaml_is_whole(b"- omega\n- bridge\n"));
+        // Two documents in one file.
+        assert!(!yaml_is_whole(b"name: a\n---\nname: b\n"));
+    }
+
+    /// An empty or whitespace-only document is the client's "nothing configured
+    /// yet", which Continue rewrites from `defaultConfig` rather than failing.
+    /// A comment-only file is **not**: `YAML.parse` of it is null, the schema
+    /// refuses null, and the load is interrupted — so it is a finding.
+    #[test]
+    fn an_empty_yaml_is_whole_and_a_comment_only_one_is_not() {
+        assert!(yaml_is_whole(b""), "an absent body is nothing configured yet");
+        assert!(yaml_is_whole(b"\n  \n\t\n"), "whitespace-only is the same state");
+        assert!(
+            !yaml_is_whole(b"# nothing configured yet\n"),
+            "null is not a mapping, and Continue's schema refuses null"
+        );
+        assert!(!yaml_is_whole(b"\xff\xfe not utf-8\n"), "bytes are not text");
+    }
+
+    /// Goose's `config.yaml` carries the same misdeclaration, and the 1.2 flag
+    /// stays off for it: the loader is cited but not vendored on this disk, so
+    /// the grammar is an inference and the artifact is reported but not read.
+    #[test]
+    fn goose_config_yaml_is_declared_and_leaves_the_parse_unset() {
+        let adapter = by_slug("/home/omega", "goose").expect("the goose adapter");
+        for artifact in &adapter.artifacts {
+            if artifact.path.ends_with("config.yaml") {
+                assert_eq!(artifact.shape, Shape::Yaml, "{} is YAML", artifact.id);
+                assert!(
+                    !artifact.yaml_1_2,
+                    "{} keeps the parse off until goose's own loader is read",
+                    artifact.id
+                );
+            }
+        }
     }
 }

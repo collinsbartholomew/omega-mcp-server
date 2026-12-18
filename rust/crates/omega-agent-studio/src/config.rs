@@ -605,22 +605,25 @@ pub struct Config {
     pub bridge_write_timeout: Duration,
     pub bridge_roster_ttl: Duration,
     pub bridge_models_timeout: Duration,
-    /// The model policy the bridge should register under
+    /// The rate-limit queue's four knobs, each threaded straight through from
+    /// `settings.bridge`: the gate a throttle stands down for when the
+    /// provider states no wait (the operator's sub-five-second measurement),
+    /// the deadline a request may be held for, the bound on how many requests
+    /// may wait at once, and the bound on the re-offers one request may spend.
+    pub bridge_throttle_gate: Duration,
+    pub bridge_limit_queue: Duration,
+    pub bridge_limit_queue_capacity: i64,
+    pub bridge_limit_queue_retries: i64,
+    /// The model policy the bridge registers under
     /// (`settings.bridge.models`, resolved through
     /// [`omega_settings::settings::Bridge::model_policy_effective`] so
     /// `"inherit"` already fell back to `providers.models`).
     ///
-    /// **Unread by the port's bridge.** `omega-bridge` builds its roster with a
-    /// hardcoded `"all"` under its own `// NAMED GAP` comment, so the policy the
-    /// operator set here never reaches the router. It is resolved and carried
-    /// anyway because the resolution is the daemon's job — `omega-bridge`
-    /// imports no settings crate — and the field is where the next reader will
-    /// find the value. Until that read lands, setting `bridge.models` changes
-    /// which models the bridge registers not at all.
-    ///
-    /// Note the daemon's own registration path does honour the policy: it reads
-    /// [`Config::models_policy`] and each [`Provider::models_policy`], so
-    /// `providers.models` is live even while `bridge.models` is not.
+    /// **Now read by the bridge.** `omega-bridge`'s `Config::models_policy`
+    /// carries this value into the catalog fold, where `tier_eligible`
+    /// applies it per entry — the NAMED GAP that assumed `"all"` at the fold
+    /// is closed, so an operator who set `free_only` now gets a free-only
+    /// bridge catalog instead of a paid one they never asked for.
     pub bridge_models_policy: String,
     /// The MCP context-management policy.
     pub memory: Memory,
@@ -1005,6 +1008,10 @@ pub fn config_from_settings(
         bridge_write_timeout: duration(&settings.bridge.write_timeout),
         bridge_roster_ttl: duration(&settings.bridge.roster_ttl),
         bridge_models_timeout: duration(&settings.bridge.models_timeout),
+        bridge_throttle_gate: duration(&settings.bridge.throttle_gate),
+        bridge_limit_queue: duration(&settings.bridge.limit_queue),
+        bridge_limit_queue_capacity: settings.bridge.limit_queue_capacity,
+        bridge_limit_queue_retries: settings.bridge.limit_queue_retries,
         bridge_models_policy: settings
             .bridge
             .model_policy_effective(&settings.providers.models),
@@ -1155,6 +1162,9 @@ mod tests {
 
         assert_eq!(cfg.interval, Duration::from_secs(600));
         assert_eq!(cfg.probe_timeout, Duration::from_secs(900));
+        // Each modality probe carries its own deadline, Go's 5 minutes: a
+        // hung media endpoint must not hold a provider slot for the cycle.
+        assert_eq!(cfg.media_probe_timeout, Duration::from_secs(300));
         assert_eq!(cfg.models_timeout, Duration::from_secs(60));
         assert_eq!(cfg.concurrency, 3);
         assert_eq!(cfg.max_probe_concurrency, 6);
@@ -1842,6 +1852,18 @@ mod tests {
         assert_eq!(cfg.bridge_write_timeout, bridge.write_timeout);
         assert_eq!(cfg.bridge_roster_ttl, bridge.roster_ttl);
         assert_eq!(cfg.bridge_models_timeout, bridge.models_timeout);
+        // The rate-limit queue's four knobs, the same default-carrying
+        // mechanism: an unset file leaves each where the bridge has it.
+        assert_eq!(cfg.bridge_throttle_gate, bridge.throttle_gate);
+        assert_eq!(cfg.bridge_limit_queue, bridge.limit_queue);
+        assert_eq!(
+            cfg.bridge_limit_queue_capacity,
+            i64::try_from(bridge.limit_queue_capacity).unwrap_or_default()
+        );
+        assert_eq!(
+            cfg.bridge_limit_queue_retries,
+            i64::try_from(bridge.limit_queue_retries).unwrap_or_default()
+        );
     }
 
     /// The operator's live settings file, carried by a family whose gateway
@@ -1977,6 +1999,18 @@ mod tests {
         assert_eq!(cfg.bridge_write_timeout, bridge.write_timeout);
         assert_eq!(cfg.bridge_roster_ttl, bridge.roster_ttl);
         assert_eq!(cfg.bridge_models_timeout, bridge.models_timeout);
+        // The rate-limit queue's four knobs, the same default-carrying
+        // mechanism: an unset file leaves each where the bridge has it.
+        assert_eq!(cfg.bridge_throttle_gate, bridge.throttle_gate);
+        assert_eq!(cfg.bridge_limit_queue, bridge.limit_queue);
+        assert_eq!(
+            usize::try_from(cfg.bridge_limit_queue_capacity).unwrap(),
+            bridge.limit_queue_capacity
+        );
+        assert_eq!(
+            usize::try_from(cfg.bridge_limit_queue_retries).unwrap(),
+            bridge.limit_queue_retries
+        );
     }
 
     /// The legacy `auto_services.goose.config_dir` mirror reaches the writer:

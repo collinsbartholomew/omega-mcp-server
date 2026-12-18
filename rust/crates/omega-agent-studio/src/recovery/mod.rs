@@ -76,13 +76,29 @@ pub fn json_is_whole(bytes: &[u8]) -> bool {
         .is_ok_and(|document| document.is_object())
 }
 
+/// A JSONC document's comments and trailing commas removed, leaving text a
+/// strict JSON parser accepts — or `None` when it carries an unterminated block
+/// comment, the single form every JSONC parser rejects (so the tool must never
+/// silently complete one).
+///
+/// This is the one tolerant transform. Every JSONC reader here — the classifiers'
+/// shared [`jsonc_document`] and [`jsonc_is_whole`], and the per-client adapters
+/// (Cody, Copilot Chat) that used to hand-roll their own — build on it, so the
+/// port strips JSONC in exactly one place and its edge cases are the reason:
+/// `//` inside a URL, `/* */` inside a string, an escaped quote, and a trailing
+/// comma before `}` or `]` all survive.
+pub(crate) fn strip_jsonc_text(text: &str) -> Option<String> {
+    let without_comments = strip_jsonc_comments(text)?;
+    Some(strip_jsonc_trailing_commas(&without_comments))
+}
+
 /// A JSONC document with comments and trailing commas accepted, or `None`
 /// when the bytes are not a JSONC document.
 pub fn jsonc_document(bytes: &[u8]) -> Option<serde_json::Value> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let without_comments = strip_jsonc_comments(text)?;
-    let candidate = strip_jsonc_trailing_commas(&without_comments);
+    let candidate = strip_jsonc_text(std::str::from_utf8(bytes).ok()?)?;
     if candidate.trim().is_empty() {
+        // A comment-only or blank document is the editor's own "nothing
+        // configured yet": no document, never a finding against nothing.
         return None;
     }
     serde_json::from_str(&candidate).ok()
@@ -96,14 +112,13 @@ pub fn jsonc_is_whole(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    let Some(without_comments) = strip_jsonc_comments(text) else {
+    let Some(cleaned) = strip_jsonc_text(text) else {
         return false;
     };
-    if without_comments.trim().is_empty() {
+    if cleaned.trim().is_empty() {
         return true;
     }
-    let candidate = strip_jsonc_trailing_commas(&without_comments);
-    serde_json::from_str::<serde_json::Value>(&candidate)
+    serde_json::from_str::<serde_json::Value>(&cleaned)
         .is_ok_and(|document| document.is_object())
 }
 
@@ -262,5 +277,53 @@ mod tests {
         )));
         assert!(!path_is_backup(Path::new("/home/x/config.json")));
         assert!(!path_is_backup(Path::new("/home/x/other.json")));
+    }
+
+    /// Sarah's minimum: the tolerant reader survives the shapes a naive comment
+    /// stripper breaks. A `//` inside a URL, a `/* */` inside a string, an
+    /// escaped quote, and trailing commas before both a `]` and a `}` are all
+    /// part of real host settings files, and every one must reach the parse
+    /// intact.
+    #[test]
+    fn the_tolerant_reader_survives_strings_that_look_like_syntax() {
+        let body = "{\n  // a line comment with a brace: {\n  \
+                    \"endpoint\": \"https://example.com/a//b\",\n  \
+                    \"note\": \"/* not a comment */\",\n  \
+                    \"quoted\": \"he said \\\"hi\\\"\",\n  \
+                    \"list\": [ 1, 2, ],\n}";
+        let document = jsonc_document(body.as_bytes()).expect("a JSONC object");
+        assert_eq!(document["endpoint"], "https://example.com/a//b");
+        assert_eq!(document["note"], "/* not a comment */");
+        assert_eq!(document["quoted"], "he said \"hi\"");
+        assert_eq!(document["list"], serde_json::json!([1, 2]));
+        assert!(jsonc_is_whole(body.as_bytes()), "and it is a whole object");
+    }
+
+    /// A trailing comma is accepted; a real error is not. Tolerance must not
+    /// swallow a genuinely malformed document — the same bytes a strict parse
+    /// rejects for a reason other than comments return `None`, and read as
+    /// corrupt rather than as whole.
+    #[test]
+    fn a_trailing_is_accepted_but_a_real_error_is_rejected() {
+        assert!(jsonc_document(b"{\"a\": 1,}").is_some(), "trailing comma");
+        assert!(jsonc_document(b"[1, 2,]").is_some(), "before a bracket too");
+        assert!(jsonc_document(b"{\"a\": nope}").is_none(), "a bare word is not a value");
+        assert!(jsonc_document(b"not json at all").is_none(), "not a document");
+        assert!(
+            !jsonc_is_whole(b"{\"enabled\": nope}"),
+            "the malformed body is never reported whole, so the classifier can call it corrupt"
+        );
+    }
+
+    /// A comment-only document is no document, and an unterminated block comment
+    /// is rejected rather than silently completed — the one form a real JSONC
+    /// parser also refuses, so reporting it as broken is honest.
+    #[test]
+    fn a_comment_only_or_unterminated_document_is_no_document() {
+        assert!(jsonc_document(b"// nothing configured yet\n").is_none());
+        assert!(jsonc_document(b"/* just a comment */").is_none());
+        assert!(jsonc_document("/* not closed".as_bytes()).is_none());
+        assert!(!jsonc_is_whole("{\"a\":1} /* not closed".as_bytes()));
+        assert!(jsonc_is_whole(b"// nothing configured yet\n"), "and it is whole");
     }
 }

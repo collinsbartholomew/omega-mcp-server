@@ -527,92 +527,12 @@ pub fn legacy_setting_keys(text: &str, keys: &[&str]) -> Vec<String> {
 
 /// A JSONC document, or `None` when it does not parse.
 ///
-/// VS Code's `settings.json` is JSON with comments and trailing commas, and the
-/// corpus's own `detect_schema_drift` reads it with a strict JSON parse — so a
-/// commented settings file silently yields `None` there and the drift arm never
-/// runs. This reader strips the two JSONC extensions and then parses, which is
-/// what makes the settings-side detectors work on a real host.
+/// VS Code's `settings.json` carries comments and trailing commas a strict JSON
+/// parse rejects, so this reads through the port's one tolerant reader,
+/// [`crate::recovery::jsonc_document`] — the same stripper Cody and amp use —
+/// and a commented settings file no longer silently yields `None` on this path.
 pub fn jsonc_document(text: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(&strip_jsonc(text)).ok()
-}
-
-/// The same text with comments and trailing commas removed, string-aware.
-///
-/// A `//` or `/* */` inside a string literal is left alone, because a setting
-/// value may legitimately carry either.
-pub fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut characters = text.chars().peekable();
-    let mut in_string = false;
-    let mut escaped = false;
-    while let Some(character) = characters.next() {
-        if in_string {
-            out.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match character {
-            '"' => {
-                in_string = true;
-                out.push(character);
-            }
-            '/' => {
-                let next = characters.peek().copied();
-                match next {
-                    Some('/') => {
-                        for following in characters.by_ref() {
-                            if following == '\n' {
-                                out.push('\n');
-                                break;
-                            }
-                        }
-                    }
-                    Some('*') => {
-                        characters.next();
-                        let mut previous = '*';
-                        for following in characters.by_ref() {
-                            if previous == '*' && following == '/' {
-                                break;
-                            }
-                            previous = following;
-                        }
-                    }
-                    _ => out.push(character),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    drop_trailing_commas(&out)
-}
-
-/// The same text with each comma that only precedes a closer removed.
-fn drop_trailing_commas(text: &str) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < characters.len() {
-        let character = characters[index];
-        if character == ',' {
-            let mut ahead = index + 1;
-            while ahead < characters.len() && characters[ahead].is_whitespace() {
-                ahead += 1;
-            }
-            if ahead < characters.len() && matches!(characters[ahead], '}' | ']') {
-                index += 1;
-                continue;
-            }
-        }
-        out.push(character);
-        index += 1;
-    }
-    out
+    crate::recovery::jsonc_document(text.as_bytes())
 }
 
 /// The proxy or CAPI base URL a debug override points at.

@@ -61,8 +61,19 @@ everything else is passed through as `error + ''`.
 |---|---|---|---|---|
 | `'pending'` / `'finished'` / `'error'` | Autocomplete cache item status — an item is counted as pending while not finished/error, and an `'error'` item is skipped from the cache | Info | A cached error is a terminal cache state | `src/vs/workbench/contrib/void/browser/autocompleteService.ts:692-705, 742, 862` |
 | `'default'` / `'autodetected'` / `'custom'` | `VoidStatefulModelInfo.type` — how a model entered the list: from built-in defaults, from provider autodetection, or added by the user | Info | Distinguishes a registry model from a user model | `src/vs/workbench/contrib/void/common/voidSettingsTypes.ts:38-45` |
-| `'idle'` / `'running'` / `'paused'` / `'waiting_for_confirmation'` / `'finished'` / `'error'` / `'stuck'` / `'deleting'` | `ConversationExecutionStatus` — the execution state of a conversation; `FINISHED`, `ERROR` and `STUCK` are terminal, `IDLE` deliberately is **not** | Info | A terminal state means the run has stopped | `OpenHands/software-agent-sdk` `openhands-sdk/openhands/sdk/conversation/state.py:53-84` |
-| `STARTING` / `RUNNING` / `PAUSED` / `ERROR` / `MISSING` | Sandbox status ("MISSING - possibly deleted") | Info | Maps to 410/503/409 on the app-server routes | `OpenHands/legacy` `openhands/app_server/sandbox/sandbox_models.py:9-15` |
+
+**Two rows removed from this section on 2026-12-17 — cross-client contamination.** The
+2026-12-14 table carried a `ConversationExecutionStatus` row (idle/running/paused/…) and a
+sandbox-status row (`STARTING`/`RUNNING`/`MISSING` → 410/503/409) sourced from
+`OpenHands/software-agent-sdk` and `OpenHands/legacy`. Those are **OpenHands'** state
+machines, not Void's: verified against Void's own source at the materialised checkout
+(`/home/omega/@OMEGA/@PROJECTS/repos-src/void` @ `6703a7d`, `voideditor/void`), which
+contains no `ConversationExecutionStatus` and no sandbox statuses anywhere in
+`src/vs/workbench/contrib/void/` — Void is a VS Code fork plus extension and serves no
+sandbox surface. The rows belong to `rust/docs/software/openhands/status-codes.md`, which
+already documents both state machines from OpenHands' own source, and they were cut here
+rather than re-attributed: a status row sourced from another client's repository is a
+defect, not a shared fact.
 
 ## Not established
 
@@ -72,6 +83,9 @@ everything else is passed through as `error + ''`.
 - The full set of `HTTPException`-like statuses Void raises: the extension has no
   status-raising helper — every failure is a thrown `Error` or an `onError({ message })`
   callback, which is why this table is condition-shaped.
+- **Void has no conversation-execution state machine and no sandbox statuses of its own** —
+  the two rows that claimed otherwise on 2026-12-14 were OpenHands' (removed above). Void's
+  only internal state statuses are the autocomplete-cache states in the table.
 - `Ollama: completed call, but content is null` — grep found this string but it was not
   present in the materialised checkout; do not treat it as established for this revision.
 - Void's provider-settings error surface beyond the `_readState` catch: the encrypted store's

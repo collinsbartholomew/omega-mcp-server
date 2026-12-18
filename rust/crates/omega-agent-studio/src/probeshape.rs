@@ -120,9 +120,9 @@ pub const DEFAULT_CONTEXT_FIELDS: &[&str] = &[
 /// and only a JSON number counts — a string or an object at the path is not
 /// a window the provider stated, so it reads as nothing rather than as zero.
 pub fn window_from_entry(entry: &Json, fields: &[String]) -> Option<i64> {
-    fields.iter().find_map(|field| {
-        read_int_path(entry, field).filter(|value| *value > 0)
-    })
+    fields
+        .iter()
+        .find_map(|field| read_int_path(entry, field).filter(|value| *value > 0))
 }
 
 /// Resolves one dot-separated path in a JSON value and reads it as an
@@ -601,7 +601,8 @@ mod tests {
         assert_eq!(window_from_entry(&entry, &fields), Some(1048576));
 
         // LLM7's spelling: the window is an object, the number under `tokens`.
-        let entry = parse(r#"{"id":"qwen3-8-flash","context_window":{"tokens":976000,"chars":null}}"#);
+        let entry =
+            parse(r#"{"id":"qwen3-8-flash","context_window":{"tokens":976000,"chars":null}}"#);
         assert_eq!(window_from_entry(&entry, &fields), Some(976000));
 
         // Wafer's spelling: `max_model_len` at the top of the entry.

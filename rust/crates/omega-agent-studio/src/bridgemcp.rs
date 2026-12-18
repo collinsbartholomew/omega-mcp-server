@@ -600,10 +600,24 @@ fn bridge_for(cfg: &Config) -> Arc<omega_bridge::Server> {
         state_dir: cfg.provider_dir.clone(),
         accounts,
         cooldown: cfg.bridge_cooldown,
+        // The operator's model policy, resolved against `providers.models`
+        // when it says "inherit" (config.rs `bridge_models_policy`), so the
+        // catalog serves what the operator set rather than what the bridge
+        // assumed (the NAMED GAP this closes).
+        models_policy: cfg.bridge_models_policy.clone(),
         tunables: omega_bridge::BridgeTunables {
             call_timeout: cfg.bridge_call_timeout,
             warmup_budget: cfg.bridge_warmup_budget,
             overload_bench: cfg.bridge_overload_bench,
+            // The rate-limit queue: the operator's sub-five-second gate, the
+            // deadline a request may be held for, the capacity bound and the
+            // re-offer bound, each the settings file's own value.
+            throttle_gate: cfg.bridge_throttle_gate,
+            limit_queue: cfg.bridge_limit_queue,
+            limit_queue_capacity: usize::try_from(cfg.bridge_limit_queue_capacity)
+                .unwrap_or_else(|_| omega_bridge::BridgeTunables::default().limit_queue_capacity),
+            limit_queue_retries: usize::try_from(cfg.bridge_limit_queue_retries)
+                .unwrap_or_else(|_| omega_bridge::BridgeTunables::default().limit_queue_retries),
             accept_poll: cfg.bridge_accept_poll,
             max_connections: usize::try_from(cfg.bridge_max_connections)
                 .unwrap_or_else(|_| omega_bridge::BridgeTunables::default().max_connections),

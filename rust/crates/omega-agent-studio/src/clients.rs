@@ -1566,7 +1566,7 @@ fn write_crushrc_bridge(
 ///   omega_settings::defaults::defaults_for(home)
 ///        │ Inventory::resolve                     this section
 ///        ▼
-///   Inventory  (42 clients, 100 families)
+///   Inventory  (42 clients, 101 families)
 ///        │ Descriptor::resolve                    writers/descriptor.rs
 ///        ▼
 ///   Descriptor (path, format, mcp_key, transports, verdict, refusal)
@@ -2089,7 +2089,7 @@ const CLIENT_CHANNELS: &[ClientChannel] = &[
             action: "MCP is not supported by this extension (PLUGIN-MCP-SURFACE.md §33, verified against huggingface/llm-vscode + llm-ls)",
         },
         providers: ProviderChannel::OperatorAction {
-            action: "set `llm.backend`, `llm.url` and `llm.modelId` in VS Code settings; the token from `Llm: Login` becomes the Authorization header for whatever llm.url names (software.40.md row 33 is UNVERIFIED)",
+            action: "set `llm.backend`, `llm.url` and `llm.modelId` in the host editor's VS Code settings; the token from `Llm: Login` becomes the Authorization header for whatever llm.url names (software.40.md row 33, reconciled 2026-12-17: the config is the `llm.*` namespace in the host editor's settings.json, and the repository is github.com/huggingface/llm-vscode, Apache-2.0 — the old \"hint/llm-vscode 404\" reason was wrong)",
         },
     },
     ClientChannel {
@@ -2176,10 +2176,10 @@ const CLIENT_CHANNELS: &[ClientChannel] = &[
     ClientChannel {
         slug: "pearai",
         mcp: McpChannel::OperatorAction {
-            action: "everything is unverified — the behaviours row is a stub and the on-disk path was never established (WRITABLE-SURFACE.md §D.1)",
+            action: "the MCP surface is unrecorded — the folder's behaviours row is still a stub; the on-disk path is established as of 2026-12-17 (`~/.pearai/config.json`, software.40.md row 18, from the public `trypear/pearai-submodule`), and that correction is about the identity row only (WRITABLE-SURFACE.md §D.1)",
         },
         providers: ProviderChannel::OperatorAction {
-            action: "nothing until the path is verified: the schema (models[] with apiKey, apiBase, contextLength, capabilities, engine) is published, the location is not (WRITABLE-SURFACE.md B1)",
+            action: "edit `models[]` (provider, model, apiKey, apiBase, contextLength, capabilities, engine) in `~/.pearai/config.json` by hand — the location is established as of 2026-12-17 (software.40.md row 18, `trypear/pearai-submodule` `core/util/paths.ts` / `core/config/load.ts`; `$CONTINUE_GLOBAL_DIR` relocates the root) and no writer ships for it (WRITABLE-SURFACE.md B1)",
         },
     },
     ClientChannel {
@@ -5596,7 +5596,7 @@ mod tests {
         assert!(data.is_empty());
     }
 
-    // --- The inventory: 100 families and 42 clients, read as data ----------
+    // --- The inventory: 101 families and 42 clients, read as data ----------
 
     /// A home directory the inventory's own `only_if_installed` switch accepts.
     ///
@@ -5683,7 +5683,7 @@ mod tests {
     /// and no family the inventory ships disabled appears anywhere.
     ///
     /// Reverting the population to "only the families that already have a
-    /// discovered account" fails this test, because 90 of the 91 would be
+    /// discovered account" fails this test, because 91 of the 92 would be
     /// missing. Removing a `live: false` flag in `defaults.rs` fails it too:
     /// the family becomes enabled and appears, which is exactly what the flag
     /// is the only thing preventing.
@@ -5703,7 +5703,7 @@ mod tests {
             9,
             "the inventory ships nine disabled families: {disabled:?}"
         );
-        assert_eq!(enabled.len(), 91, "and ninety-one enabled ones");
+        assert_eq!(enabled.len(), 92, "and ninety-two enabled ones");
 
         let mut written = 0;
         for client in &report.clients {
@@ -5768,8 +5768,8 @@ mod tests {
             .collect();
         assert_eq!(
             header_families.len(),
-            2,
-            "the inventory ships two header families: {header_families:?}"
+            3,
+            "the inventory ships three header families: {header_families:?}"
         );
         for (prefix, header) in &header_families {
             assert!(
@@ -6066,7 +6066,7 @@ mod tests {
         let rows = family_rows(&cfg, &inventory).expect("the family rows");
         assert_eq!(
             rows.len(),
-            91,
+            92,
             "the rows carry exactly the enabled families, and nothing else filtered them"
         );
         for row in &rows {
