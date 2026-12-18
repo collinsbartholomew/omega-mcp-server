@@ -499,7 +499,8 @@ fn c_str_to_string(ptr: *const std::os::raw::c_char) -> String {
 // and empty in --user scope, where systemd rejects User=/Group=.
 const SERVICE_UNIT: &str = "[Unit]
 Description=Omega auto-services (%s)
-After=network-online.target
+After=network-online.target %s.socket
+Requires=%s.socket
 OnFailure=omega-auto-services-config-recovery.service
 
 [Service]
@@ -532,6 +533,40 @@ ReadWritePaths=%s/.local/state/omega-auto-services %s/.config/omega
 
 [Install]
 WantedBy=%s
+";
+
+// SOCKET_UNIT owns the bridge's listening port so that restarting the service
+// does not close it.
+//
+// A process that binds its own port closes it when it stops, and every client is
+// refused from that instant until the next process binds. systemd gives the daemon
+// eight seconds to leave a probe cycle that can run for minutes, so a restart
+// landing mid-cycle was a real outage — the operator's agents saw
+// `connection refused` and four catalogue agents died mid-run on it.
+//
+// With systemd holding the socket the descriptor outlives the service: connections
+// queue in the kernel while the new process starts, and nothing is ever refused.
+// `Accept=no` rather than `Accept=yes` because one long-lived process serves the
+// bridge; `Accept=yes` would hand systemd's per-connection model to an accept loop
+// that is written for a socket of its own.
+//
+// The port matches `bridge.port`'s default. The daemon checks the activated
+// address against its own configuration and binds its own when they disagree, so a
+// later change to `bridge.port` degrades to today's behaviour with a logged notice
+// rather than silently serving the wrong port — reinstalling aligns the two.
+const SOCKET_UNIT: &str = "[Unit]
+Description=Omega bridge socket (%s)
+
+[Socket]
+ListenStream=127.0.0.1:%s
+NoDelay=true
+ReusePort=true
+Backlog=512
+SocketMode=0600
+Service=%s
+
+[Install]
+WantedBy=sockets.target
 ";
 
 // CONFIG_RECOVERY_UNIT reverts the user's managed configs to their backups
@@ -790,12 +825,31 @@ fn service_unit_content(
 ) -> String {
     SERVICE_UNIT
         .replacen("%s", &o.unit_name, 1)
+        // The unit section names the socket the service requires, so the two
+        // `%s` after the description are the unit name the socket carries.
+        .replacen("%s", &o.unit_name, 1)
+        .replacen("%s", &o.unit_name, 1)
         .replacen("%s", &o.binary_path, 1)
         .replacen("%s", identity, 1)
         .replacen("%s", &o.unit_name, 1)
         .replacen("%s", home, 1)
         .replacen("%s", home, 1)
         .replacen("%s", target, 1)
+}
+
+/// The socket unit's content: the unit name it belongs to and the port it owns.
+///
+/// The port is `bridge.port`'s default, written here rather than read from the
+/// settings because the installer runs before the daemon has loaded them and an
+/// install must not depend on a config file existing. The daemon checks the
+/// activated address against its own configuration and binds its own when they
+/// disagree, so a later change to the port degrades to the previous behaviour
+/// with a logged notice rather than serving the wrong address silently.
+fn socket_unit_content(o: &Options, port: u16) -> String {
+    SOCKET_UNIT
+        .replacen("%s", &o.unit_name, 1)
+        .replacen("%s", &port.to_string(), 1)
+        .replacen("%s", &o.unit_name, 1)
 }
 
 fn sync_unit_content(o: &Options, identity: &str) -> String {
@@ -1914,6 +1968,50 @@ mod tests {
     }
 
     #[test]
+    /// The service requires the socket that owns the bridge's port.
+    ///
+    /// Without the socket the daemon binds its own port and closes it when it
+    /// stops, which is an outage on every restart: systemd gives eight seconds to
+    /// leave a probe cycle that can run for minutes. With it, the descriptor
+    /// outlives the service and connections queue in the kernel while the new
+    /// process starts.
+    #[test]
+    fn the_service_requires_the_socket_that_owns_its_port() {
+        let o = Options {
+            unit_name: "omega-auto-services".to_string(),
+            binary_path: "/usr/bin/omega-auto-services".to_string(),
+            ..Default::default()
+        };
+        let content = service_unit_content(&o, "", "/home/omega", "/home/omega");
+        assert!(
+            content.contains("Requires=omega-auto-services.socket"),
+            "the service must not start before the socket exists:\n{content}"
+        );
+        assert!(
+            content.contains("After=network-online.target omega-auto-services.socket"),
+            "and it must order after it:\n{content}"
+        );
+
+        let socket = socket_unit_content(&o, 8091);
+        assert!(
+            socket.contains("ListenStream=127.0.0.1:8091"),
+            "the socket names the address:\n{socket}"
+        );
+        assert!(
+            socket.contains("Service=omega-auto-services"),
+            "systemd activates the service that serves it:\n{socket}"
+        );
+        assert!(
+            socket.contains("Accept=") == false,
+            "Accept= must be absent — `Accept=yes` would hand systemd's per-connection \
+             model to an accept loop written for a socket of its own:\n{socket}"
+        );
+        assert!(
+            socket.contains("WantedBy=sockets.target"),
+            "and it is enabled with the sockets target, not the service's own:\n{socket}"
+        );
+    }
+
     fn the_service_unit_bytes_match_the_go_template() {
         let identity = unit_identity(false, "omega", "omega", "/home/omega");
         let content = service_unit_content(

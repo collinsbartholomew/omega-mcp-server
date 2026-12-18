@@ -3286,6 +3286,77 @@ impl Server {
     /// cross-platform demand is met by the fallback rather than by a `cfg` that
     /// changes behaviour.
     ///
+    /// The listening socket systemd activated, when there is one and it is the
+    /// address this bridge was configured to serve.
+    ///
+    /// Socket activation is what removes the restart window rather than
+    /// shortening it. A process that owns its port closes it when it stops, so
+    /// every client is refused from that instant until the next process binds —
+    /// and systemd gives this daemon eight seconds to leave a cycle that can take
+    /// minutes, so a restart landing mid-cycle is a real outage. When systemd owns
+    /// the socket instead, the descriptor outlives the service: connections queue
+    /// in the kernel while the new process starts and nothing is refused.
+    ///
+    /// **The address is checked, and a mismatch is not served.** The port is
+    /// runtime configuration and the `.socket` unit is written at install time, so
+    /// the two can disagree — an operator who changes `bridge.port` in settings
+    /// without reinstalling. Adopting a socket on the wrong address would put the
+    /// bridge on a port its clients are not pointing at while the configured port
+    /// went unserved, which is worse than the window this removes. So the
+    /// inherited descriptor is used only when it is already listening on the
+    /// configured address, and otherwise the bridge binds its own and the
+    /// mismatch is reported.
+    #[cfg(unix)]
+    fn inherited_listener(bind: &str, port: u16) -> Option<TcpListener> {
+        use std::os::fd::{FromRawFd, RawFd};
+
+        const LISTEN_FDS_START: RawFd = 3;
+        let count: u32 = std::env::var("LISTEN_FDS").ok().and_then(|v| v.parse().ok())?;
+        if count == 0 {
+            return None;
+        }
+        // A descriptor sent to another process must not be adopted: serving on a
+        // socket belonging to a different unit would put this bridge in front of
+        // somebody else's traffic.
+        if let Ok(pid) = std::env::var("LISTEN_PID") {
+            if pid.parse::<u32>().ok() != Some(std::process::id()) {
+                return None;
+            }
+        }
+        // SAFETY: systemd passed ownership of descriptor 3 to this process and
+        // nothing else holds it.
+        let listener = unsafe { TcpListener::from_raw_fd(LISTEN_FDS_START) };
+        // Does it serve the address this bridge was told to serve? `local_addr`
+        // answers from the kernel, so this costs no request.
+        let Ok(actual) = listener.local_addr() else {
+            return None;
+        };
+        let wanted_port = actual.port();
+        if wanted_port != port {
+            eprintln!(
+                "bridge: systemd activated port {wanted_port} but bridge.port is {port}; \
+                 binding our own so the configured address is served — reinstall, or align \
+                 omega-auto-services.socket with the settings"
+            );
+            return None;
+        }
+        // The bind address is loopback on every platform this ships, and the
+        // socket unit names it; a non-loopback activation would be a different
+        // deployment and is not silently adopted.
+        if !actual.ip().is_loopback() {
+            eprintln!(
+                "bridge: systemd activated a non-loopback address {actual}; binding our own"
+            );
+            return None;
+        }
+        Some(listener)
+    }
+
+    #[cfg(not(unix))]
+    fn inherited_listener(_bind: &str, _port: u16) -> Option<TcpListener> {
+        None
+    }
+
     #[cfg(unix)]
     fn bind_reusable(bind: &str, port: u16) -> std::io::Result<TcpListener> {
         use std::os::fd::FromRawFd;
@@ -3357,7 +3428,14 @@ impl Server {
                 "bridge: auth token is empty and allow_anonymous is not set; refusing to serve unauthenticated",
             ));
         }
-        let listener = Self::bind_reusable(self.config.bind.as_str(), self.config.port)?;
+        // The socket systemd activated when it is the configured address, and our
+        // own bind otherwise. Serving the inherited descriptor is what makes a
+        // restart invisible to a client: the port belongs to systemd, so stopping
+        // this service does not close it.
+        let listener = match Self::inherited_listener(self.config.bind.as_str(), self.config.port) {
+            Some(listener) => listener,
+            None => Self::bind_reusable(self.config.bind.as_str(), self.config.port)?,
+        };
         listener.set_nonblocking(true)?;
         *write_guard(&self.started) = Some(Instant::now());
         // One thread per connection: a request waiting on a stalled upstream
