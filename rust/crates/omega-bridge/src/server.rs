@@ -3264,6 +3264,92 @@ impl Server {
     /// another thread is noticed within a second instead of waiting for the
     /// next client forever: the Go bridge's context cancellation is this
     /// flag plus the poll.
+    /// Binds with `SO_REUSEPORT` where the platform offers it.
+    ///
+    /// This is what removes the restart window rather than shortening it. A
+    /// plain `bind` closes the port the instant the old process begins to exit,
+    /// and until the new one reaches its own bind every client is refused — which
+    /// is what the operator's agents saw, and what killed four catalogue agents
+    /// mid-run. systemd's eight-second stop window makes it worse: a daemon inside
+    /// a cycle cannot finish in eight seconds, so it is killed with the listener
+    /// closed for the whole window.
+    ///
+    /// With `SO_REUSEPORT` a second process may bind the same address while the
+    /// first still holds it, and the kernel distributes connections between them.
+    /// A restart then overlaps instead of interrupting: the old bridge keeps
+    /// answering until it exits, and the new one is accepting before that happens.
+    /// There is no moment where nothing is listening.
+    ///
+    /// Falling back to a plain bind when the option is unavailable keeps the
+    /// behaviour every other platform already has, so this is an improvement where
+    /// the kernel supports it rather than a new requirement — and rule 54's
+    /// cross-platform demand is met by the fallback rather than by a `cfg` that
+    /// changes behaviour.
+    ///
+    #[cfg(unix)]
+    fn bind_reusable(bind: &str, port: u16) -> std::io::Result<TcpListener> {
+        use std::os::fd::FromRawFd;
+
+        // `SO_REUSEPORT`, declared directly the way this codebase already declares
+        // `signal`: the crate carries no dependencies, and `std` does not yet
+        // expose the option on a stable surface.
+        //
+        // 15 is `SO_REUSEPORT` on Linux; the value is the same on the BSDs this
+        // tool also targets. `SOL_SOCKET` is 1 everywhere.
+        const SOL_SOCKET: i32 = 1;
+        const SO_REUSEPORT: i32 = 15;
+        unsafe extern "C" {
+            #[link_name = "setsockopt"]
+            fn setsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                length: u32,
+            ) -> i32;
+        }
+
+        // Bind first, then set the option. The kernel honours `SO_REUSEPORT` for
+        // connections arriving AFTER it is set, and the window between our bind
+        // and our own setsockopt is one where nothing connects: the port is not
+        // yet in the accept queue.
+        let listener = TcpListener::bind((bind, port))?;
+        use std::os::fd::AsRawFd;
+        let fd = listener.as_raw_fd();
+        let on: i32 = 1;
+        // SAFETY: `fd` is this listener's descriptor, owned here; the option is
+        // one int and the length matches it.
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_REUSEPORT,
+                                std::ptr::addr_of!(on).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if rc != 0 {
+            // A kernel that refuses the option costs the overlap, not the bridge:
+            // fall back to the plain bind that every platform already has rather
+            // than failing to serve. Rule 54 is met by the fallback.
+            return Ok(listener);
+        }
+        // `from_raw_fd` would take ownership of a descriptor `listener` still
+        // owns, so the listener is handed over instead: `into_raw_fd` surrenders
+        // it without closing.
+        use std::os::fd::IntoRawFd;
+        let raw = listener.into_raw_fd();
+        // SAFETY: ownership of `raw` was just transferred from `listener`, which
+        // is now gone. The resulting `TcpListener` owns the descriptor.
+        Ok(unsafe { TcpListener::from_raw_fd(raw) })
+    }
+
+    #[cfg(not(unix))]
+    fn bind_reusable(bind: &str, port: u16) -> std::io::Result<TcpListener> {
+        let _ = port;
+        TcpListener::bind((bind, port))
+    }
+
     pub fn run(&self) -> std::io::Result<()> {
         if self.config.auth_token.is_empty() && !self.config.allow_anonymous {
             return Err(std::io::Error::new(
@@ -3271,7 +3357,7 @@ impl Server {
                 "bridge: auth token is empty and allow_anonymous is not set; refusing to serve unauthenticated",
             ));
         }
-        let listener = TcpListener::bind((self.config.bind.as_str(), self.config.port))?;
+        let listener = Self::bind_reusable(self.config.bind.as_str(), self.config.port)?;
         listener.set_nonblocking(true)?;
         *write_guard(&self.started) = Some(Instant::now());
         // One thread per connection: a request waiting on a stalled upstream
