@@ -862,26 +862,57 @@ fn number_as_written(number: f64) -> String {
 /// `code`, because the native code on those skins can be lossy, and the
 /// top-level form joins `code` as the last-resort envelope.
 pub(crate) fn error_code_of(body: &[u8]) -> Option<String> {
-    let value = crate::catalog::parse_json_value(body)?;
-    let nested = value.get("error").and_then(|error| {
-        error
-            .get("details")
-            .and_then(|details| details.get("error_code"))
-            .or_else(|| error.get("metadata").and_then(|m| m.get("limit_source")))
-            .or_else(|| error.get("metadata").and_then(|m| m.get("error_type")))
-            .or_else(|| error.get("error_code"))
-            .or_else(|| error.get("error_type"))
-            .or_else(|| error.get("code"))
-            .or_else(|| error.get("type"))
-    });
-    let field = nested
-        .or_else(|| value.get("code"))
-        .or_else(|| value.get("error_type"))?;
-    match field {
-        crate::catalog::JsonValue::String(text) => Some(text.trim().to_ascii_lowercase()),
-        crate::catalog::JsonValue::Number(number) => Some(number_as_written(*number)),
-        _ => None,
+    error_codes_of(body).into_iter().next()
+}
+
+/// Every error code the body carries, in the documented reading order.
+///
+/// `error_code_of` collapsed the paths with `or_else`, so only the FIRST present
+/// one was ever read — and a body carrying both `error.metadata.limit_source` and
+/// `error.code` exposed only the metadata value, so a row keyed on `error.code`
+/// could not fire against it. That is the "a reader keyed to one path silently
+/// drops the rest" failure the function's own doc warns about, reintroduced one
+/// level up.
+///
+/// A provider is free to carry several: the type and the code, the limit source
+/// and the error code. `matches` now tests the rule's code against all of them
+/// rather than against whichever happened to come first.
+pub(crate) fn error_codes_of(body: &[u8]) -> Vec<String> {
+    let Some(value) = crate::catalog::parse_json_value(body) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    if let Some(error) = value.get("error") {
+        if let Some(details) = error.get("details").and_then(|d| d.get("error_code")) {
+            fields.push(details);
+        }
+        if let Some(metadata) = error.get("metadata") {
+            if let Some(source) = metadata.get("limit_source") {
+                fields.push(source);
+            }
+            if let Some(kind) = metadata.get("error_type") {
+                fields.push(kind);
+            }
+        }
+        for key in ["error_code", "error_type", "code", "type"] {
+            if let Some(field) = error.get(key) {
+                fields.push(field);
+            }
+        }
     }
+    for key in ["code", "error_type"] {
+        if let Some(field) = value.get(key) {
+            fields.push(field);
+        }
+    }
+    fields
+        .into_iter()
+        .filter_map(|field| match field {
+            crate::catalog::JsonValue::String(text) => Some(text.trim().to_ascii_lowercase()),
+            crate::catalog::JsonValue::Number(number) => Some(number_as_written(*number)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether an upstream failure is the credential itself being refused — the

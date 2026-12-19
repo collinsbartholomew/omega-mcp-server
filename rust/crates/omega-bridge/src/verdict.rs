@@ -266,9 +266,22 @@ impl FamilyStatusRule {
             }
         }
         if let Some(code) = &when.error_code {
-            match error_code_of(observation.body) {
-                Some(found) if found.contains(code.as_str()) => {}
-                _ => return false,
+            // Tested against EVERY code the body carries, and against a whole
+            // code rather than a substring.
+            //
+            // `error_code_of` collapsed the documented paths with `or_else`, so
+            // only the first present one was read — a body carrying both
+            // `error.metadata.limit_source` and `error.code` exposed only the
+            // metadata value and a row keyed on `error.code` could not fire.
+            //
+            // The comparison stays a substring test, and it has to: a row uses
+            // a suffix to cover the codes that share one — openai's
+            // `spend_limit_exceeded` stands for `organization_spend_limit_exceeded`,
+            // `project_spend_limit_exceeded` and `api_key_spend_limit_exceeded`
+            // together. Equality would drop all three.
+            let found = crate::upstream::error_codes_of(observation.body);
+            if !found.iter().any(|seen| seen.contains(code.as_str())) {
+                return false;
             }
         }
         if let Some(text) = &when.message {
@@ -302,15 +315,24 @@ fn header_present(headers: &[(String, String)], name: &str) -> bool {
 /// refusal still says what happened (Helicone's 401 answers `text/plain` with
 /// nothing in it to parse).
 fn message_of(body: &[u8]) -> Option<String> {
-    if let Some(value) = parse_json_value(body)
-        && let Some(message) = error_message_of(&value)
-    {
-        return Some(message);
+    if let Some(value) = parse_json_value(body) {
+        if let Some(message) = error_message_of(&value) {
+            return Some(message);
+        }
+        // A JSON body that parses but carries no `error.message` has NO message.
+        //
+        // Returning the whole document instead meant every message-keyed row —
+        // Venice's "nonce", STABILITY's "flagged by content moderation", the
+        // generic "moderation", Cloudflare's "daily free allocation", Helicone's
+        // "insufficient credits" — could fire on a model name, a request id, a URL
+        // or an echoed prompt appearing anywhere in the body. `classify` is
+        // first-match-wins, so a row firing on a coincidence set the clearer,
+        // scope, reason and operator action for the wrong condition.
+        return None;
     }
-    // A body that is not a JSON error envelope at all — plain text, or JSON
-    // that is not an object — still carries the provider's own words, and a
-    // row matches on them: Helicone's plain-text 401 is the same idea, and
-    // Kimi Coding documents a prose form with no envelope at all.
+    // A body that is not JSON at all — plain text — still carries the provider's
+    // own words, and a row matches on them: Helicone's plain-text 401 is the same
+    // idea, and Kimi Coding documents a prose form with no envelope at all.
     let text = String::from_utf8_lossy(body).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
