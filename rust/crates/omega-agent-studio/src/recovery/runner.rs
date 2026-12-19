@@ -503,9 +503,32 @@ pub fn run_repair_command(args: &[String], logger: &omega_logging::Logger) -> i3
             }
         }
     }
-    let _ = client;
+    // The client the operator named is the client that is repaired.
+    //
+    // `--client` was parsed, consumed and discarded, and the adapter was Chatbox
+    // whatever was asked for. `omega-auto-services repair --client claude-code`
+    // reported on and repaired CHATBOX, and said so in the output — the operator
+    // got a clean result about a client they did not ask about, while the one they
+    // did ask about went untouched.
+    //
+    // `by_slug` walks the registry's `all()`, so an unknown name is reported as
+    // unknown rather than silently served by the wrong adapter.
     let home = crate::recovery::home();
-    let adapter = adapters::chatbox(&home);
+    let Some(client) = client.filter(|name| !name.trim().is_empty()) else {
+        // No client named: survey every adapter the registry carries, which is
+        // what the command means when it is not asked about one.
+        let adapters = adapters::all(&home);
+        let as_json = args.iter().any(|arg| arg == "--json");
+        return survey_all(&adapters, &home, as_json);
+    };
+    let Some(adapter) = adapters::by_slug(&home, &client) else {
+        let known: Vec<String> = adapters::all(&home).iter().map(|a| a.slug.to_string()).collect();
+        eprintln!(
+            "omega-auto-services repair: unknown client {client:?}. Known clients: {}",
+            known.join(", ")
+        );
+        return 2;
+    };
     let as_json = args.iter().any(|arg| arg == "--json");
     let Some(artifact) = adapter.first_artifact().cloned() else {
         eprintln!(
@@ -536,6 +559,58 @@ pub fn run_repair_command(args: &[String], logger: &omega_logging::Logger) -> i3
         eprintln!("recovery failed: {reason}");
     }
     if outcome.failed.is_empty() { 0 } else { 1 }
+}
+
+/// Repairs every adapter the registry carries, for a `repair` with no `--client`.
+///
+/// Walking the whole registry is what the command means when it is not asked about
+/// one client. It used to survey Chatbox alone, so a bare `repair` reported on one
+/// of 42 clients and said nothing about the other 41.
+///
+/// One client whose repair fails does not stop the others: the failures are
+/// collected and reported together, and the exit code reflects any of them.
+fn survey_all(adapters: &[adapters::Adapter], _home: &str, as_json: bool) -> i32 {
+    use crate::recovery::Report;
+    let mut findings = Vec::new();
+    let mut repaired = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    for adapter in adapters {
+        let Some(artifact) = adapter.first_artifact() else {
+            continue;
+        };
+        let artifact = artifact.clone();
+        let outcome = repair(
+            adapter,
+            &artifact,
+            false,
+            crate::files::PASS_LOCK_WAIT,
+            &Logger::default_logger(),
+        );
+        findings.extend(outcome.findings);
+        repaired += outcome.repaired;
+        skipped += outcome.skipped;
+        failed.extend(outcome.failed);
+    }
+    let report = Report {
+        findings,
+        repaired,
+        skipped,
+        failed: failed.clone(),
+    };
+    if as_json {
+        println!("{}", report.render_json());
+    } else {
+        print!("{}", report.render());
+    }
+    for reason in &failed {
+        eprintln!("recovery failed: {reason}");
+    }
+    if failed.is_empty() {
+        0
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]

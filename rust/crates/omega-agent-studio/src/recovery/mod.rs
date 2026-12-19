@@ -40,11 +40,20 @@ pub use report::{Finding, Report};
 /// adapter with no home has no artifacts to inspect, and saying so is better
 /// than guessing a directory.
 pub fn home() -> String {
-    let from_home = crate::env::default_lookup()("HOME");
-    if !from_home.is_empty() {
-        return from_home;
-    }
-    crate::env::default_lookup()("USERPROFILE")
+    // The same resolver the writers use.
+    //
+    // This read `HOME` and then `USERPROFILE`, and stopped. The writers resolve
+    // through `omega_settings::home::resolve_home`, which adds a third step: the
+    // operator's passwd entry, found via `$USER` or `$LOGNAME`. That step exists
+    // because a system unit runs with an almost empty environment, so `HOME` is
+    // unset there — which is exactly the case this function met.
+    //
+    // The two halves of one binary therefore disagreed about where the operator's
+    // home is. The writers wrote to correctly-resolved paths while `repair` and the
+    // MCP `recovery` tool resolved to `""`, and `runner::repair` skips every
+    // artifact on its empty-path guard — so a corrupt config under a systemd-run
+    // daemon reported **"nothing to repair"** on every client.
+    crate::clients::daemon_home()
 }
 
 /// A JSON string literal, quoted and escaped, for a report's machine form.

@@ -2453,7 +2453,16 @@ fn route(cfg: &Config, slug: &'static str) -> WriterRoute {
 /// `HOME`, `USERPROFILE` and the account database in that order, never a
 /// hardcoded assumption about one machine). An empty answer is a refusal
 /// downstream, not a path.
-fn daemon_home() -> String {
+/// The operator's home directory, resolved the way a system unit needs it.
+///
+/// Public because the recovery module must agree with the writers about where the
+/// home is. Recovery used to resolve `HOME` then `USERPROFILE` and stop, while the
+/// writers went through `omega_settings::home::resolve_home`, which adds the
+/// operator's passwd entry — the step that exists precisely because a system unit
+/// runs with an almost empty environment and so has no `HOME`. The two halves of
+/// one binary disagreed, and `repair` reported "nothing to repair" on every client
+/// under a systemd-run daemon while the writers wrote to correct paths.
+pub fn daemon_home() -> String {
     let lookup = crate::env::default_lookup();
     omega_settings::home::resolve_home(&lookup).unwrap_or_default()
 }
