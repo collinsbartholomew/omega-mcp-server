@@ -101,6 +101,9 @@ pub mod probeshape;
 type ProbeAllResults = (
     BTreeMap<String, ProbeResult>,
     BTreeMap<String, BTreeMap<String, MediaVerdict>>,
+    // The output ceiling, read out of a refusal.
+    BTreeMap<String, i64>,
+    // The input ceiling, found by search.
     BTreeMap<String, i64>,
     bool,
 );
@@ -1152,6 +1155,65 @@ fn output_ceiling_body(model_id: &str) -> String {
 /// as `None`, so the caller leaves the ceiling unestablished instead of
 /// recording a guess — rule 38 is that capability is probed, and an inference
 /// dressed as a measurement is worse than an honest gap.
+/// The request body one input-ceiling step sends: `chars` of filler with a
+/// minimal output ask.
+///
+/// The filler is the measurement — everything else about the request is as small
+/// as it can be, so a refusal is about the prompt and not about the response.
+/// `max_tokens` is one token because a search that also generated would be
+/// measuring the model's speed as well as its window.
+fn input_probe_body(model_id: &str, chars: usize) -> String {
+    // A repeated word rather than random bytes: the token count of a filler the
+    // provider's own tokenizer sees has to be comparable to a real prompt's, and
+    // "word " repeated is close to the four-chars-per-token ratio the bound uses.
+    let unit = "word ";
+    let repeats = chars / unit.len().max(1);
+    let mut filler = String::with_capacity(repeats * unit.len());
+    for _ in 0..repeats {
+        filler.push_str(unit);
+    }
+    format!(
+        r#"{{"model":"{}","messages":[{{"role":"user","content":"{}"}}],"max_tokens":1}}"#,
+        model_id.replace('"', "").replace('\\', ""),
+        filler
+    )
+}
+
+/// Whether one input-ceiling step was accepted, and if not, why.
+///
+/// Only a refusal that names the CONTEXT is evidence about the window. A router
+/// overload, a rate limit and an auth refusal are conditions about the request or
+/// the endpoint, and reading any of them as a refusal would record a bound the
+/// provider never stated — which is how a search ends up measuring the wrong
+/// thing.
+fn classify_input_refusal(status: u16, body: &[u8]) -> Result<(), InputRefusal> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(body).to_lowercase();
+    // The words every provider the corpus documents uses when the prompt is too
+    // long for the model. A refusal carrying none of them is about something else.
+    const CONTEXT_WORDS: [&str; 8] = [
+        "context length",
+        "context window",
+        "too many tokens",
+        "maximum context",
+        "exceeds the maximum",
+        "prompt is too long",
+        "reduce the length",
+        "input is too long",
+    ];
+    if CONTEXT_WORDS.iter().any(|word| text.contains(word)) {
+        return Err(InputRefusal::Refused);
+    }
+    // 413 is the transport's own "this is too large", which is a refusal about
+    // the request size even when the body says nothing useful.
+    if status == 413 {
+        return Err(InputRefusal::Refused);
+    }
+    Err(InputRefusal::Unknown)
+}
+
 /// The input ceiling: how much PROMPT a model accepts, found by search.
 ///
 /// The output ceiling can be read out of a refusal, because a provider states the
@@ -2378,6 +2440,45 @@ impl Prober {
         ceiling
     }
 
+    /// Searches for this model's INPUT ceiling and returns it in tokens.
+    ///
+    /// The output ceiling can be read out of a refusal, because a provider states
+    /// the number when asked for more output than it allows. The input ceiling
+    /// cannot — NVIDIA answers an oversized prompt with a router 503 rather than a
+    /// context refusal, so there is no stated bound to read. It has to be found.
+    ///
+    /// Returns `None` when the search could not establish one, and the caller then
+    /// leaves the window unestablished rather than recording a guess.
+    pub fn probe_input_ceiling(&self, model_id: &str, deadline: Option<Stamp>) -> Option<i64> {
+        // One slot for the whole search. Acquiring per step would let a search
+        // that runs long hold the pool open between its own requests, and the
+        // search is already bounded to a handful of calls.
+        let deadline = self.media_deadline(deadline);
+        let timeout = match self.remaining(deadline) {
+            Ok(timeout) => timeout,
+            Err(_) => return None,
+        };
+        let url = api_url(&self.base_url, &self.route(model_id));
+        if !self.acquire_slot(Self::instant_of(deadline)) {
+            return None;
+        }
+        let found = probe_input_ceiling(&mut |chars| {
+            let body = input_probe_body(model_id, chars);
+            match self.request(
+                &url,
+                body.as_bytes(),
+                true,
+                timeout,
+                Credential::Bearer(&self.api_key),
+            ) {
+                Ok((status, data, _)) => classify_input_refusal(status, &data),
+                Err(_) => Err(InputRefusal::Unknown),
+            }
+        });
+        self.release_slot();
+        found
+    }
+
     /// The deadline one modality probe runs under.
     ///
     /// Go: `func (p *Prober) mediaProbeContext(parent context.Context)
@@ -2415,6 +2516,14 @@ impl Prober {
         concurrency: usize,
         media_targets: &BTreeMap<String, bool>,
         ceiling_targets: &BTreeMap<String, bool>,
+        // Which models are due to have their INPUT ceiling searched for.
+        //
+        // Separate from `ceiling_targets` because the two answer different
+        // questions at different costs: the output ceiling is one call that reads
+        // a stated number, while the input ceiling is a search of several real
+        // generations. Coupling them would make a model that already knows its
+        // output bound keep paying for a search.
+        input_targets: &BTreeMap<String, bool>,
         deadline: Option<Stamp>,
         cancelled: &AtomicBool,
     ) -> ProbeAllResults {
@@ -2424,6 +2533,7 @@ impl Prober {
         let media: Mutex<BTreeMap<String, BTreeMap<String, MediaVerdict>>> =
             Mutex::new(BTreeMap::new());
         let ceilings: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
+        let windows: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
 
         thread::scope(|scope| {
             for _ in 0..workers {
@@ -2473,6 +2583,22 @@ impl Prober {
                             if let Some(ceiling) = self.probe_output_ceiling(id, deadline) {
                                 mutex_guard(&ceilings).insert(id.clone(), ceiling);
                             }
+                            // The INPUT ceiling, which no catalog field states and
+                            // no provider refusal volunteers. It is searched rather
+                            // than read, so it rides the same worker: a model already
+                            // being probed is the cheapest moment to ask, and the
+                            // recheck window bounds how often.
+                            //
+                            // Bounded to models with no established window, which is
+                            // the case the search exists for — a family whose catalog
+                            // publishes no window field would otherwise never learn
+                            // one, and the bridge could not refuse an over-context
+                            // request for it.
+                            if input_targets.get(id).copied().unwrap_or(false) {
+                                if let Some(window) = self.probe_input_ceiling(id, deadline) {
+                                    mutex_guard(&windows).insert(id.clone(), window);
+                                }
+                            }
                         }
                     }
                 });
@@ -2492,6 +2618,9 @@ impl Prober {
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             ceilings
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            windows
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             timed_out,
@@ -3724,6 +3853,7 @@ fn compute_plan_timed_with_errors(
     results: &BTreeMap<String, ProbeResult>,
     media: &BTreeMap<String, BTreeMap<String, MediaVerdict>>,
     ceilings: &BTreeMap<String, i64>,
+    windows: &BTreeMap<String, i64>,
     now: Stamp,
     recheck: Duration,
     prober: Option<&Prober>,
@@ -3899,6 +4029,17 @@ fn compute_plan_timed_with_errors(
                     }
                 } else if let Some(previous_value) = prior.map(|p| p.max_output_tokens) {
                     ms.max_output_tokens = previous_value;
+                }
+                // The input ceiling the search found, on the same rule: a bound an
+                // earlier cycle measured survives a cycle that searched nothing,
+                // because a search that was rate-limited part-way learned nothing
+                // and must not un-establish what a completed one did.
+                if let Some(window) = windows.get(id) {
+                    if *window > 0 {
+                        ms.context_window = *window;
+                    }
+                } else if let Some(previous_value) = prior.map(|p| p.context_window) {
+                    ms.context_window = previous_value;
                 }
                 next.models.insert(id.clone(), ms);
             }
@@ -5037,6 +5178,30 @@ impl Service {
             }
         }
 
+        // Which models are due to have their INPUT ceiling searched for.
+        //
+        // The same reasoning as the output ceiling, and the same gap: a family
+        // whose catalog publishes no window field leaves `context_window` at zero
+        // forever, so the bridge could not refuse an over-context request for it
+        // and the client was never told a window. NVIDIA is that family — its list
+        // carries `id`, `object`, `created` and `owned_by`, nothing else.
+        //
+        // A model the state already carries a window for is left alone: the answer
+        // will not have changed, and a search is several real generations rather
+        // than the one call the output ceiling costs.
+        let mut input_targets: BTreeMap<String, bool> = BTreeMap::new();
+        for id in models.iter() {
+            let known = previous
+                .models
+                .get(id)
+                .map(|m| m.context_window > 0)
+                .unwrap_or(false);
+            let published = catalog.context_windows.contains_key(id);
+            if !known && !published {
+                input_targets.insert(id.clone(), true);
+            }
+        }
+
         // The model probes share the cycle's probe budget. Handing them the
         // cycle's own start instant — which has already passed by the time the
         // catalog is read — made every probe answer "context deadline
@@ -5057,11 +5222,12 @@ impl Service {
                 probe_ids.push(id.clone());
             }
         }
-        let (results, media, ceilings, _timed_out) = prober.probe_all_full(
+        let (results, media, ceilings, windows, _timed_out) = prober.probe_all_full(
             &probe_ids,
             self.cfg.concurrency as usize,
             &media_targets,
             &ceiling_targets,
+            &input_targets,
             Some(probe_deadline),
             // The daemon's own shutdown request, not a constant false.
             //
@@ -5162,6 +5328,7 @@ impl Service {
             &results,
             &media,
             &ceilings,
+            &windows,
             now,
             self.cfg.healthy_recheck_interval,
             Some(&prober),
@@ -6167,6 +6334,111 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    /// The input ceiling is found by search, and a non-context refusal is not one.
+    ///
+    /// The output ceiling can be read out of a refusal, because a provider states
+    /// the number when asked for more output than it allows. The input ceiling
+    /// cannot — NVIDIA answers an oversized prompt with a router 503 rather than a
+    /// context refusal — so it has to be searched, and the search is only as good
+    /// as its refusal test.
+    ///
+    /// A router overload, a rate limit and an auth refusal are conditions about the
+    /// request or the endpoint. Reading any of them as a refusal would record a
+    /// bound the provider never stated, which is how a search ends up measuring the
+    /// wrong thing and the fold recording it as a measurement.
+    #[test]
+    fn only_a_refusal_about_the_context_counts_as_the_bound() {
+        // What every family the corpus documents says when the prompt is too long.
+        for body in [
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#,
+            r#"{"error":{"message":"prompt is too long: 120000 tokens > 8192 maximum"}}"#,
+            r#"{"error":{"message":"Input is too long for the context window"}}"#,
+            r#"{"error":{"message":"exceeds the maximum context length"}}"#,
+        ] {
+            assert_eq!(
+                classify_input_refusal(400, body.as_bytes()),
+                Err(InputRefusal::Refused),
+                "a refusal about the context is the bound: {body}"
+            );
+        }
+
+        // A 413 is the transport's own "too large", which is about the request
+        // size even when the body says nothing useful.
+        assert_eq!(
+            classify_input_refusal(413, br#"{"error":"too large"}"#),
+            Err(InputRefusal::Refused)
+        );
+
+        // What NVIDIA actually answers for an oversized prompt, verified against
+        // the live endpoint rather than assumed: a router overload. It says nothing
+        // about the model's window, and treating it as a bound would record the
+        // size at which the ROUTER gave up as the size at which the model does.
+        assert_eq!(
+            classify_input_refusal(503, br#"{"error":{"message":"service is busy"}}"#),
+            Err(InputRefusal::Unknown),
+            "a router overload is an endpoint condition, not a window"
+        );
+        assert_eq!(
+            classify_input_refusal(429, br#"{"error":{"message":"rate limit exceeded"}}"#),
+            Err(InputRefusal::Unknown),
+            "a rate limit is an account condition"
+        );
+        assert_eq!(
+            classify_input_refusal(401, br#"{"error":{"message":"unauthorized"}}"#),
+            Err(InputRefusal::Unknown)
+        );
+
+        // And an accepted request is an acceptance.
+        assert_eq!(
+            classify_input_refusal(200, br#"{"choices":[]}"#),
+            Ok(()),
+            "a prompt the model took is below its window"
+        );
+    }
+
+    /// The searched window survives a cycle that searched nothing.
+    ///
+    /// A search that was rate-limited part-way learned nothing, and must not
+    /// un-establish a bound a completed one found — the same rule the output
+    /// ceiling follows and for the same reason.
+    #[test]
+    fn a_searched_window_survives_a_cycle_that_found_nothing() {
+        let now = Stamp::zero();
+        let recheck = std::time::Duration::from_secs(600);
+        let ids = vec!["searched-model".to_string()];
+        let results: BTreeMap<String, ProbeResult> =
+            [("searched-model".to_string(), ProbeResult::Ok)].into_iter().collect();
+
+        let prev = ProviderState {
+            updated_at: now,
+            models: BTreeMap::from([(
+                "searched-model".to_string(),
+                ModelState {
+                    status: ModelStatus::Ok,
+                    context_window: 131_072,
+                    ..ModelState::default()
+                },
+            )]),
+        };
+
+        let plan = compute_plan_timed_with_errors(
+            &prev,
+            &ids,
+            &results,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            now,
+            recheck,
+            None,
+        );
+
+        assert_eq!(
+            plan.state.models["searched-model"].context_window, 131_072,
+            "a bound a completed search found survives a cycle that searched none"
+        );
+    }
 
     /// A minimal fake HTTP server for hermetic tests.
     ///
@@ -8346,9 +8618,10 @@ mod tests {
 
         let prober = Prober::new(new_http_client(2), &base_url, "test-key");
         let ids = vec!["org/a".to_string(), "org/b".to_string()];
-        let (results, media, ceilings, _timed_out) = prober.probe_all_full(
+        let (results, media, ceilings, windows, _timed_out) = prober.probe_all_full(
             &ids,
             2,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             None,
@@ -8370,10 +8643,11 @@ mod tests {
         }
 
         let targets: BTreeMap<String, bool> = BTreeMap::from([("org/a".to_string(), true)]);
-        let (results, media, _ceilings, _timed_out) = prober.probe_all_full(
+        let (results, media, _ceilings, _windows, _timed_out) = prober.probe_all_full(
             &ids,
             2,
             &targets,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             None,
             &AtomicBool::new(false),
@@ -8439,6 +8713,7 @@ mod tests {
             },
             &ids,
             &results,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
             now,
@@ -8529,6 +8804,7 @@ mod tests {
             &models,
             &results,
             &media,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             now,
             Duration::from_secs(3600),
@@ -8926,6 +9202,7 @@ mod tests {
             &results,
             &BTreeMap::new(),
             &stated,
+            &BTreeMap::new(),
             now,
             recheck,
             None,
@@ -9028,6 +9305,7 @@ mod tests {
             &results,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             now,
             recheck,
             None,
@@ -9116,6 +9394,7 @@ mod tests {
             &ids,
             &results,
             &media,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             now,
             recheck,
