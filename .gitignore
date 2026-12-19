@@ -61,3 +61,34 @@ omega/auto-services
 
 # The workspace root's own target when a build runs from the repo root.
 target/
+node_modules/
+.next/
+out/
+build/
+build-studio/
+.qt/
+__pycache__/
+*.py[cod]
+.cache/
+.build/
+coverage/
+.nyc_output/
+.turbo/
+CMakeFiles/
+CMakeCache.txt
+*.tsbuildinfo
+!.env.*.template
+*.pem
+!*.pub.pem
+*.key
+*.log
+*.tmp
+.tmp/
+*.orig
+*.rej
+.vscode/
+.idea/
+*~
+.odb/
+.hypothesis/
+.schemathesis/
