@@ -2755,7 +2755,30 @@ fn serve_connection(stream: TcpStream, runtime: &McpServer) -> std::io::Result<(
     let mut line = String::new();
     loop {
         line.clear();
-        match read_frame(&mut reader, &mut line)? {
+        // A read timeout is an IDLE client, not a dead one.
+        //
+        // The socket carries a 60-second read timeout so the loop can notice the
+        // stop flag, and `?` propagated that timeout as an error — closing the
+        // connection. So every MCP session died after any idle gap over a minute:
+        // a model thinking, a user reading, an agent working through another
+        // surface. That is completely normal use, and it looked like the surface
+        // dropping the client for no reason.
+        //
+        // Continuing is what the timeout was for: the loop goes round, sees the
+        // stop flag if it is set, and otherwise waits again.
+        let frame = match read_frame(&mut reader, &mut line) {
+            Ok(frame) => frame,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        match frame {
             FrameRead::End => return Ok(()),
             FrameRead::Oversized => {
                 writer.write_all(oversized_frame().as_bytes())?;
