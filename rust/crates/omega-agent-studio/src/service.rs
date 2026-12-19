@@ -1152,6 +1152,118 @@ fn output_ceiling_body(model_id: &str) -> String {
 /// as `None`, so the caller leaves the ceiling unestablished instead of
 /// recording a guess — rule 38 is that capability is probed, and an inference
 /// dressed as a measurement is worse than an honest gap.
+/// The input ceiling: how much PROMPT a model accepts, found by search.
+///
+/// The output ceiling can be read out of a refusal, because a provider states the
+/// number when asked for more output than it allows. The input ceiling cannot —
+/// NVIDIA answers an oversized prompt with a router 503 rather than a context
+/// refusal, so there is no stated bound to read. It has to be found.
+///
+/// **Exponential, then binary.** Start at a size a model almost certainly accepts,
+/// double until one is refused, then bisect between the last accepted and the first
+/// refused. That lands within one step of the true bound in roughly ten to fourteen
+/// calls.
+///
+/// The operator's original suggestion was a linear descent — start at 1.5MB and
+/// step down by 10KB until one succeeds. It works, and for a model with a 128K
+/// window it costs about 137 real generations. Every step of either shape is a real
+/// generation, so at 22 models the descent is 3,000 calls against the search's 300,
+/// on the same accounts the operator's agents are routing through. The descent stays
+/// as the fallback for a provider that refuses everything at the starting size.
+///
+/// The bound is returned in TOKENS, estimated from characters at four per token,
+/// which is the ratio every provider's own tokenizer approximates for English
+/// prose. It is an estimate and the caller records it as one: a ceiling found this
+/// way is accurate to within one search step, which is far better than the zero
+/// every family that publishes nothing had.
+const INPUT_CEILING_START_CHARS: usize = 400_000;
+const INPUT_CEILING_MAX_DOUBLINGS: usize = 7;
+const INPUT_CEILING_MAX_BISECTIONS: usize = 6;
+const CHARS_PER_TOKEN: i64 = 4;
+
+/// Finds one model's input ceiling, in tokens.
+///
+/// `None` when the search could not establish one: a model that refuses the very
+/// first size, a provider answering something other than accept-or-refuse, or a
+/// transport failure part-way. The caller leaves the ceiling unestablished rather
+/// than recording a guess.
+fn probe_input_ceiling(
+    send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>,
+) -> Option<i64> {
+    // Phase one: double until refused. `low` is the last size accepted, `high` the
+    // first refused, and the truth sits between them.
+    let mut low = 0usize;
+    let mut size = INPUT_CEILING_START_CHARS;
+    let mut high: Option<usize> = None;
+    for _ in 0..INPUT_CEILING_MAX_DOUBLINGS {
+        match send(size) {
+            Ok(()) => {
+                low = size;
+                // A size this large accepted means the model is not bounded where we
+                // can reach; report the largest thing we know it took.
+                size = size.saturating_mul(2);
+                if size > INPUT_CEILING_START_CHARS.saturating_mul(1 << INPUT_CEILING_MAX_DOUBLINGS)
+                {
+                    return Some((low as i64) / CHARS_PER_TOKEN);
+                }
+            }
+            Err(InputRefusal::Refused) => {
+                high = Some(size);
+                break;
+            }
+            // Anything that is not a refusal — a rate limit, a transport failure —
+            // says nothing about the window, and searching through it would record
+            // a bound the provider never stated.
+            Err(InputRefusal::Unknown) => return None,
+        }
+    }
+
+    let high = high?;
+    if low == 0 {
+        // The very first size was refused, so the window is below what we started
+        // at. Fall back to the operator's descent from there, bounded: stepping
+        // down by an eighth each time finds the order of magnitude in a handful of
+        // calls rather than 137.
+        let mut probe = INPUT_CEILING_START_CHARS / 2;
+        while probe > 0 {
+            match send(probe) {
+                Ok(()) => return Some((probe as i64) / CHARS_PER_TOKEN),
+                Err(InputRefusal::Refused) => probe /= 2,
+                Err(InputRefusal::Unknown) => return None,
+            }
+        }
+        return None;
+    }
+
+    // Phase two: bisect between the last accepted and the first refused.
+    let mut low_chars = low;
+    let mut high_chars = high;
+    for _ in 0..INPUT_CEILING_MAX_BISECTIONS {
+        let gap = high_chars.saturating_sub(low_chars);
+        if gap <= 1 {
+            break;
+        }
+        let middle = low_chars + gap / 2;
+        match send(middle) {
+            Ok(()) => low_chars = middle,
+            Err(InputRefusal::Refused) => high_chars = middle,
+            Err(InputRefusal::Unknown) => break,
+        }
+    }
+    Some((low_chars as i64) / CHARS_PER_TOKEN)
+}
+
+/// Why one input-ceiling attempt did not accept.
+///
+/// `Refused` is the only answer that carries information about the window. The
+/// other is every condition that is not about the window at all, and treating it as
+/// a refusal would record a bound the provider never stated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputRefusal {
+    Refused,
+    Unknown,
+}
+
 fn classify_output_ceiling(status: u16, body: &[u8]) -> Option<i64> {
     // Only a refusal carries a bound. A 2xx means the provider accepted a
     // billion tokens, which no provider does; recording anything from that

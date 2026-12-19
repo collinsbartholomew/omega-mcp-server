@@ -76,8 +76,28 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         base_url: "https://integrate.api.nvidia.com/v1".to_string(),
         interval: crate::duration::Duration(10 * 60 * 1_000_000_000),
         model_list_refresh_interval: crate::duration::Duration(30 * 1_000_000_000),
-        probe_timeout: crate::duration::Duration(15 * 60 * 1_000_000_000),
-        provider_timeout: crate::duration::Duration(15 * 60 * 1_000_000_000),
+        // A probe is a tiny request, and fifteen minutes for one was a configuration
+        // error with an observable cost.
+        //
+        // The daemon's HTTP client carries no per-attempt abort — only `timeout_global`
+        // — so this value is the ONLY bound on a request already on the wire. A cycle
+        // joins every provider thread before it returns, which means one probe to a
+        // slow endpoint held the whole cycle for as long as its timeout allowed, and a
+        // SIGTERM arriving during that window could not be honoured: the process sat
+        // inside the join, systemd's stop window expired, and it was killed.
+        //
+        // Measured on the live system: every stop took the full eight seconds and was
+        // SIGKILLed, and the journal for those eight seconds was SILENT — the process
+        // was not working, it was blocked.
+        //
+        // Forty-five seconds is what a real probe needs. Measured on the live system:
+        // qwen4 answers in 1.7s and kimi and tokenharbor in about 5.9s, so a bound
+        // below six seconds fails models that are perfectly healthy — which is what
+        // a five-second setting did, turning every cycle into a failure and a
+        // re-probe. Ninety is generous; forty-five clears what is measured with room
+        // for a slow endpoint and stays a third of what the fifteen minutes cost.
+        probe_timeout: crate::duration::Duration(45 * 1_000_000_000),
+        provider_timeout: crate::duration::Duration(45 * 1_000_000_000),
         full_rerun_interval: crate::duration::Duration(24 * 60 * 60 * 1_000_000_000),
         models_timeout: crate::duration::Duration(60 * 1_000_000_000),
         // One modality probe (image/audio/video) gets its own deadline:

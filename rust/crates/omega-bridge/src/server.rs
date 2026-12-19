@@ -724,6 +724,10 @@ pub struct Server {
     /// [`Server::run`] checks it and closes the listener instead of waiting
     /// for the next connection forever.
     stopped: AtomicBool,
+    /// Whether this bridge is shutting down, so an in-flight rotation stops
+    /// walking accounts. A field rather than a process-global because a test
+    /// process hosts dozens of servers and a global cannot tell them apart.
+    shutting_down: AtomicBool,
     /// Connections currently being handled, so the accept loop can hold the
     /// count under [`BridgeTunables::max_connections`].
     in_flight: Arc<AtomicUsize>,
@@ -936,6 +940,7 @@ impl Server {
             account_index: RwLock::new(index),
             started: RwLock::new(None),
             stopped: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             in_flight: Arc::new(AtomicUsize::new(0)),
             queue_depth: Arc::new(AtomicUsize::new(0)),
             rotation: Mutex::new(()),
@@ -2411,7 +2416,24 @@ impl Server {
         // operator saw as every agent waiting on the bridge with nothing coming
         // back. The budget is for the REQUEST, so it is one deadline here and each
         // attempt takes a share of what is left rather than all of it again.
-        let request_deadline = Instant::now() + self.config.tunables.call_timeout;
+        // The rotation's own budget, shorter than the whole-call budget.
+        //
+        // `call_timeout` bounds a request, and a legitimate generation runs long —
+        // but the ROTATION walking accounts is a different kind of time. Eight
+        // accounts each answering 429 costs eight seconds of a client waiting to be
+        // told there is no eligible account, and the answer is the same whether the
+        // walk finishes at account three or account eight.
+        //
+        // Twenty seconds is generous for finding out a family is limited and short
+        // enough that a client is not left wondering. Past it the bridge answers with
+        // what it learned, which is the same "no eligible account" the walk would
+        // have produced after spending another few seconds to reach.
+        let rotation_budget = self
+            .config
+            .tunables
+            .call_timeout
+            .min(Duration::from_secs(ROTATION_BUDGET_SECS));
+        let request_deadline = Instant::now() + rotation_budget;
         loop {
             let outcome = self.forward_chat_attempt(
                 call,
@@ -2653,6 +2675,28 @@ impl Server {
             // gone answers with what it has rather than opening another account.
             let left = request_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                break;
+            }
+            // The rotation stops when the daemon is being shut down.
+            //
+            // This is what the operator's stalls actually were. The journal for the
+            // eight seconds between SIGTERM and SIGKILL reads as one line per
+            // account, one second apart:
+            //
+            //     bridge rotation: nvidia1 benched ... (upstream HTTP 429)
+            //     bridge rotation: nvidia3 benched ...
+            //     bridge rotation: nvidia4 benched ...
+            //     bridge rotation: nvidia5 benched ...
+            //
+            // A request in flight was being walked across all eight accounts, each
+            // answering 429, and the client waited for the whole walk before being
+            // told there was no eligible account. Eight seconds of nothing, and with
+            // systemd holding the activated socket the connection queued rather than
+            // failing — so it read as a stall rather than an error.
+            //
+            // A daemon that is leaving does not need to exhaust the family to answer
+            // honestly. It stops, and the next start serves the request.
+            if self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
             let account = if cursor == 0 && first_attempt {
@@ -3664,7 +3708,11 @@ impl Server {
     /// Stop tells the accept loop to return on its next poll. A connection
     /// already being handled runs to completion; no in-flight request is
     /// aborted. Go: the `ctx.Done()` side of `server.Run(ctx)`.
+    /// Stops the bridge. An in-flight rotation stops walking the moment this is
+    /// called, so a request being served across a limited family does not hold the
+    /// process for the length of that walk.
     pub fn stop(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.stopped.store(true, Ordering::SeqCst);
     }
 
@@ -3856,6 +3904,33 @@ fn upstream_response(status: u16, headers: &[(String, String)], body: Vec<u8>) -
 /// that saturates the socket pool delays the requests behind it. Sixteen refreshes
 /// every account quickly and leaves the pool room to serve.
 const CATALOG_FETCH_CONCURRENCY: usize = 16;
+
+/// Whether this bridge is shutting down, so an in-flight rotation stops walking.
+///
+/// It is a field on the server rather than a process-global, and that is not a
+/// stylistic choice. As a `static`, one test calling `stop()` left the flag set for
+/// every later test in the same process, and three scenario tests began failing on
+/// rotations that ended immediately — a defect the test suite found in the design
+/// rather than in the code under test. A process has one daemon and one bridge, but
+/// a TEST PROCESS has dozens of servers, and a global cannot tell them apart.
+///
+/// The daemon sets it through `Server::stop`, because the bridge carries no
+/// dependency on the daemon's own shutdown flag and correctly so.
+///
+/// Without it the eight seconds between SIGTERM and SIGKILL were spent finishing a
+/// request that was being rotated across all eight accounts of a limited family, one
+/// 429 per second, and the client waited for the whole walk to be told there was no
+/// eligible account. With systemd holding the activated socket the connection queued
+/// instead of failing, so it read as a stall rather than an error.
+
+/// How long the rotation may spend walking accounts before answering.
+///
+/// Walking is not generation. A model asked for 8,192 tokens on a slow upstream
+/// legitimately takes minutes, and `call_timeout` is the budget for that. But eight
+/// accounts each answering 429 costs eight seconds to reach the answer "no eligible
+/// account" — and the answer is the same whether the walk ends at the third account
+/// or the eighth.
+const ROTATION_BUDGET_SECS: u64 = 20;
 
 const MEDIA_SUPPORT_YES: &str = "yes";
 /// The probe's word for "I sent bytes and the model refused this modality by
