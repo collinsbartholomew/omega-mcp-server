@@ -571,7 +571,10 @@ mod tests {
         );
         let ids: Vec<&str> = adapter.artifacts.iter().map(|a| a.id).collect();
         for expected in ["settings", "state", "token"] {
-            assert!(ids.contains(&expected), "{expected} is a documented surface");
+            assert!(
+                ids.contains(&expected),
+                "{expected} is a documented surface"
+            );
         }
     }
 
@@ -589,7 +592,11 @@ mod tests {
         );
         assert_eq!(llm_vscode_settings_path(HOME, false), linux);
         assert_eq!(llm_vscode_settings_path(HOME, true), macos);
-        let here = if cfg!(target_os = "macos") { macos } else { linux };
+        let here = if cfg!(target_os = "macos") {
+            macos
+        } else {
+            linux
+        };
         assert_eq!(llm_vscode_settings_path_here(HOME), here);
         assert_eq!(
             llm_vscode_state_path(HOME, false),
@@ -610,7 +617,10 @@ mod tests {
             .expect("parent")
             .to_string_lossy()
             .into_owned();
-        assert!(state.starts_with(&user_dir), "the state store is under Code/User");
+        assert!(
+            state.starts_with(&user_dir),
+            "the state store is under Code/User"
+        );
     }
 
     /// An unconfigured home must not resolve to a relative path in the working
@@ -677,8 +687,11 @@ mod tests {
                 .expect("parent"),
         )
         .expect("dir");
-        std::fs::write(&settings.path, br#"{"llm.url": "https://api.example.com/v1"#)
-            .expect("write truncated");
+        std::fs::write(
+            &settings.path,
+            br#"{"llm.url": "https://api.example.com/v1"#,
+        )
+        .expect("write truncated");
         assert_eq!(
             classify_with(&settings, &home, &Probe::bare()),
             Some(FailureClass::PartialWrite),
@@ -718,12 +731,8 @@ mod tests {
             Shape::Sqlite,
             "the host's global store is a SQLite database"
         );
-        std::fs::create_dir_all(
-            std::path::Path::new(&state.path)
-                .parent()
-                .expect("parent"),
-        )
-        .expect("dir");
+        std::fs::create_dir_all(std::path::Path::new(&state.path).parent().expect("parent"))
+            .expect("dir");
         std::fs::write(&state.path, b"not a database at all").expect("write garbage");
         assert_eq!(
             classify_with(&state, &home, &Probe::bare()),
@@ -744,7 +753,8 @@ mod tests {
             state.db_error_code.is_none(),
             "the client documents no data-inconsistency code"
         );
-        std::fs::write(&state.path, b"SQLite format 3\0 padding to sixteen bytes").expect("write header");
+        std::fs::write(&state.path, b"SQLite format 3\0 padding to sixteen bytes")
+            .expect("write header");
         assert_eq!(
             classify_with(&state, &home, &Probe::bare()),
             None,
@@ -763,12 +773,8 @@ mod tests {
         let home = dir.path().to_string_lossy().into_owned();
         let adapter = llm_vscode(&home);
         let token = artifact(&adapter, "token").clone();
-        std::fs::create_dir_all(
-            std::path::Path::new(&token.path)
-                .parent()
-                .expect("parent"),
-        )
-        .expect("dir");
+        std::fs::create_dir_all(std::path::Path::new(&token.path).parent().expect("parent"))
+            .expect("dir");
         assert_eq!(
             classify_with(&token, &home, &Probe::bare()),
             None,
@@ -781,7 +787,9 @@ mod tests {
             "present but empty is the documented shape that ends in invalid header value"
         );
         assert!(
-            !adapter.self_heals.contains(&FailureClass::CredentialInvalid),
+            !adapter
+                .self_heals
+                .contains(&FailureClass::CredentialInvalid),
             "a credential is never written, copied or blanked"
         );
         std::fs::write(&token.path, b"hf_aTokenThatIsNeverRead").expect("write token");
@@ -810,8 +818,14 @@ mod tests {
             assert!(named.trust_classes.is_empty(), "no trust surface exists");
             assert!(named.trust_fingerprint_key.is_none());
             assert!(named.lock_name.is_none(), "no client lock is documented");
-            assert!(named.schema.is_none(), "no version marker or migration exists");
-            assert!(named.retention_days.is_none(), "no retention window is documented");
+            assert!(
+                named.schema.is_none(),
+                "no version marker or migration exists"
+            );
+            assert!(
+                named.retention_days.is_none(),
+                "no retention window is documented"
+            );
             assert!(
                 !named.irreversible,
                 "no one-way revert store is documented for this client"

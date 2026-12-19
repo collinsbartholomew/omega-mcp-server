@@ -389,22 +389,17 @@ where
     // request that had already arrived.
     let mut reader = BufReader::new(stream.try_clone()?);
     while !stopped.load(Ordering::SeqCst) {
-        let request = match read_request_next_from(
-            &mut reader,
-            stream,
-            read_timeout,
-            stopped,
-            body_cap,
-        ) {
-            Ok(request) => request,
-            Err(error) => {
-                if let Some(mut response) = on_read_error(&error) {
-                    let _ = stream.set_write_timeout(Some(write_timeout));
-                    response.write_to_terminal(stream)?;
+        let request =
+            match read_request_next_from(&mut reader, stream, read_timeout, stopped, body_cap) {
+                Ok(request) => request,
+                Err(error) => {
+                    if let Some(mut response) = on_read_error(&error) {
+                        let _ = stream.set_write_timeout(Some(write_timeout));
+                        response.write_to_terminal(stream)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-        };
+            };
         let mut response = route(&request);
         // A buffered answer gets a write deadline; a relayed stream may run as
         // long as the model keeps producing tokens, so it must not be bound.
@@ -2096,9 +2091,7 @@ mod tests {
         client
             .write_all(b"\r\n")
             .expect("the blank line that ends the head");
-        client
-            .write_all(body.as_bytes())
-            .expect("the body");
+        client.write_all(body.as_bytes()).expect("the body");
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("a read deadline for the answer");

@@ -106,7 +106,8 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let path = home.join("mcp.json");
-        let original = "{\n  \"mcp\": {\n    \"org-locked\": { \"command\": \"keep-me\" }\n  }\n}\n";
+        let original =
+            "{\n  \"mcp\": {\n    \"org-locked\": { \"command\": \"keep-me\" }\n  }\n}\n";
         fs::write(&path, original).unwrap();
         let entry = testutil::entry(
             SLUG,
@@ -118,14 +119,23 @@ mod tests {
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
         // The entry's settings.json is retargeted to the sibling mcp.json.
         assert_eq!(d.path, path.to_string_lossy().to_string(), "{}", d.raw_path);
-        let outcome = harness::write(&d, &testutil::desired("/usr/bin/omega"), &Scope::User, &testutil::quiet()).unwrap();
+        let outcome = harness::write(
+            &d,
+            &testutil::desired("/usr/bin/omega"),
+            &Scope::User,
+            &testutil::quiet(),
+        )
+        .unwrap();
         assert_eq!(outcome.status, crate::writers::WriteStatus::Updated);
         let written = fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
         // The locked definition survived byte-for-byte inside its own text;
         // the tool's entry was added beside it.
         assert_eq!(parsed["mcp"]["org-locked"]["command"], "keep-me");
-        assert!(written.contains("\"org-locked\": { \"command\": \"keep-me\" }"), "{written}");
+        assert!(
+            written.contains("\"org-locked\": { \"command\": \"keep-me\" }"),
+            "{written}"
+        );
         assert!(parsed["mcp"]["omega"]["command"].is_string());
         // And the tool does not own it: it is not in managed, so a later
         // write removes nothing.

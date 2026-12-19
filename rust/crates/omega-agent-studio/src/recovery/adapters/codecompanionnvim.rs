@@ -94,11 +94,7 @@ const DEFAULT_ROOTS: &[&str] = &[
 /// still joins `github-copilot/{hosts.json,apps.json,auth.db}` onto it.
 ///
 /// Rule 54: every input is supplied by the caller and no path is machine-specific.
-pub fn copilot_credential_root(
-    home: &str,
-    token_path: &str,
-    xdg_config_home: &str,
-) -> String {
+pub fn copilot_credential_root(home: &str, token_path: &str, xdg_config_home: &str) -> String {
     if home.is_empty() {
         return String::new();
     }
@@ -292,12 +288,24 @@ pub const CLASSES_NOT_EXHIBITED: &[(FailureClass, &str)] = &[
 /// are never phrased as though the operator needed to buy anything.
 pub fn operator_action(class: FailureClass) -> &'static str {
     match class {
-        FailureClass::SchemaDrift => "The client migrates its own deprecated keys and nils the old one on the next setup: strategies → interactions, buffer_sync_all → sync_all, buffer_sync_diff → sync_diff, chat.editor_context → interactions.shared.editor_context, context_management.trigger → context_management.compaction.trigger, allowed_in_yolo_mode → protect, judge_in_yolo_mode → judge. Destination: the adapters table in your require(\"codecompanion\").setup{} call, renamed by hand so the warning stops. A `constants` field is not drift and is not migrated — remove it, because setup() returns immediately while it is present. No configuration change was made.",
-        FailureClass::ConfigCorrupt => "The client could not decode this file: \"Copilot Adapter: Could not read token from <path>: <err>\". It belongs to the GitHub Copilot CLI or extension that wrote it, not to this tool, so nothing here was rewritten. Destination: re-run the Copilot CLI's own authentication so it rewrites the file, or delete the one corrupt file and re-authenticate. No configuration change was made.",
-        FailureClass::SessionDbCorrupt => "auth.db is the Copilot CLI's and extension's database, read here only through sqlite3. Nothing was opened for write, rebuilt or deleted. Destination: the Copilot CLI's own sign-out and sign-in, which rewrites the store; use sqlite3 yourself only if you intend to inspect token_ciphertext. No database state was changed.",
-        FailureClass::CredentialInvalid => "Authenticate the GitHub Copilot CLI or the Copilot extension first — this adapter only reads what they wrote. If the key came from a cmd: env value, note that a 401 or 403 clears that cache, so the next request re-runs the command; if it came from GITHUB_TOKEN it is honoured only when CODESPACES is also set. Destination: the Copilot CLI's login flow, or github.com's settings if the token was revoked. No credential was written.",
-        FailureClass::PathRelocated => "CODECOMPANION_TOKEN_PATH or XDG_CONFIG_HOME moves the credential root, and the client joins github-copilot/{hosts.json,apps.json,auth.db} onto it. Re-run the sweep with that variable set so the artifacts resolve where they really are. Note the client tests each candidate with isdirectory, so a set-but-missing directory falls through to the platform default rather than winning. No configuration change was made.",
-        _ => "Read the reported CodeCompanion.nvim message — its HTTP failures are formatted as \"<status> error: \" with the raw body in stderr — and use the adapter's own setup handler or the provider's status documentation. No configuration change was made.",
+        FailureClass::SchemaDrift => {
+            "The client migrates its own deprecated keys and nils the old one on the next setup: strategies → interactions, buffer_sync_all → sync_all, buffer_sync_diff → sync_diff, chat.editor_context → interactions.shared.editor_context, context_management.trigger → context_management.compaction.trigger, allowed_in_yolo_mode → protect, judge_in_yolo_mode → judge. Destination: the adapters table in your require(\"codecompanion\").setup{} call, renamed by hand so the warning stops. A `constants` field is not drift and is not migrated — remove it, because setup() returns immediately while it is present. No configuration change was made."
+        }
+        FailureClass::ConfigCorrupt => {
+            "The client could not decode this file: \"Copilot Adapter: Could not read token from <path>: <err>\". It belongs to the GitHub Copilot CLI or extension that wrote it, not to this tool, so nothing here was rewritten. Destination: re-run the Copilot CLI's own authentication so it rewrites the file, or delete the one corrupt file and re-authenticate. No configuration change was made."
+        }
+        FailureClass::SessionDbCorrupt => {
+            "auth.db is the Copilot CLI's and extension's database, read here only through sqlite3. Nothing was opened for write, rebuilt or deleted. Destination: the Copilot CLI's own sign-out and sign-in, which rewrites the store; use sqlite3 yourself only if you intend to inspect token_ciphertext. No database state was changed."
+        }
+        FailureClass::CredentialInvalid => {
+            "Authenticate the GitHub Copilot CLI or the Copilot extension first — this adapter only reads what they wrote. If the key came from a cmd: env value, note that a 401 or 403 clears that cache, so the next request re-runs the command; if it came from GITHUB_TOKEN it is honoured only when CODESPACES is also set. Destination: the Copilot CLI's login flow, or github.com's settings if the token was revoked. No credential was written."
+        }
+        FailureClass::PathRelocated => {
+            "CODECOMPANION_TOKEN_PATH or XDG_CONFIG_HOME moves the credential root, and the client joins github-copilot/{hosts.json,apps.json,auth.db} onto it. Re-run the sweep with that variable set so the artifacts resolve where they really are. Note the client tests each candidate with isdirectory, so a set-but-missing directory falls through to the platform default rather than winning. No configuration change was made."
+        }
+        _ => {
+            "Read the reported CodeCompanion.nvim message — its HTTP failures are formatted as \"<status> error: \" with the raw body in stderr — and use the adapter's own setup handler or the provider's status documentation. No configuration change was made."
+        }
     }
 }
 
@@ -453,7 +461,10 @@ mod tests {
             .chain(adapter.fatal.iter());
         for class in declared {
             let action = operator_action(*class).to_ascii_lowercase();
-            assert!(action.len() > 60, "{class}: name the action and the destination");
+            assert!(
+                action.len() > 60,
+                "{class}: name the action and the destination"
+            );
             assert!(
                 [
                     "no configuration change was made",
@@ -497,7 +508,10 @@ mod tests {
         assert_eq!(outcome.repaired, 0, "no credential file is ever restored");
         assert!(outcome.failed.is_empty(), "and nothing fails");
         assert_eq!(outcome.findings.len(), 1, "the corruption is reported once");
-        assert!(!outcome.findings[0].automatic, "and never acted on by itself");
+        assert!(
+            !outcome.findings[0].automatic,
+            "and never acted on by itself"
+        );
         assert_eq!(
             std::fs::read_to_string(&artifact.path).unwrap(),
             truncated,

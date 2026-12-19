@@ -458,49 +458,52 @@ impl Descriptor {
             // is examined first: when no writer can register through this client,
             // the entry ships no config path *by design*, so an empty path column
             // is the verdict's consequence and not unfinished research.
-            refusal = Some(if matches!(mcp_verdict, McpVerdict::File | McpVerdict::Cli) {
-                // A verdict a writer could act on, so the failing condition is the
-                // path: the research did not resolve one.
-                let missing = missing_path_platforms(entry);
-                if missing.is_empty() {
-                    Refusal::new(
-                        RefusalCode::Disabled,
-                        format!(
-                            "{} ships disabled by its own entry (verdict {}): every platform column carries a config path and a writer could register through it, so the entry's own switch is the reason",
-                            entry.name, mcp_verdict.as_str()
-                        ),
-                    )
+            refusal = Some(
+                if matches!(mcp_verdict, McpVerdict::File | McpVerdict::Cli) {
+                    // A verdict a writer could act on, so the failing condition is the
+                    // path: the research did not resolve one.
+                    let missing = missing_path_platforms(entry);
+                    if missing.is_empty() {
+                        Refusal::new(
+                            RefusalCode::Disabled,
+                            format!(
+                                "{} ships disabled by its own entry (verdict {}): every platform column carries a config path and a writer could register through it, so the entry's own switch is the reason",
+                                entry.name,
+                                mcp_verdict.as_str()
+                            ),
+                        )
+                    } else {
+                        Refusal::new(
+                            RefusalCode::Disabled,
+                            format!(
+                                "{} ships disabled: the research did not establish its config path on {}, and a wrong path writes into a file that is not read (verdict {}, PLUGIN-MCP-SURFACE.md)",
+                                entry.name,
+                                missing.join(", "),
+                                mcp_verdict.as_str()
+                            ),
+                        )
+                    }
                 } else {
+                    // No MCP registration for this tool to write, whatever the
+                    // client's config is: there is nothing to register, and rule 40
+                    // leaves the client's file alone rather than writing an entry
+                    // the client does not read.
+                    let config = if raw_path.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (its config is {raw_path})")
+                    };
                     Refusal::new(
                         RefusalCode::Disabled,
                         format!(
-                            "{} ships disabled: the research did not establish its config path on {}, and a wrong path writes into a file that is not read (verdict {}, PLUGIN-MCP-SURFACE.md)",
+                            "{} ships disabled{}: there is no MCP registration for this tool to write; verdict {} leaves the file alone (rule 40, PLUGIN-MCP-SURFACE.md)",
                             entry.name,
-                            missing.join(", "),
+                            config,
                             mcp_verdict.as_str()
                         ),
                     )
-                }
-            } else {
-                // No MCP registration for this tool to write, whatever the
-                // client's config is: there is nothing to register, and rule 40
-                // leaves the client's file alone rather than writing an entry
-                // the client does not read.
-                let config = if raw_path.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" (its config is {raw_path})")
-                };
-                Refusal::new(
-                    RefusalCode::Disabled,
-                    format!(
-                        "{} ships disabled{}: there is no MCP registration for this tool to write; verdict {} leaves the file alone (rule 40, PLUGIN-MCP-SURFACE.md)",
-                        entry.name,
-                        config,
-                        mcp_verdict.as_str()
-                    ),
-                )
-            });
+                },
+            );
         } else if raw_path.trim().is_empty() {
             refusal = Some(Refusal::new(
                 RefusalCode::NoPathOnPlatform,
@@ -629,9 +632,9 @@ impl Descriptor {
             .find(|entry| entry.slug == wanted)
             .or_else(|| {
                 let folded = fold(wanted);
-                inventory.iter().find(|entry| {
-                    fold(&entry.slug) == folded || fold(&entry.name) == folded
-                })
+                inventory
+                    .iter()
+                    .find(|entry| fold(&entry.slug) == folded || fold(&entry.name) == folded)
             });
         match found {
             Some(entry) => Descriptor::resolve(entry, home, platform),
@@ -760,10 +763,7 @@ impl Descriptor {
 }
 
 /// The entry's config path column for `platform`.
-fn platform_path(
-    entry: &omega_settings::settings::SoftwareTarget,
-    platform: Platform,
-) -> &str {
+fn platform_path(entry: &omega_settings::settings::SoftwareTarget, platform: Platform) -> &str {
     match platform {
         Platform::Linux => &entry.config_path_linux,
         Platform::Darwin => &entry.config_path_darwin,
@@ -777,9 +777,7 @@ fn platform_path(
 /// The platforms whose config-path column the entry leaves empty, named so a
 /// refusal can say *which* research gap it is (rule 43) instead of gesturing
 /// at one. Empty means every column carries a path.
-fn missing_path_platforms(
-    entry: &omega_settings::settings::SoftwareTarget,
-) -> Vec<&'static str> {
+fn missing_path_platforms(entry: &omega_settings::settings::SoftwareTarget) -> Vec<&'static str> {
     [
         ("linux", &entry.config_path_linux),
         ("darwin", &entry.config_path_darwin),
@@ -942,10 +940,7 @@ mod tests {
             mcp_key: mcp_key.to_string(),
             mcp_verdict: "FILE".to_string(),
             file_installable: true,
-            transports: vec![
-                "stdio".to_string(),
-                "streamable_http".to_string(),
-            ],
+            transports: vec!["stdio".to_string(), "streamable_http".to_string()],
             project_path: String::new(),
             only_if_installed: false,
             rotation: "bridge".to_string(),
@@ -976,7 +971,10 @@ mod tests {
 
         // A fourth platform reads no column at all.
         let other = Descriptor::resolve(&e, "/home/op", Platform::Other);
-        assert_eq!(other.refusal.map(|r| r.code), Some(RefusalCode::NoPathOnPlatform));
+        assert_eq!(
+            other.refusal.map(|r| r.code),
+            Some(RefusalCode::NoPathOnPlatform)
+        );
     }
 
     #[test]
@@ -984,8 +982,14 @@ mod tests {
         let mut e = entry("x", "json", "~/.config/x/config.json", "mcpServers");
         e.enabled = false;
         let disabled = Descriptor::resolve(&e, "/home/op", Platform::Linux);
-        assert_eq!(disabled.refusal.map(|r| r.code), Some(RefusalCode::Disabled));
-        assert!(disabled.path.is_empty(), "a refusal carries no path to guess at");
+        assert_eq!(
+            disabled.refusal.map(|r| r.code),
+            Some(RefusalCode::Disabled)
+        );
+        assert!(
+            disabled.path.is_empty(),
+            "a refusal carries no path to guess at"
+        );
 
         let no_home = Descriptor::resolve(
             &entry("x", "json", "~/.config/x/config.json", "mcpServers"),
@@ -1006,24 +1010,43 @@ mod tests {
     #[test]
     fn a_disabled_entry_names_the_condition_that_failed() {
         // The verdict is the cause: an established path, no MCP surface.
-        let mut e = entry("llm-vscode", "json", "~/.config/Code/User/settings.json", "");
+        let mut e = entry(
+            "llm-vscode",
+            "json",
+            "~/.config/Code/User/settings.json",
+            "",
+        );
         e.mcp_verdict = "NONE".to_string();
         e.enabled = false;
         let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
-        let reason = d.refusal.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
-        assert!(reason.contains("~/.config/Code/User/settings.json"), "{reason}");
+        let reason = d
+            .refusal
+            .as_ref()
+            .map(|r| r.reason.clone())
+            .unwrap_or_default();
+        assert!(
+            reason.contains("~/.config/Code/User/settings.json"),
+            "{reason}"
+        );
         assert!(reason.contains("there is no MCP registration"), "{reason}");
         assert!(reason.contains("verdict NONE"), "{reason}");
         assert!(reason.contains("rule 40"), "{reason}");
         assert!(reason.contains("PLUGIN-MCP-SURFACE.md"), "{reason}");
-        assert!(!reason.contains("the research did not establish"), "{reason}");
+        assert!(
+            !reason.contains("the research did not establish"),
+            "{reason}"
+        );
 
         // The path is the cause, and the message names which column is empty.
         let mut e = entry("trae", "json", "~/.trae/mcp.json", "mcpServers");
         e.config_path_darwin = String::new();
         e.enabled = false;
         let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
-        let reason = d.refusal.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
+        let reason = d
+            .refusal
+            .as_ref()
+            .map(|r| r.reason.clone())
+            .unwrap_or_default();
         assert!(
             reason.contains("the research did not establish its config path on darwin"),
             "{reason}"
@@ -1037,17 +1060,35 @@ mod tests {
         let mut e = entry("switched-off", "json", "~/.x/config.json", "mcpServers");
         e.enabled = false;
         let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
-        let reason = d.refusal.as_ref().map(|r| r.reason.clone()).unwrap_or_default();
-        assert!(reason.contains("ships disabled by its own entry"), "{reason}");
+        let reason = d
+            .refusal
+            .as_ref()
+            .map(|r| r.reason.clone())
+            .unwrap_or_default();
+        assert!(
+            reason.contains("ships disabled by its own entry"),
+            "{reason}"
+        );
         assert!(reason.contains("verdict FILE"), "{reason}");
-        assert!(!reason.contains("the research did not establish"), "{reason}");
+        assert!(
+            !reason.contains("the research did not establish"),
+            "{reason}"
+        );
     }
 
     #[test]
     fn an_unimplemented_format_refuses_with_the_spelling() {
         for format in ["lua", "env", "sqlite", "app-store", ""] {
-            let d = Descriptor::resolve(&entry("x", format, "~/.x", "mcpServers"), "/h", Platform::Linux);
-            assert_eq!(d.refusal.map(|r| r.code), Some(RefusalCode::UnsupportedFormat), "{format}");
+            let d = Descriptor::resolve(
+                &entry("x", format, "~/.x", "mcpServers"),
+                "/h",
+                Platform::Linux,
+            );
+            assert_eq!(
+                d.refusal.map(|r| r.code),
+                Some(RefusalCode::UnsupportedFormat),
+                "{format}"
+            );
         }
         // The four the inventory names, plus shell rc, are mergeable.
         for (format, expected) in [
@@ -1057,7 +1098,11 @@ mod tests {
             ("toml", ConfigFormat::Toml),
             ("shellrc", ConfigFormat::ShellRc),
         ] {
-            let d = Descriptor::resolve(&entry("x", format, "~/.x", "mcpServers"), "/h", Platform::Linux);
+            let d = Descriptor::resolve(
+                &entry("x", format, "~/.x", "mcpServers"),
+                "/h",
+                Platform::Linux,
+            );
             assert_eq!(d.format, expected, "{format}");
             assert!(d.refusal.is_none(), "{format}");
         }
@@ -1065,7 +1110,12 @@ mod tests {
 
     #[test]
     fn a_slug_the_inventory_does_not_carry_refuses() {
-        let inventory = vec![entry("claude-code", "json", "~/.claude/settings.json", "mcpServers")];
+        let inventory = vec![entry(
+            "claude-code",
+            "json",
+            "~/.claude/settings.json",
+            "mcpServers",
+        )];
 
         let known = Descriptor::lookup(&inventory, "claude-code", "/home/op", Platform::Linux);
         assert!(known.writable());
@@ -1074,14 +1124,31 @@ mod tests {
         let by_name = Descriptor::lookup(&inventory, "Claude Code", "/home/op", Platform::Linux);
         assert_eq!(by_name.slug, "claude-code");
 
-        let unknown = Descriptor::lookup(&inventory, "totally-new-editor", "/home/op", Platform::Linux);
+        let unknown = Descriptor::lookup(
+            &inventory,
+            "totally-new-editor",
+            "/home/op",
+            Platform::Linux,
+        );
         assert!(!unknown.writable());
-        assert_eq!(unknown.refusal.as_ref().map(|r| r.code), Some(RefusalCode::NotInInventory));
+        assert_eq!(
+            unknown.refusal.as_ref().map(|r| r.code),
+            Some(RefusalCode::NotInInventory)
+        );
         assert!(unknown.path.is_empty());
-        assert!(unknown.refusal.unwrap().reason.contains("totally-new-editor"));
+        assert!(
+            unknown
+                .refusal
+                .unwrap()
+                .reason
+                .contains("totally-new-editor")
+        );
 
         let blank = Descriptor::lookup(&inventory, "  ", "/home/op", Platform::Linux);
-        assert_eq!(blank.refusal.map(|r| r.code), Some(RefusalCode::NotInInventory));
+        assert_eq!(
+            blank.refusal.map(|r| r.code),
+            Some(RefusalCode::NotInInventory)
+        );
     }
 
     #[test]
@@ -1103,14 +1170,22 @@ mod tests {
             Some("/home/op/AppData/Local/Jan/jan.json")
         );
         // An absolute path passes through untouched.
-        assert_eq!(expand_path("/etc/omega/x.json", "/home/op").as_deref(), Some("/etc/omega/x.json"));
+        assert_eq!(
+            expand_path("/etc/omega/x.json", "/home/op").as_deref(),
+            Some("/etc/omega/x.json")
+        );
         // No home is a refusal, never a literal `~` in the working directory.
         assert_eq!(expand_path("~/.codex/config.toml", ""), None);
     }
 
     #[test]
     fn a_project_file_is_only_written_when_the_folder_is_trusted() {
-        let mut e = entry("claude-code", "json", "~/.claude/settings.json", "mcpServers");
+        let mut e = entry(
+            "claude-code",
+            "json",
+            "~/.claude/settings.json",
+            "mcpServers",
+        );
         e.project_path = ".mcp.json".to_string();
         let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
 
@@ -1131,7 +1206,12 @@ mod tests {
         // A client with no project path is not quietly redirected to its
         // user-global file.
         let global_only = Descriptor::resolve(
-            &entry("cline", "json", "~/.cline/cline_mcp_settings.json", "mcpServers"),
+            &entry(
+                "cline",
+                "json",
+                "~/.cline/cline_mcp_settings.json",
+                "mcpServers",
+            ),
             "/home/op",
             Platform::Linux,
         );

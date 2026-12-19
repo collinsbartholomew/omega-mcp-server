@@ -169,8 +169,7 @@ pub fn yaml_is_whole(bytes: &[u8]) -> bool {
     if text.trim().is_empty() {
         return true;
     }
-    serde_yaml::from_str::<serde_yaml::Value>(text)
-        .is_ok_and(|document| document.is_mapping())
+    serde_yaml::from_str::<serde_yaml::Value>(text).is_ok_and(|document| document.is_mapping())
 }
 
 /// The client's own backup set, which decides who may prune it.
@@ -638,11 +637,7 @@ pub fn backup_infix(name: &str) -> Option<BackupInfix> {
     if fields.next().is_some() || millis.len() != 3 || !millis.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let days = days_from_civil(
-        year.parse().ok()?,
-        month.parse().ok()?,
-        day.parse().ok()?,
-    )?;
+    let days = days_from_civil(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)?;
     let sort_key = days * 86_400 + hour * 3_600 + minute * 60 + second;
     Some(BackupInfix {
         days,
@@ -723,7 +718,11 @@ pub fn home_path(home: &str, relative: &str) -> String {
         out.push(separator);
     }
     for character in relative.chars() {
-        out.push(if character == '/' { separator } else { character });
+        out.push(if character == '/' {
+            separator
+        } else {
+            character
+        });
     }
     out
 }
@@ -862,9 +861,9 @@ pub fn all(home: &str) -> Vec<Adapter> {
 /// One adapter by its slug, which is what a `--client` filter and an MCP
 /// `client` input both name.
 pub fn by_slug(home: &str, slug: &str) -> Option<Adapter> {
-    all(home)
-        .into_iter()
-        .find(|adapter| adapter.slug == slug || crate::recovery::adapters::display_slug(adapter) == slug)
+    all(home).into_iter().find(|adapter| {
+        adapter.slug == slug || crate::recovery::adapters::display_slug(adapter) == slug
+    })
 }
 
 /// The slug a display name maps back to, so a filter can name either form.
@@ -1100,7 +1099,10 @@ pub fn goose(home: &str) -> Adapter {
                 ..Artifact::bare()
             },
         ],
-        self_heals: vec![FailureClass::ConfigCorrupt, FailureClass::ProviderEndpointDead],
+        self_heals: vec![
+            FailureClass::ConfigCorrupt,
+            FailureClass::ProviderEndpointDead,
+        ],
         degrades_silently: vec![FailureClass::PathRelocated],
         fatal: vec![],
         unresearched: false,
@@ -1391,7 +1393,10 @@ pub fn copilot_cli(home: &str) -> Adapter {
             },
         ],
         self_heals: vec![FailureClass::ConfigCorrupt, FailureClass::PathRelocated],
-        degrades_silently: vec![FailureClass::TrustApprovalLoss, FailureClass::SessionDbCorrupt],
+        degrades_silently: vec![
+            FailureClass::TrustApprovalLoss,
+            FailureClass::SessionDbCorrupt,
+        ],
         fatal: vec![],
         unresearched: false,
     }
@@ -1482,7 +1487,10 @@ pub fn cline(home: &str) -> Adapter {
             },
         ],
         self_heals: vec![FailureClass::PartialWrite, FailureClass::PathRelocated],
-        degrades_silently: vec![FailureClass::SessionDbCorrupt, FailureClass::CredentialInvalid],
+        degrades_silently: vec![
+            FailureClass::SessionDbCorrupt,
+            FailureClass::CredentialInvalid,
+        ],
         fatal: vec![],
         unresearched: false,
     }
@@ -1527,10 +1535,7 @@ pub fn zed(home: &str) -> Adapter {
             },
         ],
         self_heals: vec![FailureClass::ConfigCorrupt],
-        degrades_silently: vec![
-            FailureClass::StaleBackup,
-            FailureClass::EnvConfigInvalid,
-        ],
+        degrades_silently: vec![FailureClass::StaleBackup, FailureClass::EnvConfigInvalid],
         fatal: vec![],
         unresearched: false,
     }
@@ -1910,9 +1915,16 @@ mod tests {
             host_of("https://User@API.LambdaLabs.com:443/v1").as_deref(),
             Some("api.lambdalabs.com")
         );
-        assert_eq!(host_of("api.lambdalabs.com/v1").as_deref(), Some("api.lambdalabs.com"));
+        assert_eq!(
+            host_of("api.lambdalabs.com/v1").as_deref(),
+            Some("api.lambdalabs.com")
+        );
         assert_eq!(host_of("   "), None, "an empty value has no host");
-        assert_eq!(host_of("https://"), None, "an authority with no host has none");
+        assert_eq!(
+            host_of("https://"),
+            None,
+            "an authority with no host has none"
+        );
     }
 
     /// A home with no value resolves to nothing rather than to a relative path
@@ -1978,7 +1990,10 @@ mod tests {
             let candidate = dir.join("configs").join("fixtures").join(client);
             if candidate.join(file).is_file() {
                 return std::fs::read_to_string(candidate.join(file)).unwrap_or_else(|error| {
-                    panic!("cannot read fixture {}/{file}: {error}", candidate.display())
+                    panic!(
+                        "cannot read fixture {}/{file}: {error}",
+                        candidate.display()
+                    )
                 });
             }
             assert!(dir.pop(), "no fixture dir above the crate root");
@@ -2028,10 +2043,7 @@ mod tests {
                 if is_yaml && artifact.shape != Shape::Yaml {
                     offenders.push(format!(
                         "{} {}/{} declares {:?}",
-                        adapter.slug,
-                        artifact.id,
-                        artifact.path,
-                        artifact.shape
+                        adapter.slug, artifact.id, artifact.path, artifact.shape
                     ));
                 }
             }
@@ -2165,13 +2177,22 @@ octal: 0o7
     /// refuses null, and the load is interrupted — so it is a finding.
     #[test]
     fn an_empty_yaml_is_whole_and_a_comment_only_one_is_not() {
-        assert!(yaml_is_whole(b""), "an absent body is nothing configured yet");
-        assert!(yaml_is_whole(b"\n  \n\t\n"), "whitespace-only is the same state");
+        assert!(
+            yaml_is_whole(b""),
+            "an absent body is nothing configured yet"
+        );
+        assert!(
+            yaml_is_whole(b"\n  \n\t\n"),
+            "whitespace-only is the same state"
+        );
         assert!(
             !yaml_is_whole(b"# nothing configured yet\n"),
             "null is not a mapping, and Continue's schema refuses null"
         );
-        assert!(!yaml_is_whole(b"\xff\xfe not utf-8\n"), "bytes are not text");
+        assert!(
+            !yaml_is_whole(b"\xff\xfe not utf-8\n"),
+            "bytes are not text"
+        );
     }
 
     /// Goose's `config.yaml` carries the same misdeclaration, and the 1.2 flag

@@ -55,7 +55,10 @@ pub fn descriptor(entry: &SoftwareTarget, home: &str, platform: Platform) -> Des
         let dir = parent_dir(&d.path);
         let agent = join_child(&dir, "agent");
         d.path = join_child(&agent, "settings.json");
-        d.raw_path = join_child(&join_child(&parent_dir(&d.raw_path), "agent"), "settings.json");
+        d.raw_path = join_child(
+            &join_child(&parent_dir(&d.raw_path), "agent"),
+            "settings.json",
+        );
     }
     d
 }
@@ -141,10 +144,18 @@ mod tests {
     #[test]
     fn the_target_is_the_agent_settings_file_not_the_ide_agent_file() {
         let entry = testutil::entry(
-            SLUG, "json", "~/.tabnine/mcp_servers.json", "mcpServers", "",
+            SLUG,
+            "json",
+            "~/.tabnine/mcp_servers.json",
+            "mcpServers",
+            "",
         );
         let d = descriptor(&entry, "/home/op", Platform::Linux);
-        assert_eq!(d.path, "/home/op/.tabnine/agent/settings.json", "{}", d.raw_path);
+        assert_eq!(
+            d.path, "/home/op/.tabnine/agent/settings.json",
+            "{}",
+            d.raw_path
+        );
         assert_eq!(
             enablement_path(&d),
             "/home/op/.tabnine/agent/mcp-server-enablement.json"
@@ -158,15 +169,35 @@ mod tests {
         let tabnine = home.join(".tabnine");
         fs::create_dir_all(&tabnine).unwrap();
         let entry = testutil::entry(
-            SLUG, "json", &tabnine.join("mcp_servers.json").to_string_lossy(), "mcpServers", "",
+            SLUG,
+            "json",
+            &tabnine.join("mcp_servers.json").to_string_lossy(),
+            "mcpServers",
+            "",
         );
         let mut want = testutil::desired("/usr/bin/omega");
         want.servers[0].disabled = true;
-        let outcomes = write(&entry, home.to_str().unwrap(), Platform::Linux, &Scope::User, &want, &quiet()).unwrap();
+        let outcomes = write(
+            &entry,
+            home.to_str().unwrap(),
+            Platform::Linux,
+            &Scope::User,
+            &want,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("mcp-server-enablement.json"), "{}", refusal.reason);
-        assert!(refusal.reason.contains("tabnine mcp disable"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("mcp-server-enablement.json"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            refusal.reason.contains("tabnine mcp disable"),
+            "{}",
+            refusal.reason
+        );
         // Nothing was written, and the enablement file was not guessed.
         assert!(!tabnine.join("agent").exists());
     }

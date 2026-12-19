@@ -24,7 +24,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,9 @@ pub const LOCK_BUSY_MESSAGE: &str = "another cycle is already running";
 pub enum LockError {
     /// Another cycle holds the lock.
     Busy,
+    /// Shutdown was requested while waiting for the lock; the wait stopped
+    /// instead of parking the process through the systemd stop timeout.
+    Cancelled,
     /// The lock could not be opened or taken at all.
     Io(io::Error),
 }
@@ -56,6 +59,7 @@ impl std::fmt::Display for LockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Busy => f.write_str(LOCK_BUSY_MESSAGE),
+            Self::Cancelled => f.write_str("shutdown requested while waiting for the daemon lock"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -156,6 +160,44 @@ pub fn acquire_lock_wait(path: &str, timeout: Duration) -> Result<Lock, LockErro
                 // burst of waiters (a sync pass, two write commands) does not
                 // all wake on the same edge. The deadline is unchanged.
                 thread::sleep(poll_backoff());
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+/// [`acquire_lock_wait`] that stops as soon as `shutdown` is set.
+///
+/// The daemon's passes and startup wait up to five minutes for the cycle lock.
+/// A systemd stop sends SIGTERM and gives the unit eight seconds before
+/// SIGKILL: without a cancellation check here, a daemon parked in this wait
+/// could not honour the stop timeout, and the SIGKILL left a lock wait's
+/// state rewrite half-done instead of exiting cleanly.
+///
+/// # Errors
+///
+/// [`LockError::Cancelled`] when `shutdown` was set before the lock was taken,
+/// [`LockError::Busy`] when the timeout expired, otherwise the open/lock error.
+pub fn acquire_lock_wait_cancellable(
+    path: &str,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> Result<Lock, LockError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(LockError::Cancelled);
+        }
+        match acquire_lock(path) {
+            Ok(lock) => return Ok(lock),
+            Err(LockError::Busy) => {
+                if Instant::now() >= deadline {
+                    return Err(LockError::Busy);
+                }
+                // Sleep a short slice rather than the full backoff so a stop
+                // request is noticed promptly; the total timeout is unchanged.
+                let slice = poll_backoff().min(Duration::from_millis(50));
+                thread::sleep(slice);
             }
             Err(other) => return Err(other),
         }
@@ -577,6 +619,35 @@ mod tests {
     /// Go: `TestOnceWaitsForDaemonLock` — a held lock is waited out, not failed
     /// on. Before the fix the sync unit exited with "another cycle is already
     /// running" the moment a daemon sweep or refresh held the lock.
+    #[test]
+    /// A cancelled wait returns `Cancelled` promptly instead of sitting out
+    /// the timeout while the daemon is on its way out.
+    #[test]
+    fn a_cancellable_wait_stops_when_shutdown_is_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock").to_string_lossy().into_owned();
+        let held = acquire_lock(&path).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let result = acquire_lock_wait_cancellable(&path, Duration::from_secs(30), &shutdown);
+        assert!(
+            matches!(result, Err(LockError::Cancelled)),
+            "shutdown must cancel the wait, not exhaust it: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the cancellable wait must return promptly, took {:?}",
+            started.elapsed()
+        );
+        drop(held);
+    }
+
     #[test]
     fn once_mode_waits_for_the_daemon_lock() {
         let dir = tempfile::tempdir().unwrap();

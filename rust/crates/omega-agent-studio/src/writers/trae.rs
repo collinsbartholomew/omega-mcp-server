@@ -30,9 +30,7 @@
 use omega_logging::{Attr, Logger};
 use omega_settings::settings::SoftwareTarget;
 
-use crate::writers::descriptor::{
-    Descriptor, Platform, ProjectTrust, Refusal, RefusalCode, Scope,
-};
+use crate::writers::descriptor::{Descriptor, Platform, ProjectTrust, Refusal, RefusalCode, Scope};
 use crate::writers::harness::{self, Results};
 use crate::writers::render::{Desired, Skipped, Transport};
 
@@ -116,9 +114,10 @@ pub fn write(
     if let Scope::Project { root, .. } = scope {
         logger.info(
             "trae reads .trae/mcp.json only after the operator's Enable-Project-MCP toggle",
-            &[
-                Attr::string("path", harness::join_child(root, &d.project_path)),
-            ],
+            &[Attr::string(
+                "path",
+                harness::join_child(root, &d.project_path),
+            )],
         );
     }
     let mut outcome = harness::write(&d, &filtered, scope, logger)?;
@@ -160,7 +159,11 @@ mod tests {
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
         assert!(refusal.reason.contains("app-held"), "{}", refusal.reason);
-        assert!(refusal.reason.contains("undocumented"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("undocumented"),
+            "{}",
+            refusal.reason
+        );
     }
 
     #[test]
@@ -228,7 +231,14 @@ mod tests {
         .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("parse failure"), "{}", refusal.reason);
-        assert!(!root.join(".trae").exists(), "the unparseable registration was written");
+        assert!(
+            refusal.reason.contains("parse failure"),
+            "{}",
+            refusal.reason
+        );
+        assert!(
+            !root.join(".trae").exists(),
+            "the unparseable registration was written"
+        );
     }
 }

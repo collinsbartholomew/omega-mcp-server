@@ -15,8 +15,8 @@ use crate::catalog::{JsonValue, object_get, parse_json_value};
 use crate::gemini::responses_error;
 use crate::http::{Request, Response};
 use crate::server::{
-    ChatChunk, ChatUsage, ForwardError, Server, blocked_message, limit_message_with_reason, reader_of, retry_after_header,
-    take_body,
+    ChatChunk, ChatUsage, ForwardError, Server, blocked_message, limit_message_with_reason,
+    reader_of, retry_after_header, take_body,
 };
 use crate::upstream::{random_token, relayable_body, upstream_error_message};
 use crate::verdict::StreamTap;
@@ -1077,7 +1077,10 @@ impl Server {
         };
         let (account, upstream) = match self.forward_chat(&call, &request.headers) {
             Ok(forwarded) => forwarded,
-            Err(ForwardError::Limited { retry_after, reason }) => {
+            Err(ForwardError::Limited {
+                retry_after,
+                reason,
+            }) => {
                 return responses_error(
                     429,
                     &limit_message_with_reason(retry_after, &reason),
@@ -1142,7 +1145,10 @@ impl Server {
             // mid-stream error frame — NanoGPT's `finish_reason: "error"`,
             // which keeps its 200 — reaches the record and the bench decision
             // instead of being invisible to every defence.
-            let tapped = StreamTap::new(reader_of(upstream.body), self.stream_outcome_watch(&account, &call.model));
+            let tapped = StreamTap::new(
+                reader_of(upstream.body),
+                self.stream_outcome_watch(&account, &call.model),
+            );
             return Response::streaming(
                 200,
                 vec![

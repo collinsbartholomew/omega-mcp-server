@@ -560,10 +560,9 @@ Description=Omega bridge socket (%s)
 [Socket]
 ListenStream=127.0.0.1:%s
 NoDelay=true
-ReusePort=true
 Backlog=512
 SocketMode=0600
-Service=%s
+Service=%s.service
 
 [Install]
 WantedBy=sockets.target
@@ -817,12 +816,7 @@ fn unit_dir(user: bool) -> String {
     "/etc/systemd/system".to_string()
 }
 
-fn service_unit_content(
-    o: &Options,
-    identity: &str,
-    target: &str,
-    home: &str,
-) -> String {
+fn service_unit_content(o: &Options, identity: &str, target: &str, home: &str) -> String {
     SERVICE_UNIT
         .replacen("%s", &o.unit_name, 1)
         // The unit section names the socket the service requires, so the two
@@ -1998,8 +1992,14 @@ mod tests {
             "the socket names the address:\n{socket}"
         );
         assert!(
-            socket.contains("Service=omega-auto-services"),
-            "systemd activates the service that serves it:\n{socket}"
+            socket.contains("Service=omega-auto-services.service"),
+            "systemd activates the service unit that serves it (a bare name \
+             without `.service` is rejected by systemd):\n{socket}"
+        );
+        assert!(
+            !socket.contains("ReusePort=true"),
+            "the socket owns the port alone; SO_REUSEPORT would let a second \
+             daemon bind beside it instead of failing fast on the port:\n{socket}"
         );
         assert!(
             socket.contains("Accept=") == false,
@@ -2014,12 +2014,8 @@ mod tests {
 
     fn the_service_unit_bytes_match_the_go_template() {
         let identity = unit_identity(false, "omega", "omega", "/home/omega");
-        let content = service_unit_content(
-            &options(),
-            &identity,
-            "multi-user.target",
-            "/home/omega",
-        );
+        let content =
+            service_unit_content(&options(), &identity, "multi-user.target", "/home/omega");
         for want in [
             "Description=Omega auto-services (omega-auto-services)",
             "ExecStart=/usr/bin/omega-auto-services run",

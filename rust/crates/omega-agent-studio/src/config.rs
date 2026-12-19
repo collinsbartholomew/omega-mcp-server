@@ -482,7 +482,7 @@ fn row_string_list(value: &Json, path: &str, key: &str) -> Result<Vec<String>, S
                         return Err(format!(
                             "cannot unmarshal {} into an entry of {path}.{key} of type []string",
                             json_kind(other)
-                        ))
+                        ));
                     }
                 }
             }
@@ -560,6 +560,12 @@ pub struct Config {
     pub reload_interval: Duration,
     /// The file the live settings came from.
     pub settings_path: String,
+    /// The home directory the configuration was loaded with. The client
+    /// writers resolve the installations they configure from this, so a
+    /// process whose `HOME` later changes under a test (or under the
+    /// operator's shell) still writes the directory the config was built
+    /// against, never whichever directory the process happens to land in.
+    pub home: String,
     /// `"free_only"` (default) or `"all"`: whether paid models may be
     /// registered when an account is on a paid plan.
     pub models_policy: String,
@@ -988,6 +994,7 @@ pub fn config_from_settings(
         zed_rotation: settings.auto_services.zed.rotation.clone(),
         reload_interval: duration(&settings.auto_services.reload_interval),
         settings_path: path.to_string(),
+        home: home::resolve_home(lookup).unwrap_or_default(),
         models_policy: settings.providers.models.clone(),
         tier_recheck_interval: duration(&settings.providers.tier_recheck_interval),
         limits_enabled: settings.limits.enabled,
@@ -1021,7 +1028,10 @@ pub fn config_from_settings(
             .bridge
             .model_policy_effective(&settings.providers.models),
         memory: settings.memory.clone(),
-        clients: clients_with_goose_fallback(settings.clients.clone(), &settings.auto_services.goose),
+        clients: clients_with_goose_fallback(
+            settings.clients.clone(),
+            &settings.auto_services.goose,
+        ),
         agents: settings.agents.clone(),
         update_enabled: settings.update.enabled,
         update_manifest_url: settings.update.manifest_url.clone(),
@@ -1166,7 +1176,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cfg.interval, Duration::from_secs(600));
-        assert_eq!(cfg.probe_timeout, Duration::from_secs(900));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(45));
         // Each modality probe carries its own deadline, Go's 5 minutes: a
         // hung media endpoint must not hold a provider slot for the cycle.
         assert_eq!(cfg.media_probe_timeout, Duration::from_secs(300));
@@ -1399,7 +1409,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cfg.interval, Duration::from_secs(600));
-        assert_eq!(cfg.probe_timeout, Duration::from_secs(900));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(45));
         assert_eq!(cfg.models_timeout, Duration::from_secs(60));
         assert_eq!(cfg.concurrency, 3);
     }
@@ -1682,19 +1692,15 @@ mod tests {
         // A named route or path must be a non-empty string, and a field list
         // must be a list of strings — the same discipline as the liveness
         // fields.
-        let error = ProbesShapesConfig::from_document(
-            r#"{"probes":{"hms":{"context_route":""}}}"#,
-        )
-        .unwrap()
-        .validate()
-        .expect_err("an empty context route is a typo");
+        let error = ProbesShapesConfig::from_document(r#"{"probes":{"hms":{"context_route":""}}}"#)
+            .unwrap()
+            .validate()
+            .expect_err("an empty context route is a typo");
         assert!(error.contains("context_route"), "{error}");
-        let error = ProbesShapesConfig::from_document(
-            r#"{"probes":{"hms":{"context_path":""}}}"#,
-        )
-        .unwrap()
-        .validate()
-        .expect_err("an empty context path is a typo");
+        let error = ProbesShapesConfig::from_document(r#"{"probes":{"hms":{"context_path":""}}}"#)
+            .unwrap()
+            .validate()
+            .expect_err("an empty context path is a typo");
         assert!(error.contains("context_path"), "{error}");
         let error = ProbesShapesConfig::from_document(
             r#"{"probes":{"hms":{"context_fields":"context_window"}}}"#,

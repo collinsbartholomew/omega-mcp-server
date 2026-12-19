@@ -130,10 +130,17 @@ mod tests {
             "",
         );
         let d = descriptor(&entry, "/home/op", Platform::Darwin);
-        assert_eq!(d.path, "/home/op/.config/zed/settings.json", "{}", d.raw_path);
+        assert_eq!(
+            d.path, "/home/op/.config/zed/settings.json",
+            "{}",
+            d.raw_path
+        );
         // The Linux column already names the contract path and stands.
         let linux = descriptor(&entry, "/home/op", Platform::Linux);
-        assert_eq!(linux.path, "/home/op/Library/Application Support/Zed/settings.json");
+        assert_eq!(
+            linux.path,
+            "/home/op/Library/Application Support/Zed/settings.json"
+        );
     }
 
     #[test]
@@ -147,18 +154,26 @@ mod tests {
             "{\n  // the operator's own comment\n  \"theme\": \"dark\"\n}\n",
         )
         .unwrap();
-        let entry = testutil::entry(
-            SLUG,
-            "json",
-            &path.to_string_lossy(),
-            "context_servers",
-            "",
-        );
+        let entry = testutil::entry(SLUG, "json", &path.to_string_lossy(), "context_servers", "");
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
-        let outcome = harness::write(&d, &testutil::desired("/usr/bin/omega-auto-services"), &Scope::User, &testutil::quiet()).unwrap();
-        assert_eq!(outcome.status, crate::writers::WriteStatus::Updated, "{}", outcome.summary());
+        let outcome = harness::write(
+            &d,
+            &testutil::desired("/usr/bin/omega-auto-services"),
+            &Scope::User,
+            &testutil::quiet(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            crate::writers::WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
         let written = fs::read_to_string(&path).unwrap();
-        assert!(written.contains("// the operator's own comment"), "{written}");
+        assert!(
+            written.contains("// the operator's own comment"),
+            "{written}"
+        );
         assert!(written.contains("\"theme\": \"dark\""), "{written}");
         check(&written);
     }
@@ -168,8 +183,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The real Zed entry ships no project path (defaults.rs), so a
         // project-scope write must refuse rather than write the user file.
-        let entry =
-            testutil::entry(SLUG, "json", "~/.config/zed/settings.json", "context_servers", "");
+        let entry = testutil::entry(
+            SLUG,
+            "json",
+            "~/.config/zed/settings.json",
+            "context_servers",
+            "",
+        );
         let d = descriptor(&entry, "/home/op", Platform::Linux);
         let outcome = harness::write(
             &d,

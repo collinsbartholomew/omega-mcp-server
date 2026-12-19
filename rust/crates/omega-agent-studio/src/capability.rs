@@ -335,7 +335,9 @@ mod tests {
     fn a_model_the_provider_refuses_is_inactive() {
         let mut capability = Capability::unprobed("nvidia/refused");
         capability.active = Fact::from_probe(false);
-        capability.provenance.insert("active".to_string(), "404 from /v1/models".to_string());
+        capability
+            .provenance
+            .insert("active".to_string(), "404 from /v1/models".to_string());
         match gate(&capability) {
             Registration::Inactive(why) => {
                 assert!(why.contains("404"), "{why}");
@@ -353,10 +355,7 @@ mod tests {
         capability.context_window = Fact::unknown();
         match gate(&capability) {
             Registration::ShapeUnknown(missing) => {
-                assert!(
-                    missing.iter().any(|m| m == "context window"),
-                    "{missing:?}"
-                );
+                assert!(missing.iter().any(|m| m == "context window"), "{missing:?}");
             }
             other => panic!("expected ShapeUnknown, got {other:?}"),
         }

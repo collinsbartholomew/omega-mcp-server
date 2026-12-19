@@ -104,7 +104,9 @@ impl FailureClass {
     pub fn has_verb(self) -> bool {
         matches!(
             self,
-            FailureClass::ConfigCorrupt | FailureClass::StaleBackup | FailureClass::SessionDbCorrupt
+            FailureClass::ConfigCorrupt
+                | FailureClass::StaleBackup
+                | FailureClass::SessionDbCorrupt
         )
     }
 
@@ -394,7 +396,10 @@ mod tests {
                 verb.steps
                     .iter()
                     .position(|step| *step == Step::ReReadAndReValidate)
-                    < verb.steps.iter().position(|step| *step == Step::ReportManual),
+                    < verb
+                        .steps
+                        .iter()
+                        .position(|step| *step == Step::ReportManual),
                 "{}: the post-condition runs before the manual report",
                 verb.class
             );
@@ -408,10 +413,18 @@ mod tests {
             "the restore is the licensed subset's third step"
         );
         let stale = verb_of(FailureClass::StaleBackup).expect("the second licence");
-        assert_eq!(stale.steps.len(), 4, "a prune has no restore and no lock step");
+        assert_eq!(
+            stale.steps.len(),
+            4,
+            "a prune has no restore and no lock step"
+        );
         assert_eq!(stale.steps[1], Step::PruneUnderClientRule);
         let db = verb_of(FailureClass::SessionDbCorrupt).expect("the third licence");
-        assert_eq!(db.steps.len(), 4, "a row repair has no restore and no lock step");
+        assert_eq!(
+            db.steps.len(),
+            4,
+            "a row repair has no restore and no lock step"
+        );
         assert_eq!(db.steps[1], Step::RowCompareAndSwap);
         assert!(
             verb_of(FailureClass::SchemaDrift).is_none(),

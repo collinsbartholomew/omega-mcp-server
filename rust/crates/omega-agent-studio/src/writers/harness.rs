@@ -54,7 +54,7 @@ use omega_settings::settings::SoftwareTarget;
 use crate::clients::backup_and_write;
 use crate::writers::descriptor::{Descriptor, Platform, Refusal, RefusalCode, Scope};
 use crate::writers::merge::{self, SectionPatch};
-use crate::writers::render::{render, Desired, ServerSpec, Skipped, Transport};
+use crate::writers::render::{Desired, ServerSpec, Skipped, Transport, render};
 use crate::writers::{WriteOutcome, WriteStatus};
 
 /// One result per file a client module wrote. Most clients name one file;
@@ -68,14 +68,8 @@ pub type Results = Vec<WriteOutcome>;
 /// `CODEX_HOME`, Copilot CLI's `COPILOT_HOME`, LibreChat's `CONFIG_PATH`)
 /// expose a `write_relocated` seam next to it and read the variable only in
 /// their uniform `write`.
-pub type ClientWrite = fn(
-    &SoftwareTarget,
-    &str,
-    Platform,
-    &Scope,
-    &Desired,
-    &Logger,
-) -> Result<Results, String>;
+pub type ClientWrite =
+    fn(&SoftwareTarget, &str, Platform, &Scope, &Desired, &Logger) -> Result<Results, String>;
 
 /// A refusal as a [`WriteOutcome`]. [`WriteOutcome::refused`] is private to
 /// `crate::writers`; a status-only module (sourcegraph-cody, chatbox,
@@ -134,7 +128,13 @@ pub fn write(
     logger: &Logger,
 ) -> Result<WriteOutcome, String> {
     let rendered = render(descriptor, desired);
-    write_patches(descriptor, &rendered.patches, &rendered.skipped, scope, logger)
+    write_patches(
+        descriptor,
+        &rendered.patches,
+        &rendered.skipped,
+        scope,
+        logger,
+    )
 }
 
 /// Writes one client's config from patches a module rendered itself.
@@ -207,9 +207,9 @@ pub fn write_patches(
     // 3. Nothing to do: every patch empty. A renderer that skipped
     //    everything names why; an empty desire is the no-op.
     let nothing_to_do = patches.is_empty()
-        || patches.iter().all(|patch| {
-            patch.key.is_empty() && patch.block.is_none() && patch.entries.is_empty()
-        });
+        || patches
+            .iter()
+            .all(|patch| patch.key.is_empty() && patch.block.is_none() && patch.entries.is_empty());
     if nothing_to_do && !skipped.is_empty() {
         return Ok(WriteOutcome {
             slug: descriptor.slug.clone(),
@@ -267,7 +267,10 @@ pub fn write_patches(
     // 5. Nothing changed: report it and do not touch the file — not even the
     //    backup. This is the already-present state of a second install.
     if !applied.changed {
-        logger.info("client config already up to date", &[Attr::string("path", path.clone())]);
+        logger.info(
+            "client config already up to date",
+            &[Attr::string("path", path.clone())],
+        );
         return Ok(WriteOutcome {
             slug: descriptor.slug.clone(),
             client: descriptor.name.clone(),
@@ -444,7 +447,13 @@ pub mod testutil {
 
     /// A settings entry with everything the research could not establish left
     /// empty, so a module's own overrides are what the test sees.
-    pub fn entry(slug: &str, format: &str, path: &str, mcp_key: &str, project_path: &str) -> SoftwareTarget {
+    pub fn entry(
+        slug: &str,
+        format: &str,
+        path: &str,
+        mcp_key: &str,
+        project_path: &str,
+    ) -> SoftwareTarget {
         SoftwareTarget {
             slug: slug.to_string(),
             name: slug.to_string(),
@@ -515,7 +524,14 @@ pub mod testutil {
     ///    refused and the file is left exactly as it was.
     pub fn contract<W>(case: Case, write: W)
     where
-        W: Fn(&SoftwareTarget, &str, Platform, &Scope, &Desired, &Logger) -> Result<Results, String>
+        W: Fn(
+                &SoftwareTarget,
+                &str,
+                Platform,
+                &Scope,
+                &Desired,
+                &Logger,
+            ) -> Result<Results, String>
             + Copy,
     {
         let dir = tempfile::tempdir().unwrap();
@@ -523,7 +539,13 @@ pub mod testutil {
         let cfg = home.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
         let seeded = cfg.join(case.filename);
-        let entry = entry(case.slug, case.format, &seeded.to_string_lossy(), case.mcp_key, "");
+        let entry = entry(
+            case.slug,
+            case.format,
+            &seeded.to_string_lossy(),
+            case.mcp_key,
+            "",
+        );
         let home_s = home.to_string_lossy().to_string();
         let scope = Scope::User;
         let want = desired("/usr/bin/omega-auto-services");
@@ -691,11 +713,34 @@ mod tests {
         // The 21 rows: every client module this pass added, including the two
         // Neovim plugins and the three status-only clients.
         let registry = super::super::CLIENT_WRITERS;
-        assert_eq!(registry.len(), 21, "{:?}", registry.iter().map(|(s, _)| *s).collect::<Vec<_>>());
+        assert_eq!(
+            registry.len(),
+            21,
+            "{:?}",
+            registry.iter().map(|(s, _)| *s).collect::<Vec<_>>()
+        );
         for slug in [
-            "zed", "amp", "crush", "kilo-code", "codex-cli", "goose", "gemini-cli", "kiro",
-            "copilot-cli", "amazon-q", "junie", "droid", "tabnine", "warp", "trae", "librechat",
-            "avantenvim", "codecompanionnvim", "sourcegraph-cody", "chatbox", "qwen-code",
+            "zed",
+            "amp",
+            "crush",
+            "kilo-code",
+            "codex-cli",
+            "goose",
+            "gemini-cli",
+            "kiro",
+            "copilot-cli",
+            "amazon-q",
+            "junie",
+            "droid",
+            "tabnine",
+            "warp",
+            "trae",
+            "librechat",
+            "avantenvim",
+            "codecompanionnvim",
+            "sourcegraph-cody",
+            "chatbox",
+            "qwen-code",
         ] {
             assert!(
                 registry.iter().any(|(registered, _)| *registered == slug),
@@ -723,7 +768,10 @@ mod tests {
             outcomes[0].refused.as_ref().map(|r| r.code),
             Some(RefusalCode::NotInInventory)
         );
-        assert!(outcomes[0].path.is_empty(), "a refusal must not carry a path to guess at");
+        assert!(
+            outcomes[0].path.is_empty(),
+            "a refusal must not carry a path to guess at"
+        );
     }
 
     #[test]

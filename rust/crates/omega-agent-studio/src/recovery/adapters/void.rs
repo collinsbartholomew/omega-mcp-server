@@ -127,9 +127,7 @@ pub fn void_user_data_path(home: &str, macos: bool) -> String {
     let user_data = if cfg!(windows) {
         format!("{home}{separator}Void")
     } else if macos {
-        format!(
-            "{home}{separator}Library{separator}Application Support{separator}Void"
-        )
+        format!("{home}{separator}Library{separator}Application Support{separator}Void")
     } else {
         format!("{home}{separator}.void-editor")
     };

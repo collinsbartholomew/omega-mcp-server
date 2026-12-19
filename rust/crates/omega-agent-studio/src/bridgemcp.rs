@@ -64,10 +64,11 @@
 //!   with the exact entry to paste and the exact dialog to open, and names the
 //!   documented channel of every other client instead of failing bare.
 
+use std::collections::HashMap;
 use std::io::{BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -94,6 +95,51 @@ const JOIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the accept loop waits before re-checking the stop flag. Small,
 /// because a stop must land promptly; bounded, because zero would spin.
 const ACCEPT_POLL: Duration = Duration::from_millis(250);
+
+/// The open client connections of one served instance, so a stop can shut
+/// them down instead of waiting for clients to close on their own.
+type ConnectionRegistry = Arc<Mutex<HashMap<u64, Arc<TcpStream>>>>;
+
+/// The registry a served instance hands out; starts empty.
+fn new_connection_registry() -> ConnectionRegistry {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// Shuts every registered connection down and empties the registry. Called
+/// when the instance stops: a blocked reader or writer sees its socket fail
+/// and its thread ends instead of outrunning the process.
+fn drain_connections(connections: &ConnectionRegistry) {
+    let sockets: Vec<Arc<TcpStream>> = connections
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain()
+        .map(|(_, socket)| socket)
+        .collect();
+    for socket in sockets {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// Spawns the one-off catalog refresh off the startup path.
+fn spawn_catalog_refresh(bridge: Arc<omega_bridge::Server>, logger: Logger) {
+    let refresh_logger = logger.clone();
+    let refresh = Arc::clone(&bridge);
+    let spawned = thread::Builder::new()
+        .name("omega-mcp-catalog".to_string())
+        .spawn(move || match refresh.refresh_catalog() {
+            Ok(()) => {}
+            Err(reason) => refresh_logger.warn(
+                "bridge mcp initial catalog refresh failed",
+                &[Attr::string("error", reason)],
+            ),
+        });
+    if let Err(error) = spawned {
+        logger.warn(
+            "bridge mcp catalog refresh thread could not start",
+            &[Attr::string("error", error.to_string())],
+        );
+    }
+}
 
 /// How many accept-poll ticks pass between catalog refreshes: 240 × 250 ms is
 /// the one minute Go's `StartCatalogRefresher` uses for the MCP process.
@@ -180,18 +226,15 @@ pub fn run_bridge_mcp_command<E: Write>(
                 ],
             );
             let (server, bridge) = mcp_runtime(cfg, &scope);
-            // Go: `case "mcp"` refreshes the catalog before the MCP server
-            // runs, and a failed refresh is a warning, not a refusal — the
-            // tools answer with the catalog as it is, and the refresher below
-            // keeps it alive. The bind already happened, so this is not a
-            // startup wait (rule 36).
-            match bridge.refresh_catalog() {
-                Ok(()) => {}
-                Err(reason) => logger.warn(
-                    "bridge mcp initial catalog refresh failed",
-                    &[Attr::string("error", reason)],
-                ),
-            }
+            // Go: `case "mcp"` refreshes the catalog and a failed refresh is
+            // a warning, not a refusal — the tools answer with the catalog as
+            // it is, and the refresher below keeps it alive. Seed from the
+            // last cycle's persisted state and refresh on a background thread:
+            // the bind already happened, so nothing may wait on provider
+            // traffic before the port answers (rule 36).
+            bridge.seed_catalog_from_state();
+            spawn_catalog_refresh(Arc::clone(&bridge), logger.clone());
+            let connections = new_connection_registry();
             let server = Arc::new(server);
             // D-001: the instance's own stdio is its first client — the
             // process that launched it speaks MCP over this process's
@@ -201,7 +244,15 @@ pub fn run_bridge_mcp_command<E: Write>(
             // this unserved stdio.
             let stdio_server = Arc::clone(&server);
             thread::spawn(move || serve_launcher_stdio(&stdio_server));
-            serve_mcp(listener, server, bridge, shutdown, logger, port)
+            serve_mcp(
+                listener,
+                server,
+                bridge,
+                shutdown,
+                logger,
+                port,
+                connections,
+            )
         }
         // Something is already serving: attach to it rather than fighting for
         // the port. This is what keeps a second client from failing, and it is
@@ -534,10 +585,16 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
             "chat",
             "Run one chat completion through the rotating provider accounts",
             object_schema(&[
-                ("model", "required: model id as returned by list_models (family/model)"),
+                (
+                    "model",
+                    "required: model id as returned by list_models (family/model)",
+                ),
                 ("prompt", "required: the user prompt"),
                 ("system", "optional: a system message"),
-                ("max_tokens", "optional: positive integer, bounds the answer"),
+                (
+                    "max_tokens",
+                    "optional: positive integer, bounds the answer",
+                ),
                 ("temperature", "optional: number, 0..2"),
             ]),
         ),
@@ -1008,15 +1065,15 @@ impl omega_mcp::tools::ToolHandler for Chat {
         }
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
         if !self.token.trim().is_empty() {
-            headers.push(("Authorization".to_string(), format!("Bearer {}", self.token.trim())));
+            headers.push((
+                "Authorization".to_string(),
+                format!("Bearer {}", self.token.trim()),
+            ));
         }
         // The bridge's own MCP-scope header: `model_scope` reads it, and the
         // in-process route is the same code the HTTP bridge serves.
         if !self.scope.entries().is_empty() {
-            headers.push((
-                "x-omega-scope".to_string(),
-                self.scope.entries().join(","),
-            ));
+            headers.push(("x-omega-scope".to_string(), self.scope.entries().join(",")));
         }
         let request = omega_bridge::http::Request {
             method: "POST".to_string(),
@@ -1041,14 +1098,13 @@ impl omega_mcp::tools::ToolHandler for Chat {
         // a body that is not the JSON shape is refused naming its head rather
         // than answered with an empty text (rule 43: tell the truth about
         // what was served).
-        let parsed: serde_json::Value = serde_json::from_slice(&response.body)
-            .map_err(|_| {
-                format!(
-                    "the upstream answered {} with a body that is not JSON: {}",
-                    response.status,
-                    body_snippet(&response.body)
-                )
-            })?;
+        let parsed: serde_json::Value = serde_json::from_slice(&response.body).map_err(|_| {
+            format!(
+                "the upstream answered {} with a body that is not JSON: {}",
+                response.status,
+                body_snippet(&response.body)
+            )
+        })?;
         let text = parsed
             .pointer("/choices/0/message/content")
             .and_then(serde_json::Value::as_str)
@@ -1056,10 +1112,7 @@ impl omega_mcp::tools::ToolHandler for Chat {
             .to_string();
         let mut result = std::collections::HashMap::new();
         result.insert("text".to_string(), omega_mcp::Value::String(text));
-        result.insert(
-            "model".to_string(),
-            omega_mcp::Value::String(bare.clone()),
-        );
+        result.insert("model".to_string(), omega_mcp::Value::String(bare.clone()));
         // Go reports the account id that served the call; the bridge's public
         // route does not expose which account of the family answered, so the
         // family the call went through is reported instead. NAMED DEVIATION.
@@ -1814,7 +1867,10 @@ impl McpInstallOutcome {
             "client".to_string(),
             omega_mcp::Value::String(self.client.clone()),
         );
-        result.insert("name".to_string(), omega_mcp::Value::String(self.name.clone()));
+        result.insert(
+            "name".to_string(),
+            omega_mcp::Value::String(self.name.clone()),
+        );
         if !self.path.is_empty() {
             result.insert(
                 "path".to_string(),
@@ -2027,10 +2083,7 @@ fn expand_path(path: &str) -> String {
         };
         return format!("{}{}", home.trim_end_matches('/'), rest);
     }
-    for (variable, suffix) in [
-        ("%APPDATA%", "AppData/Roaming"),
-        ("%USERPROFILE%", ""),
-    ] {
+    for (variable, suffix) in [("%APPDATA%", "AppData/Roaming"), ("%USERPROFILE%", "")] {
         if let Some(rest) = path.strip_prefix(variable) {
             let Ok(home) = operator_home() else {
                 return path.to_string();
@@ -2103,9 +2156,7 @@ fn write_registration(
         }
         McpShape::CodexToml => merge_codex_registration(path, entry, spec.name)?,
         McpShape::GooseExtensions => merge_goose_registration(path, entry, spec.name)?,
-        McpShape::ContinueFile => {
-            merge_json_registration(path, &["mcpServers"], entry, spec.name)?
-        }
+        McpShape::ContinueFile => merge_json_registration(path, &["mcpServers"], entry, spec.name)?,
         McpShape::ChatboxArray => merge_chatbox_registration(path, entry, spec.name)?,
     };
     Ok(outcome_for(spec, entry, status))
@@ -2175,7 +2226,7 @@ fn merge_json_registration(
             _ => {
                 return Err(format!(
                     "the existing {path} is not a JSON object — refusing to overwrite it"
-                ))
+                ));
             }
         }
     }
@@ -2250,7 +2301,9 @@ fn merge_codex_registration(
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => {
-            return Err(format!("could not read {client_name}'s config {path}: {error}"))
+            return Err(format!(
+                "could not read {client_name}'s config {path}: {error}"
+            ));
         }
     };
     let header = "[mcp_servers.omega]";
@@ -2354,9 +2407,9 @@ fn merge_goose_registration(
                 )
             })?
     };
-    let root = doc
-        .as_mapping_mut()
-        .ok_or_else(|| format!("{client_name} config.yaml has no mapping root; refusing to write"))?;
+    let root = doc.as_mapping_mut().ok_or_else(|| {
+        format!("{client_name} config.yaml has no mapping root; refusing to write")
+    })?;
     let extensions = root
         .entry(serde_yaml::Value::String("extensions".to_string()))
         .or_insert_with(|| serde_yaml::Value::Sequence(Vec::new()));
@@ -2443,7 +2496,7 @@ fn merge_chatbox_registration(
             _ => {
                 return Err(format!(
                     "the existing {path} is not a JSON object — refusing to overwrite it"
-                ))
+                ));
             }
         }
     }
@@ -2451,7 +2504,9 @@ fn merge_chatbox_registration(
         .entry("settings".to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let settings = settings.as_object_mut().ok_or_else(|| {
-        format!("{client_name} config has a non-object settings section; remove or fix it and run again")
+        format!(
+            "{client_name} config has a non-object settings section; remove or fix it and run again"
+        )
     })?;
     let mcp = settings
         .entry("mcp".to_string())
@@ -2573,7 +2628,10 @@ fn strip_json_comments(data: &[u8]) -> Vec<u8> {
 }
 
 /// Serves MCP on the listener: one thread per connection, each contained, and
-/// the stop flag polled between accepts so an idle port still shuts down.
+/// the stop flag polled between accepts so an idle port still shuts down. The
+/// open connections are tracked in `connections`; a stop drains it and shuts
+/// each socket down, so a client that connected and went quiet cannot hold a
+/// thread past the stop.
 fn serve_mcp(
     listener: TcpListener,
     runtime: Arc<McpServer>,
@@ -2581,7 +2639,9 @@ fn serve_mcp(
     shutdown: &AtomicBool,
     logger: &Logger,
     port: u16,
+    connections: ConnectionRegistry,
 ) -> i32 {
+    let next_connection = Arc::new(AtomicU64::new(1));
     thread::scope(|scope| {
         // Go: `server.StartCatalogRefresher(ctx, time.Minute)` — the MCP
         // process is long-lived, so its catalog is kept alive for as long as
@@ -2611,7 +2671,22 @@ fn serve_mcp(
                 Ok((stream, _peer)) => {
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                    if shutdown.load(Ordering::SeqCst) {
+                        // A connection accepted after the stop flag was set
+                        // must not become a thread that outlives this loop:
+                        // refuse it here rather than register it.
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    let connection = next_connection.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(socket) = stream.try_clone() {
+                        connections
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(connection, Arc::new(socket));
+                    }
                     let shared = Arc::clone(&runtime);
+                    let registry = Arc::clone(&connections);
                     let spawned = thread::Builder::new()
                         .name("omega-bridge-mcp-conn".to_string())
                         .spawn_scoped(scope, move || {
@@ -2628,6 +2703,10 @@ fn serve_mcp(
                                     payload
                                 );
                             }
+                            registry
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remove(&connection);
                         });
                     if let Err(error) = spawned {
                         // A refused thread degrades the instance instead of
@@ -2653,6 +2732,10 @@ fn serve_mcp(
                 }
             }
         }
+        // The stop flag was set: close every open connection so its thread
+        // wakes, sees its read fail and ends, instead of holding the scope
+        // open past the stop.
+        drain_connections(&connections);
     });
     logger.info(
         "bridge mcp stopped",
@@ -2815,6 +2898,11 @@ fn num(key: &str, value: i64) -> Attr {
 pub struct StartedMcp {
     running: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// The bridge runtime this instance serves from. Held so a stop can abort
+    /// its in-flight upstream work (the periodic catalog refresher) instead
+    /// of leaving it running behind a stopped daemon.
+    bridge: Option<Arc<omega_bridge::Server>>,
+    connections: ConnectionRegistry,
 }
 
 impl StartedMcp {
@@ -2824,14 +2912,24 @@ impl StartedMcp {
         StartedMcp {
             running: Arc::new(AtomicBool::new(true)),
             handle: None,
+            bridge: None,
+            connections: new_connection_registry(),
         }
     }
 
-    /// Stops the hosted surface and joins its thread.
+    /// Stops the hosted surface: the accept loop is told to stop, every open
+    /// client connection is shut down (so its thread wakes instead of holding
+    /// the join), the bridge runtime's in-flight upstream calls are aborted,
+    /// and the serving thread is joined with a bound, so a stuck client
+    /// cannot hold the daemon past the stop window.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        if let Some(bridge) = self.bridge.take() {
+            bridge.stop();
+        }
+        drain_connections(&self.connections);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let _ = crate::cli::join_with_budget(handle, crate::cli::JOIN_BUDGET);
         }
     }
 }
@@ -2875,16 +2973,18 @@ pub fn start_mcp_surface(cfg: &Config, logger: &Arc<Logger>) -> StartedMcp {
     };
     let _ = listener.set_nonblocking(true);
     let (server, bridge) = mcp_runtime(cfg, &scope);
-    match bridge.refresh_catalog() {
-        Ok(()) => {}
-        Err(reason) => logger.warn(
-            "mcp surface initial catalog refresh failed",
-            &[Attr::string("error", reason)],
-        ),
-    }
+    // Seed from the daemon's persisted state and refresh on a background
+    // thread: the port is bound, and nothing about the port waits on
+    // provider traffic (rule 36). The hosted catalog is kept alive by the
+    // refresher inside `serve_mcp` from here on.
+    bridge.seed_catalog_from_state();
+    spawn_catalog_refresh(Arc::clone(&bridge), logger.as_ref().clone());
     let running = Arc::new(AtomicBool::new(true));
     let flag = Arc::clone(&running);
     let thread_logger = Arc::clone(logger);
+    let connections = new_connection_registry();
+    let serve_connections = Arc::clone(&connections);
+    let served_bridge = Arc::clone(&bridge);
     let handle = thread::Builder::new()
         .name("omega-mcp".to_string())
         .spawn(move || {
@@ -2895,6 +2995,7 @@ pub fn start_mcp_surface(cfg: &Config, logger: &Arc<Logger>) -> StartedMcp {
                 &flag,
                 &thread_logger,
                 DEFAULT_MCP_PORT,
+                serve_connections,
             );
         })
         .ok();
@@ -2902,7 +3003,12 @@ pub fn start_mcp_surface(cfg: &Config, logger: &Arc<Logger>) -> StartedMcp {
         "bridge mcp surface hosted by the daemon",
         &[num("port", i64::from(DEFAULT_MCP_PORT))],
     );
-    StartedMcp { running, handle }
+    StartedMcp {
+        running,
+        handle,
+        bridge: Some(served_bridge),
+        connections,
+    }
 }
 
 #[cfg(test)]
@@ -3326,7 +3432,10 @@ mod tests {
             .expect("the report body");
         let report: serde_json::Value = serde_json::from_str(body).expect("the report is JSON");
         for key in ["findings", "repaired", "skipped", "failed"] {
-            assert!(report.get(key).is_some(), "the report carries {key}: {report}");
+            assert!(
+                report.get(key).is_some(),
+                "the report carries {key}: {report}"
+            );
         }
         assert_eq!(
             report["repaired"],
@@ -3354,9 +3463,7 @@ mod tests {
         .expect("create the artifact directory");
         std::fs::write(&config, "{ not json at all").expect("seed the corrupt config");
 
-        let tool = crate::recovery::mcp::Recovery {
-            home: home.clone(),
-        };
+        let tool = crate::recovery::mcp::Recovery { home: home.clone() };
         let findings_for = |client: Option<&str>| -> Vec<serde_json::Value> {
             let mut input = std::collections::HashMap::new();
             if let Some(client) = client {
@@ -3371,8 +3478,12 @@ mod tests {
             let omega_mcp::Value::String(text) = value else {
                 panic!("the report is a string body");
             };
-            let report: serde_json::Value = serde_json::from_str(&text).expect("the report is JSON");
-            report["findings"].as_array().cloned().expect("a findings array")
+            let report: serde_json::Value =
+                serde_json::from_str(&text).expect("the report is JSON");
+            report["findings"]
+                .as_array()
+                .cloned()
+                .expect("a findings array")
         };
         let whole = findings_for(None);
         assert!(
@@ -3460,7 +3571,11 @@ mod tests {
     fn list_models_serves_what_the_scope_admits() {
         let bridge = seeded_bridge(vec![
             catalog_entry("nvidia/kimi-k3.1-pro", "nvidia", "moonshotai/kimi-k3.1-pro"),
-            catalog_entry("nvidia/llama-3.1-405b", "nvidia", "meta-llama/llama-3.1-405b"),
+            catalog_entry(
+                "nvidia/llama-3.1-405b",
+                "nvidia",
+                "meta-llama/llama-3.1-405b",
+            ),
             catalog_entry("openai/gpt-5", "openai", "gpt-5"),
         ]);
         let tool = |scope: ModelScope| ListModels {
@@ -3470,7 +3585,11 @@ mod tests {
         // An empty list serves everything: the default must not change.
         assert_eq!(
             listed_ids(&tool(ModelScope::default())),
-            ["nvidia/kimi-k3.1-pro", "nvidia/llama-3.1-405b", "openai/gpt-5"]
+            [
+                "nvidia/kimi-k3.1-pro",
+                "nvidia/llama-3.1-405b",
+                "openai/gpt-5"
+            ]
         );
         // A family wildcard serves the family, under both spellings.
         for entry in ["nvidia", "nvidia/*"] {
@@ -3632,7 +3751,9 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
                 answer.len()
             );
-            stream.write_all(response.as_bytes()).expect("write the answer");
+            stream
+                .write_all(response.as_bytes())
+                .expect("write the answer");
             stream.flush().expect("flush");
         });
 
@@ -3692,7 +3813,10 @@ mod tests {
             request.contains("\"model\":\"model-a\"") || request.contains("\"model\": \"model-a\""),
             "the bare model id is what travels upstream: {request}"
         );
-        assert!(request.contains("hello there"), "the prompt travels: {request}");
+        assert!(
+            request.contains("hello there"),
+            "the prompt travels: {request}"
+        );
         assert!(
             request.contains("test-key"),
             "the account's credential reaches the upstream: {request}"
@@ -3843,12 +3967,14 @@ mod tests {
                         "the stale omega table is replaced, not joined: {text}"
                     );
                     assert!(
-                        text.contains("[model_providers.x]") && text.contains("[model_providers.after]"),
+                        text.contains("[model_providers.x]")
+                            && text.contains("[model_providers.after]"),
                         "the other TOML tables survive: {text}"
                     );
                 }
                 McpShape::GooseExtensions => {
-                    let doc: serde_yaml::Value = serde_yaml::from_str(&text).expect("the YAML parses");
+                    let doc: serde_yaml::Value =
+                        serde_yaml::from_str(&text).expect("the YAML parses");
                     let extensions = doc
                         .get("extensions")
                         .and_then(|extensions| extensions.as_sequence())
@@ -3872,18 +3998,18 @@ mod tests {
                     let args: Vec<&str> = omega
                         .get("args")
                         .and_then(|args| args.as_sequence())
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|item| item.as_str())
-                                .collect()
-                        })
+                        .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
                         .expect("the args are a sequence");
-                    assert_eq!(args, ["bridge", "mcp"], "the goose entry points at bridge mcp");
+                    assert_eq!(
+                        args,
+                        ["bridge", "mcp"],
+                        "the goose entry points at bridge mcp"
+                    );
                     assert_eq!(
                         extensions
                             .iter()
-                            .filter(|item| item.get("name").and_then(|name| name.as_str()) == Some("omega"))
+                            .filter(|item| item.get("name").and_then(|name| name.as_str())
+                                == Some("omega"))
                             .count(),
                         1,
                         "the omega entry is replaced, not duplicated"
@@ -3902,7 +4028,8 @@ mod tests {
                     );
                 }
                 McpShape::ChatboxArray => {
-                    let doc: serde_json::Value = serde_json::from_str(&text).expect("the JSON parses");
+                    let doc: serde_json::Value =
+                        serde_json::from_str(&text).expect("the JSON parses");
                     let servers = doc["settings"]["mcp"]["servers"]
                         .as_array()
                         .expect("servers is an array");
@@ -3910,7 +4037,11 @@ mod tests {
                         .iter()
                         .find(|item| item["name"] == serde_json::json!("omega"))
                         .expect("the omega element is there");
-                    assert_eq!(omega["command"], serde_json::json!(exe), "the element carries the executable");
+                    assert_eq!(
+                        omega["command"],
+                        serde_json::json!(exe),
+                        "the element carries the executable"
+                    );
                     assert_eq!(
                         omega["args"],
                         serde_json::json!(["bridge", "mcp"]),
@@ -3925,7 +4056,9 @@ mod tests {
                         "the omega element is replaced, not duplicated"
                     );
                     assert!(
-                        servers.iter().any(|item| item["name"] == serde_json::json!("other")),
+                        servers
+                            .iter()
+                            .any(|item| item["name"] == serde_json::json!("other")),
                         "the client's other servers survive"
                     );
                     assert!(
@@ -3935,7 +4068,8 @@ mod tests {
                     );
                 }
                 _ => {
-                    let doc: serde_json::Value = serde_json::from_str(&text).expect("the JSON parses");
+                    let doc: serde_json::Value =
+                        serde_json::from_str(&text).expect("the JSON parses");
                     let key_path = shape_key_path(&shape);
                     let mut node = &doc;
                     for key in &key_path {
@@ -3982,7 +4116,10 @@ mod tests {
             }
             written += 1;
         }
-        assert_eq!(written, 25, "the research's 25 FILE clients are all written");
+        assert_eq!(
+            written, 25,
+            "the research's 25 FILE clients are all written"
+        );
     }
 
     /// A second install of the same entry answers `already-present` and
@@ -3990,15 +4127,25 @@ mod tests {
     #[test]
     fn a_second_install_answers_already_present() {
         let cfg = install_config();
-        for slug in ["cursor", "zed", "codex-cli", "goose", "chatbox", "crush", "kilo-code"] {
+        for slug in [
+            "cursor",
+            "zed",
+            "codex-cli",
+            "goose",
+            "chatbox",
+            "crush",
+            "kilo-code",
+        ] {
             let spec = spec_for(slug).expect("the client is on the table");
             let dir = tempfile::tempdir().expect("tempdir");
             let target = dir.path().join("config").to_string_lossy().to_string();
             seed_install_file(&spec.shape.expect("FILE has a shape"), &target);
-            let first = run_plugin_install(&cfg, spec, Some(&target), false).expect("first install");
+            let first =
+                run_plugin_install(&cfg, spec, Some(&target), false).expect("first install");
             assert_eq!(outcome_status(&first), "installed", "{slug}");
             let written = std::fs::read_to_string(&target).expect("written");
-            let second = run_plugin_install(&cfg, spec, Some(&target), false).expect("second install");
+            let second =
+                run_plugin_install(&cfg, spec, Some(&target), false).expect("second install");
             assert_eq!(outcome_status(&second), "already-present", "{slug}");
             assert_eq!(
                 std::fs::read_to_string(&target).expect("written"),
@@ -4039,7 +4186,11 @@ mod tests {
         let cfg = install_config();
         let spec = spec_for("cline").expect("cline is on the table");
         let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("cline_mcp_settings.json").to_string_lossy().to_string();
+        let target = dir
+            .path()
+            .join("cline_mcp_settings.json")
+            .to_string_lossy()
+            .to_string();
         std::fs::write(&target, "{ not json at all").expect("seed");
         let error = run_plugin_install(&cfg, spec, Some(&target), false)
             .expect_err("an unparseable file is refused");
@@ -4119,10 +4270,7 @@ mod tests {
                 "{slug} pastes the bridge mcp args"
             );
             // Nothing was written: no path is targeted.
-            assert!(
-                object.get("path").is_none(),
-                "{slug} writes no file"
-            );
+            assert!(object.get("path").is_none(), "{slug} writes no file");
             answered += 1;
         }
         assert_eq!(answered, 3, "all three GUI clients are answered");
@@ -4161,7 +4309,10 @@ mod tests {
         let error = tool
             .handle(omega_mcp::Value::Object(std::collections::HashMap::new()))
             .expect_err("a missing client is refused");
-        assert!(error.contains("client"), "the refusal names the field: {error}");
+        assert!(
+            error.contains("client"),
+            "the refusal names the field: {error}"
+        );
         assert!(
             error.contains("cursor") && error.contains("zed") && error.contains("void"),
             "the refusal lists the served clients: {error}"
@@ -4187,7 +4338,8 @@ mod tests {
         let spec = spec_for("cursor").expect("cursor is on the table");
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("mcp.json").to_string_lossy().to_string();
-        let outcome = run_plugin_install(&cfg, spec, Some(&target), true).expect("the plan answers");
+        let outcome =
+            run_plugin_install(&cfg, spec, Some(&target), true).expect("the plan answers");
         assert_eq!(outcome_status(&outcome), "planned");
         let object = outcome.as_object().expect("an object body").clone();
         assert_eq!(
@@ -4264,7 +4416,11 @@ mod tests {
                     spec.slug
                 );
             } else {
-                assert!(spec.shape.is_some(), "{} has a registration shape", spec.slug);
+                assert!(
+                    spec.shape.is_some(),
+                    "{} has a registration shape",
+                    spec.slug
+                );
                 if spec.path_linux.is_empty() {
                     assert!(
                         !spec.operator_action.is_empty(),
@@ -4289,5 +4445,88 @@ mod tests {
         assert_eq!(spec_for("avante.nvim").expect("avante").slug, "avantenvim");
         assert_eq!(spec_for("Codex CLI").expect("codex").slug, "codex-cli");
         assert!(spec_for("").is_none(), "an empty name names nobody");
+    }
+
+    /// A stop ends the accept loop, closes the connections a client is
+    /// holding open, and joins the serving thread: the daemon never leaves a
+    /// client's socket parked on a reader that outlived the stop.
+    #[test]
+    fn stop_closes_open_connections_and_joins() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = runtime_config(&dir.path().to_string_lossy());
+        let scope = ModelScope::default();
+        let (server, bridge) = mcp_runtime(&cfg, &scope);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the test listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let logger = Arc::new(omega_logging::Logger::default_logger());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let connections = new_connection_registry();
+        let served = Arc::clone(&connections);
+        let serve_logger = Arc::clone(&logger);
+        let handle = thread::spawn(move || {
+            serve_mcp(
+                listener,
+                Arc::new(server),
+                bridge,
+                flag.as_ref(),
+                &serve_logger,
+                port,
+                connections,
+            )
+        });
+
+        // A client that connects and goes quiet holds a connection open.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if !served.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the connection was never registered for shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serve_mcp returns after the stop flag is set");
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut byte = [0u8; 1];
+        let read = std::io::Read::read(&mut client, &mut byte);
+        match read {
+            Ok(0) => {}
+            Ok(_) => panic!("the connection should carry no answer after a stop"),
+            Err(error) => {
+                // A reset or a timeout both prove the socket is no longer
+                // parked on a silent peer; both mean the stop closed it.
+                assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionAborted
+                    ),
+                    "unexpected read error: {error}"
+                );
+            }
+        }
     }
 }

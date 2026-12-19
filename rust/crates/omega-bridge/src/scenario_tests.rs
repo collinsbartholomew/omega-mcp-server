@@ -26,14 +26,14 @@
 //! The scenario tests (`p*`, `ai21_*`, `a_402_*`, `carries_completion_*`) assert
 //! the CORRECT, contract-required behaviour.
 
-use crate::catalog::{family_of, free_variants, mark_free, CatalogEntry};
+use crate::catalog::{CatalogEntry, family_of, free_variants, mark_free};
 use crate::http::Request;
-use std::io::Write as _;
 use crate::server::{Account, Config, Loopback, Server};
 use crate::upstream::{
-    carries_completion, is_auth_failure, is_provider_trouble, limit_scope,
-    limit_scope_with_body, retry_after_from, LimitScope,
+    LimitScope, carries_completion, is_auth_failure, is_provider_trouble, limit_scope,
+    limit_scope_with_body, retry_after_from,
 };
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,7 +81,6 @@ fn server_with(accounts: Vec<Account>) -> Server {
         ..Default::default()
     })
 }
-
 
 /// A loopback that answers one request with the given status, body and a
 /// `Retry-After` header — the HMS shape, where the provider states the window
@@ -201,10 +200,7 @@ fn defect_e4b_retry_after_from_is_first_wins_while_the_contract_asks_for_the_wid
     );
     // A single hint is unaffected — the defect only showed with duplicates.
     assert_eq!(
-        retry_after_from(&[(
-            "Retry-After".to_string(),
-            "45".to_string()
-        )]),
+        retry_after_from(&[("Retry-After".to_string(), "45".to_string())]),
         Duration::from_secs(45)
     );
 }
@@ -374,7 +370,8 @@ fn a_200_that_serves_nothing_carries_no_completion() {
 fn ai21_missing_credential_is_a_400_and_a_malformed_400_benches_nothing() {
     // AI21's missing-credential 400: the body names the credential, so it is an
     // ACCOUNT-wide auth failure.
-    let ai21_missing = b"{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"missing API key\"}}";
+    let ai21_missing =
+        b"{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"missing API key\"}}";
     assert_eq!(
         limit_scope_with_body(400, ai21_missing),
         LimitScope::Account,
@@ -385,7 +382,8 @@ fn ai21_missing_credential_is_a_400_and_a_malformed_400_benches_nothing() {
     assert_eq!(limit_scope(403), LimitScope::Account);
     // The negative control: a genuinely malformed 400 (no credential language)
     // benches NOTHING — it is the caller's to fix.
-    let malformed = b"{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"messages: required\"}}";
+    let malformed =
+        b"{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"messages: required\"}}";
     assert_eq!(
         limit_scope_with_body(400, malformed),
         LimitScope::None,
@@ -433,9 +431,8 @@ fn a_402_payment_required_benches_the_whole_account_and_the_rotation_continues()
         402,
         r#"{"error":{"message":"Insufficient credits","type":"insufficient_credits"}}"#,
     );
-    let second = Loopback::json(
-        r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
-    );
+    let second =
+        Loopback::json(r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#);
     let server = server_with(vec![
         account("nvidia1", "nvidia", first.url()),
         account("nvidia2", "nvidia", second.url()),
@@ -473,7 +470,7 @@ fn a_402_payment_required_benches_the_whole_account_and_the_rotation_continues()
 #[test]
 fn openrouters_in_flight_budget_402_benches_the_pair_and_honours_retry_after() {
     use crate::upstream::LimitScope;
-    use crate::verdict::{classify, Clearer, Observation, Provenance};
+    use crate::verdict::{Clearer, Observation, Provenance, classify};
 
     let body = br#"{"error":{"message":"This request would exceed your available credits given your current in-flight requests","metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#;
     let headers = vec![("Retry-After".to_string(), "7".to_string())];
@@ -524,7 +521,10 @@ fn openrouters_in_flight_budget_402_benches_the_pair_and_honours_retry_after() {
         None,
         "the loopback sent no Retry-After, so none is invented"
     );
-    assert!(s.account_cooling("or1", "openrouter/m"), "the pair stands down");
+    assert!(
+        s.account_cooling("or1", "openrouter/m"),
+        "the pair stands down"
+    );
 
     // A 402 with no limit_source and no Retry-After is the documented
     // hard-block case: the operator must act.
@@ -572,10 +572,7 @@ fn anthropics_spend_cap_429_is_a_hard_block_not_a_bench_and_retry_cycle() {
         body.contains("raise or remove the spend limit"),
         "the operator's exact action travels: {body}"
     );
-    assert!(
-        body.contains("00:00 UTC"),
-        "and when it clears: {body}"
-    );
+    assert!(body.contains("00:00 UTC"), "and when it clears: {body}");
     assert!(
         !response
             .headers
@@ -696,7 +693,7 @@ fn a_200_carrying_an_error_is_relayed_but_never_counted_as_a_success() {
 /// "provider limit until X" — a false cause (rule 43).
 #[test]
 fn a_moderation_403_benches_nothing_and_is_the_callers_to_clear() {
-    use crate::verdict::{classify, Clearer, Observation};
+    use crate::verdict::{Clearer, Observation, classify};
     let body = br#"{"message":"The request was flagged by content moderation."}"#;
     let observation = Observation {
         family: "stability",
@@ -733,7 +730,7 @@ fn a_moderation_403_benches_nothing_and_is_the_callers_to_clear() {
 /// `edge` and the account is never punished for it.
 #[test]
 fn an_edge_answer_is_recorded_as_the_edges_and_benches_nothing() {
-    use crate::verdict::{classify, Observation, Provenance};
+    use crate::verdict::{Observation, Provenance, classify};
     let body = br#"{"error":{"type":"request_too_large","message":"request too large"}}"#;
     let headers = vec![
         ("cf-ray".to_string(), "8c1f2-AMS".to_string()),
@@ -758,7 +755,11 @@ fn an_edge_answer_is_recorded_as_the_edges_and_benches_nothing() {
         route: "/chat/completions",
     };
     assert_eq!(
-        classify(&provider_observation, crate::verdict::shipped_family_rules()).provenance,
+        classify(
+            &provider_observation,
+            crate::verdict::shipped_family_rules()
+        )
+        .provenance,
         Provenance::Provider
     );
 }
@@ -1083,7 +1084,10 @@ fn cloudflaregateways_shared_2018_limit_benches_the_whole_account() {
     let s = server_with(vec![account("cf1", "cloudflaregateway", limited.url())]);
     s.set_catalog(vec![entry("cloudflaregateway/m", "m", true)]);
     let response = s.route(&chat("cloudflaregateway/m"));
-    assert_eq!(response.status, 429, "the account-wide limit is the bridge's answer");
+    assert_eq!(
+        response.status, 429,
+        "the account-wide limit is the bridge's answer"
+    );
     assert!(s.account_cooling("cf1", "cloudflaregateway/m"));
     assert!(
         s.account_cooling("cf1", "cloudflaregateway/a-different-model"),

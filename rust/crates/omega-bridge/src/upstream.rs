@@ -9,7 +9,6 @@
 //! exactly as long as the model keeps producing tokens).
 
 use std::io::{BufRead, Read};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Cap on a buffered upstream response the bridge relays or annotates.
@@ -372,10 +371,13 @@ impl std::fmt::Debug for UpstreamResponse {
         f.debug_struct("UpstreamResponse")
             .field("status", &self.status)
             .field("headers", &self.headers)
-            .field("body", &match &self.body {
-                UpstreamBody::Buffered(bytes) => format!("Buffered({} bytes)", bytes.len()),
-                UpstreamBody::Stream(_) => "Stream(not read)".to_string(),
-            })
+            .field(
+                "body",
+                &match &self.body {
+                    UpstreamBody::Buffered(bytes) => format!("Buffered({} bytes)", bytes.len()),
+                    UpstreamBody::Stream(_) => "Stream(not read)".to_string(),
+                },
+            )
             .finish()
     }
 }
@@ -393,16 +395,36 @@ impl UpstreamResponse {
     }
 }
 
-/// The agent that carries buffered calls. Its budget is not baked in: every
-/// request that goes through it sets ureq's per-request `timeout_global` from
+/// The two connection pools one bridge server owns.
+///
+/// They are per-server rather than process-global on purpose: `stop` aborts
+/// both, so a reloaded bridge starts with fresh pools and a request that was
+/// in flight when the daemon was told to stop cannot leak its connection into
+/// the next configuration. The pool settings are the ones the two static
+/// agents used to carry, unchanged.
+///
+/// The buffered agent's budget is not baked in: every request that goes
+/// through it sets ureq's per-request `timeout_global` from
 /// `BridgeTunables::call_timeout`, so an operator who shortens the budget
 /// changes what the daemon does instead of what a comment claims. There is no
 /// agent-level default on purpose — a request that forgot to set one would run
 /// forever, and both callers (`post` and `warm_probe`) set it.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let config = ureq::config::Config::builder()
+///
+/// The streaming agent carries SSE streams, pooled the same way: a relay that
+/// finishes its stream returns its socket here, so the next turn on a
+/// kept-alive connection rides the socket the last one warmed. The pool is
+/// not one shared socket — a relay whose pooled socket is checked out by a
+/// stalled client gets one dialled for it, and the stalled relay's socket is
+/// never anyone else's to wait for.
+#[derive(Clone)]
+pub(crate) struct UpstreamAgents {
+    buffered: ureq::Agent,
+    streaming: ureq::Agent,
+}
+
+impl UpstreamAgents {
+    pub(crate) fn new() -> Self {
+        let buffered_config = ureq::config::Config::builder()
             .http_status_as_error(false)
             // Ten seconds to establish the connection, matching the streaming
             // agent. This carried no connect bound at all, so the only thing
@@ -424,25 +446,7 @@ fn agent() -> &'static ureq::Agent {
             // generating steadily at any length is unaffected.
             .timeout_recv_body(Some(Duration::from_secs(90)))
             .build();
-        ureq::Agent::new_with_config(config)
-    })
-}
-
-/// The agent that carries SSE streams, pooled the same way the buffered one
-/// is: a relay that finishes its stream returns its socket here, so the next
-/// turn on a kept-alive connection rides the socket the last one warmed
-/// (`a_streamed_turn_reuses_the_upstream_socket_the_pool_holds`). The pool is
-/// not one shared socket: a relay whose pooled socket is checked out by a
-/// stalled client gets one dialled for it, and the stalled relay's socket is
-/// never anyone else's to wait for. That is what keeps a client that reads
-/// slowly from starving a second one
-/// (`a_stalled_streaming_client_does_not_delay_a_second_client`), and it is
-/// why streaming relays are not isolated per request: isolation would cost the
-/// pool's reuse and buy a starvation that cannot happen.
-fn streaming_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        let config = ureq::config::Config::builder()
+        let streaming_config = ureq::config::Config::builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
             // Overridden per request from BridgeTunables::header_timeout; the
@@ -450,8 +454,31 @@ fn streaming_agent() -> &'static ureq::Agent {
             // falls back to.
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .build();
-        ureq::Agent::new_with_config(config)
-    })
+        Self {
+            buffered: ureq::Agent::new_with_config(buffered_config),
+            streaming: ureq::Agent::new_with_config(streaming_config),
+        }
+    }
+
+    /// Aborts every in-flight request through either pool and refuses new
+    /// ones. Called by `Server::stop`; the daemon relies on it to turn a
+    /// SIGTERM into a prompt return from every blocked upstream call.
+    pub(crate) fn shutdown(&self) {
+        self.buffered.clone().shutdown();
+        self.streaming.clone().shutdown();
+    }
+
+    /// The buffered pool, for callers that manage their own per-request
+    /// budget (catalog fetches, warmups).
+    pub(crate) fn buffered(&self) -> ureq::Agent {
+        self.buffered.clone()
+    }
+}
+
+impl Default for UpstreamAgents {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// POST a JSON body upstream. `stream` lets a 2xx event-stream response
@@ -463,6 +490,7 @@ fn streaming_agent() -> &'static ureq::Agent {
 /// tokens, and the transport deadlines on the streaming agent (connect, the
 /// response head) are what bound it.
 pub(crate) fn post(
+    agents: &UpstreamAgents,
     url: &str,
     body: &[u8],
     headers: &[(String, String)],
@@ -471,9 +499,10 @@ pub(crate) fn post(
     header_budget: Duration,
 ) -> Result<UpstreamResponse, String> {
     let configured = if stream {
-        streaming_agent().post(url).config()
+        agents.streaming.post(url).config()
     } else {
-        agent()
+        agents
+            .buffered
             .post(url)
             .config()
             // The operator's budget bounds the whole request. The header bound
@@ -518,16 +547,16 @@ pub(crate) fn post(
 /// call, mirroring the models timeout the daemon passes to the Go bridge's
 /// `RefreshCatalog` for every account it fetches.
 pub(crate) fn get(
+    agent: &ureq::Agent,
     url: &str,
     headers: &[(String, String)],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let config = ureq::config::Config::builder()
-        .http_status_as_error(false)
+    let mut request = agent
+        .get(url)
+        .config()
         .timeout_global(Some(timeout))
         .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut request = agent.get(url);
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
@@ -552,15 +581,12 @@ pub(crate) fn get(
 /// proves the account is reachable; a transport failure or a budget overrun is
 /// the error a caller reports. BRIDGE-CONTRACT.md §9.
 pub(crate) fn warm_probe(
+    agent: &ureq::Agent,
     url: &str,
     headers: &[(String, String)],
     budget: Duration,
 ) -> Result<u16, String> {
-    let mut request = agent()
-        .get(url)
-        .config()
-        .timeout_global(Some(budget))
-        .build();
+    let mut request = agent.get(url).config().timeout_global(Some(budget)).build();
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
     }
@@ -632,8 +658,7 @@ pub(crate) fn carries_completion(body: &[u8]) -> bool {
     // Compared on the body's first bytes, so leading whitespace (which the
     // check above has already excluded) cannot hide the frame.
     ["data:", "event:", "id:"].iter().any(|field| {
-        body.len() >= field.len()
-            && body[..field.len()].eq_ignore_ascii_case(field.as_bytes())
+        body.len() >= field.len() && body[..field.len()].eq_ignore_ascii_case(field.as_bytes())
     })
 }
 
@@ -808,7 +833,9 @@ pub(crate) fn error_code_of(body: &[u8]) -> Option<String> {
             .or_else(|| error.get("code"))
             .or_else(|| error.get("type"))
     });
-    let field = nested.or_else(|| value.get("code")).or_else(|| value.get("error_type"))?;
+    let field = nested
+        .or_else(|| value.get("code"))
+        .or_else(|| value.get("error_type"))?;
     match field {
         crate::catalog::JsonValue::String(text) => Some(text.trim().to_ascii_lowercase()),
         crate::catalog::JsonValue::Number(number) => Some(number_as_written(*number)),
@@ -966,7 +993,9 @@ mod tests {
                 let _ = stream.flush();
             }
         });
+        let agents = UpstreamAgents::new();
         let result = post(
+            &agents,
             &format!("https://{address}/chat/completions"),
             b"{}",
             &[],
@@ -997,8 +1026,10 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(30));
             }
         });
+        let agents = UpstreamAgents::new();
         let started = Instant::now();
         let result = warm_probe(
+            &agents.buffered(),
             &format!("http://{address}/models"),
             &[],
             Duration::from_millis(400),
@@ -1018,8 +1049,9 @@ mod tests {
     fn a_warm_probe_pools_the_connection_it_warms() {
         let loopback = counting(200, "application/json", r#"{"data":[]}"#);
         let url = format!("{}/models", loopback.url);
+        let agents = UpstreamAgents::new();
         for _ in 0..2 {
-            let status = warm_probe(&url, &[], Duration::from_secs(10))
+            let status = warm_probe(&agents.buffered(), &url, &[], Duration::from_secs(10))
                 .expect("the probe should reach the loopback");
             assert_eq!(status, 200);
         }

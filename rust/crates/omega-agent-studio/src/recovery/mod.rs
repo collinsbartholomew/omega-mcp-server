@@ -72,8 +72,7 @@ pub fn json_is_whole(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .is_ok_and(|document| document.is_object())
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|document| document.is_object())
 }
 
 /// A JSONC document's comments and trailing commas removed, leaving text a
@@ -118,8 +117,7 @@ pub fn jsonc_is_whole(bytes: &[u8]) -> bool {
     if cleaned.trim().is_empty() {
         return true;
     }
-    serde_json::from_str::<serde_json::Value>(&cleaned)
-        .is_ok_and(|document| document.is_object())
+    serde_json::from_str::<serde_json::Value>(&cleaned).is_ok_and(|document| document.is_object())
 }
 
 /// Remove JSONC comments without touching comment markers inside strings.
@@ -307,8 +305,14 @@ mod tests {
     fn a_trailing_is_accepted_but_a_real_error_is_rejected() {
         assert!(jsonc_document(b"{\"a\": 1,}").is_some(), "trailing comma");
         assert!(jsonc_document(b"[1, 2,]").is_some(), "before a bracket too");
-        assert!(jsonc_document(b"{\"a\": nope}").is_none(), "a bare word is not a value");
-        assert!(jsonc_document(b"not json at all").is_none(), "not a document");
+        assert!(
+            jsonc_document(b"{\"a\": nope}").is_none(),
+            "a bare word is not a value"
+        );
+        assert!(
+            jsonc_document(b"not json at all").is_none(),
+            "not a document"
+        );
         assert!(
             !jsonc_is_whole(b"{\"enabled\": nope}"),
             "the malformed body is never reported whole, so the classifier can call it corrupt"
@@ -324,6 +328,9 @@ mod tests {
         assert!(jsonc_document(b"/* just a comment */").is_none());
         assert!(jsonc_document("/* not closed".as_bytes()).is_none());
         assert!(!jsonc_is_whole("{\"a\":1} /* not closed".as_bytes()));
-        assert!(jsonc_is_whole(b"// nothing configured yet\n"), "and it is whole");
+        assert!(
+            jsonc_is_whole(b"// nothing configured yet\n"),
+            "and it is whole"
+        );
     }
 }

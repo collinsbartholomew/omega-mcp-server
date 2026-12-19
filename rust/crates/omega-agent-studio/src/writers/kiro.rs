@@ -92,12 +92,23 @@ mod tests {
         )
         .unwrap();
         let entry = crate::writers::harness::testutil::entry(
-            SLUG, "json", &path.to_string_lossy(), "mcpServers", "",
+            SLUG,
+            "json",
+            &path.to_string_lossy(),
+            "mcpServers",
+            "",
         );
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
-        let outcome = crate::writers::harness::write(&d, &crate::writers::harness::testutil::desired("/usr/bin/omega"), &Scope::User, &crate::writers::harness::testutil::quiet()).unwrap();
+        let outcome = crate::writers::harness::write(
+            &d,
+            &crate::writers::harness::testutil::desired("/usr/bin/omega"),
+            &Scope::User,
+            &crate::writers::harness::testutil::quiet(),
+        )
+        .unwrap();
         assert_eq!(outcome.status, crate::writers::WriteStatus::Updated);
-        let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         // The operator's disabled entry keeps its flag; the tool added its own.
         assert_eq!(parsed["mcpServers"]["theirs"]["command"], "keep-me");
         assert_eq!(parsed["mcpServers"]["theirs"]["disabled"], true);

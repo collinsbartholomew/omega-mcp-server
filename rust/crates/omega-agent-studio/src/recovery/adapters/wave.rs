@@ -352,13 +352,27 @@ pub const CLASSES_NOT_EXHIBITED: &[(FailureClass, &str)] = &[
 /// provider status is never phrased as a Wave crash.
 pub fn operator_action(class: FailureClass) -> &'static str {
     match class {
-        FailureClass::ConfigCorrupt => "Wave collected the parse error and kept running with that part missing, so the app started on its embedded defaults with the operator's part silently dropped. Open the reported file at the reported line and column — Wave's own error names both — and fix the JSON; Wave reads JSON, not JSONC, so a trailing comma is the dedicated documented failure. The config watcher re-resolves on save, so the fix applies without a restart. No configuration change was made.",
-        FailureClass::PartialWrite => "Wave writes every part atomically (staging file, then rename, under a process-wide lock), so a half-written part is not observable; what a crash can leave is the leftover staging sibling, which the tool reported and never swept. Confirm no Wave process is still running, then delete the staging sibling beside the part by hand — it is debris, never a restore source. No configuration change was made.",
-        FailureClass::PathRelocated => "WAVETERM_CONFIG_HOME moved Wave's whole config tree away from ~/.waveterm/config, so every artifact above now lives elsewhere. Re-run the sweep with the launcher's exported value so it resolves the real root, or relaunch through the app launcher, which is the only thing that exports the variable; an unset variable is a startup error, not a fallback. Do not copy the tree between roots by hand: the launcher owns the directory. No configuration change was made.",
-        FailureClass::CredentialInvalid => "The relayed 401/403 is the provider's rejection of the mode's credential, not a Wave failure. Find the mode in <config>/waveai.json (or the legacy ai: block in <config>/settings.json) and correct its ai:apitoken; if the key itself is dead or revoked, reissue it in the provider's own account console — the account behind the mode's ai:provider. Note the Gemini pre-flight requires ai:model, ai:apitoken and ai:endpoint together. No credential was written.",
-        FailureClass::ProviderEndpointDead => "The recorded 404 is the endpoint behind the mode, not the mode's config being wrong in some other way. Check ai:endpoint (or ai:baseurl) in <config>/waveai.json against the provider's current base URL and repoint the mode there; the config watcher applies it without a restart. Note Wave's endpoint spellings are not in the shared dead-host scan's key set, so this class reaches the operator through a recorded response. No configuration change was made.",
-        FailureClass::ProviderQuotaExhausted => "The 402 or spend-limit 429 is the provider's hard block, not a Wave limit and not a throttle: Wave reads no x-ratelimit-* or retry-after header, so nothing on this machine clears it by waiting on a timer. Go to the provider's own billing console — the account behind the mode's ai:apitoken — and top up, raise the spend limit, or wait for the period to reset there. No configuration change was made and none would help.",
-        _ => "Read the reported Wave message and the config parts under WAVETERM_CONFIG_HOME (default ~/.waveterm/config): the app keeps running on its embedded defaults with the failing part dropped, so the fix is in the part named by the error. No configuration change was made.",
+        FailureClass::ConfigCorrupt => {
+            "Wave collected the parse error and kept running with that part missing, so the app started on its embedded defaults with the operator's part silently dropped. Open the reported file at the reported line and column — Wave's own error names both — and fix the JSON; Wave reads JSON, not JSONC, so a trailing comma is the dedicated documented failure. The config watcher re-resolves on save, so the fix applies without a restart. No configuration change was made."
+        }
+        FailureClass::PartialWrite => {
+            "Wave writes every part atomically (staging file, then rename, under a process-wide lock), so a half-written part is not observable; what a crash can leave is the leftover staging sibling, which the tool reported and never swept. Confirm no Wave process is still running, then delete the staging sibling beside the part by hand — it is debris, never a restore source. No configuration change was made."
+        }
+        FailureClass::PathRelocated => {
+            "WAVETERM_CONFIG_HOME moved Wave's whole config tree away from ~/.waveterm/config, so every artifact above now lives elsewhere. Re-run the sweep with the launcher's exported value so it resolves the real root, or relaunch through the app launcher, which is the only thing that exports the variable; an unset variable is a startup error, not a fallback. Do not copy the tree between roots by hand: the launcher owns the directory. No configuration change was made."
+        }
+        FailureClass::CredentialInvalid => {
+            "The relayed 401/403 is the provider's rejection of the mode's credential, not a Wave failure. Find the mode in <config>/waveai.json (or the legacy ai: block in <config>/settings.json) and correct its ai:apitoken; if the key itself is dead or revoked, reissue it in the provider's own account console — the account behind the mode's ai:provider. Note the Gemini pre-flight requires ai:model, ai:apitoken and ai:endpoint together. No credential was written."
+        }
+        FailureClass::ProviderEndpointDead => {
+            "The recorded 404 is the endpoint behind the mode, not the mode's config being wrong in some other way. Check ai:endpoint (or ai:baseurl) in <config>/waveai.json against the provider's current base URL and repoint the mode there; the config watcher applies it without a restart. Note Wave's endpoint spellings are not in the shared dead-host scan's key set, so this class reaches the operator through a recorded response. No configuration change was made."
+        }
+        FailureClass::ProviderQuotaExhausted => {
+            "The 402 or spend-limit 429 is the provider's hard block, not a Wave limit and not a throttle: Wave reads no x-ratelimit-* or retry-after header, so nothing on this machine clears it by waiting on a timer. Go to the provider's own billing console — the account behind the mode's ai:apitoken — and top up, raise the spend limit, or wait for the period to reset there. No configuration change was made and none would help."
+        }
+        _ => {
+            "Read the reported Wave message and the config parts under WAVETERM_CONFIG_HOME (default ~/.waveterm/config): the app keeps running on its embedded defaults with the failing part dropped, so the fix is in the part named by the error. No configuration change was made."
+        }
     }
 }
 
@@ -408,9 +422,21 @@ mod tests {
         // stops it outright except the provider's own hard block; nothing is
         // self-healed, because Wave owns no restore source.
         assert!(adapter.self_heals.is_empty());
-        assert!(adapter.degrades_silently.contains(&FailureClass::ConfigCorrupt));
-        assert!(adapter.degrades_silently.contains(&FailureClass::PartialWrite));
-        assert!(adapter.degrades_silently.contains(&FailureClass::PathRelocated));
+        assert!(
+            adapter
+                .degrades_silently
+                .contains(&FailureClass::ConfigCorrupt)
+        );
+        assert!(
+            adapter
+                .degrades_silently
+                .contains(&FailureClass::PartialWrite)
+        );
+        assert!(
+            adapter
+                .degrades_silently
+                .contains(&FailureClass::PathRelocated)
+        );
         assert!(
             adapter
                 .degrades_silently
@@ -436,17 +462,41 @@ mod tests {
     fn every_artifact_declares_only_the_evidence_it_has() {
         let adapter = wave("/nonexistent-home");
         for artifact in &adapter.artifacts {
-            assert!(artifact.backups.is_none(), "{}: Wave keeps no backup set", artifact.id);
-            assert!(artifact.schema.is_none(), "{}: no version or migration marker", artifact.id);
+            assert!(
+                artifact.backups.is_none(),
+                "{}: Wave keeps no backup set",
+                artifact.id
+            );
+            assert!(
+                artifact.schema.is_none(),
+                "{}: no version or migration marker",
+                artifact.id
+            );
             assert!(
                 artifact.retention_days.is_none() && artifact.retention_setting.is_none(),
                 "{}: no retention window is documented",
                 artifact.id
             );
-            assert!(artifact.lock_name.is_none(), "{}: no lock file naming", artifact.id);
-            assert!(artifact.db_error_code.is_none(), "{}: no database store", artifact.id);
-            assert!(artifact.env_rows.is_empty(), "{}: no NAME=value file", artifact.id);
-            assert!(artifact.mcp_entry_key.is_none(), "{}: no MCP surface", artifact.id);
+            assert!(
+                artifact.lock_name.is_none(),
+                "{}: no lock file naming",
+                artifact.id
+            );
+            assert!(
+                artifact.db_error_code.is_none(),
+                "{}: no database store",
+                artifact.id
+            );
+            assert!(
+                artifact.env_rows.is_empty(),
+                "{}: no NAME=value file",
+                artifact.id
+            );
+            assert!(
+                artifact.mcp_entry_key.is_none(),
+                "{}: no MCP surface",
+                artifact.id
+            );
             assert!(
                 artifact.trust_fingerprint_key.is_none() && artifact.trust_classes.is_empty(),
                 "{}: no trust store",
@@ -497,7 +547,10 @@ mod tests {
             )),
             "the Windows default: {windows}"
         );
-        assert!(wave_config_dir("", false).is_empty(), "no home is no target");
+        assert!(
+            wave_config_dir("", false).is_empty(),
+            "no home is no target"
+        );
         assert!(wave_config_dir("", true).is_empty());
         assert!(
             !unix.contains("Library"),
@@ -537,10 +590,7 @@ mod tests {
         let adapter = wave("/nonexistent-home");
         let settings = adapter.artifacts[0].clone();
         let moved = Probe {
-            env: vec![(
-                CONFIG_HOME_VAR.to_string(),
-                "/opt/wave-config".to_string(),
-            )],
+            env: vec![(CONFIG_HOME_VAR.to_string(), "/opt/wave-config".to_string())],
             ..Probe::bare()
         };
         assert_eq!(
@@ -641,22 +691,14 @@ mod tests {
         std::fs::write(&settings, "{\"ai:preset\": \"ai@global\",}").unwrap();
         let adapter = wave(&root);
         assert_eq!(
-            crate::recovery::classify::classify_with(
-                &adapter.artifacts[0],
-                &root,
-                &Probe::bare(),
-            ),
+            crate::recovery::classify::classify_with(&adapter.artifacts[0], &root, &Probe::bare(),),
             Some(FailureClass::ConfigCorrupt),
             "a trailing comma fails the parse and is reported"
         );
 
         std::fs::write(&settings, "{\"ai:preset\": \"ai@global\"").unwrap();
         assert_eq!(
-            crate::recovery::classify::classify_with(
-                &adapter.artifacts[0],
-                &root,
-                &Probe::bare(),
-            ),
+            crate::recovery::classify::classify_with(&adapter.artifacts[0], &root, &Probe::bare(),),
             Some(FailureClass::PartialWrite),
             "a file that stops mid-structure is the writer's debris, not corruption"
         );
@@ -688,7 +730,10 @@ mod tests {
             &logger,
         );
 
-        assert_eq!(outcome.repaired, 0, "nothing is restored: Wave owns no backup");
+        assert_eq!(
+            outcome.repaired, 0,
+            "nothing is restored: Wave owns no backup"
+        );
         assert!(outcome.failed.is_empty(), "and nothing fails");
         assert_eq!(outcome.findings.len(), 1, "one detection is reported");
         assert!(
@@ -781,7 +826,10 @@ mod tests {
             .chain(adapter.fatal.iter());
         for class in declared {
             let action = operator_action(*class).to_ascii_lowercase();
-            assert!(action.len() > 60, "{class}: name the action and the destination");
+            assert!(
+                action.len() > 60,
+                "{class}: name the action and the destination"
+            );
             assert!(
                 [
                     "no configuration change was made",

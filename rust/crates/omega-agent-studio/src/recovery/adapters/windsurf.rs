@@ -60,44 +60,46 @@ pub fn windsurf(home: &str) -> Adapter {
     Adapter {
         slug: "windsurf",
         display: "Windsurf",
-        artifacts: vec![Artifact {
-            id: "mcp",
-            path: home_path(&windsurf_dir, "mcp_config.json"),
-            shape: Shape::Json,
-            gate_installed: true,
-            // The documented registration map, and the remote arm's key is
-            // `serverUrl`, not `url` (behaviours.md:41-42;
-            // verify/research/PLUGIN-MCP-SURFACE.md §9).
-            mcp_entry_key: Some("mcpServers"),
-            ..Artifact::bare()
-        },
-        Artifact {
-            // The fork's own SQLite state store. A wrong header, a failed
-            // integrity check or a held lock is how a fork of this family fails
-            // to start, and rule 52 keeps it user-toggled: the tool snapshots
-            // and reports, and never rebuilds a store from rows.
-            id: "state-db",
-            path: home_path(&windsurf_dir, "User/globalStorage/state.vscdb"),
-            shape: Shape::Sqlite,
-            gate_installed: true,
-            ..Artifact::bare()
-        },
-        Artifact {
-            // `~/.windsurf/worktrees/<repo_name>` — the one Windsurf path in the
-            // corpus that is *not* under `~/.codeium/`, which is itself a
-            // contradiction the docs never resolve. Each workspace keeps up to
-            // 20, cleaned up oldest-accessed-first, and "if you manually delete
-            // a Cascade conversation, Devin Desktop will automatically delete
-            // the associated worktree" (behaviours.md:55) — so the client
-            // destroys its own evidence and no retention window is documented,
-            // which is why this arm has no age predicate and reports instead.
-            id: "worktrees",
-            path: home_path(home, ".windsurf/worktrees"),
-            shape: Shape::Json,
-            gate_installed: false,
-            irreversible: true,
-            ..Artifact::bare()
-        }],
+        artifacts: vec![
+            Artifact {
+                id: "mcp",
+                path: home_path(&windsurf_dir, "mcp_config.json"),
+                shape: Shape::Json,
+                gate_installed: true,
+                // The documented registration map, and the remote arm's key is
+                // `serverUrl`, not `url` (behaviours.md:41-42;
+                // verify/research/PLUGIN-MCP-SURFACE.md §9).
+                mcp_entry_key: Some("mcpServers"),
+                ..Artifact::bare()
+            },
+            Artifact {
+                // The fork's own SQLite state store. A wrong header, a failed
+                // integrity check or a held lock is how a fork of this family fails
+                // to start, and rule 52 keeps it user-toggled: the tool snapshots
+                // and reports, and never rebuilds a store from rows.
+                id: "state-db",
+                path: home_path(&windsurf_dir, "User/globalStorage/state.vscdb"),
+                shape: Shape::Sqlite,
+                gate_installed: true,
+                ..Artifact::bare()
+            },
+            Artifact {
+                // `~/.windsurf/worktrees/<repo_name>` — the one Windsurf path in the
+                // corpus that is *not* under `~/.codeium/`, which is itself a
+                // contradiction the docs never resolve. Each workspace keeps up to
+                // 20, cleaned up oldest-accessed-first, and "if you manually delete
+                // a Cascade conversation, Devin Desktop will automatically delete
+                // the associated worktree" (behaviours.md:55) — so the client
+                // destroys its own evidence and no retention window is documented,
+                // which is why this arm has no age predicate and reports instead.
+                id: "worktrees",
+                path: home_path(home, ".windsurf/worktrees"),
+                shape: Shape::Json,
+                gate_installed: false,
+                irreversible: true,
+                ..Artifact::bare()
+            },
+        ],
         self_heals: vec![],
         degrades_silently: vec![
             FailureClass::StateLoss,
@@ -451,7 +453,7 @@ pub fn operator_action(class: FailureClass) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::classify::{classify_with, Probe};
+    use crate::recovery::classify::{Probe, classify_with};
 
     /// A home that belongs to no machine (AGENTS.md rule 26: no operator
     /// username, no absolute path from one host).
@@ -648,9 +650,7 @@ mod tests {
         std::fs::write(&state.path, b"SQLite format 3\0").expect("the store");
         assert_eq!(classify_with(state, &home, &Probe::bare()), None);
         assert!(
-            !adapter
-                .self_heals
-                .contains(&FailureClass::SessionDbCorrupt),
+            !adapter.self_heals.contains(&FailureClass::SessionDbCorrupt),
             "a session database is irreversible state and stays user-toggled"
         );
     }
@@ -674,9 +674,7 @@ mod tests {
                 "{sentence}"
             );
             let closing = match block.vocabulary {
-                Vocabulary::Provider => {
-                    "No configuration change was made and none would help."
-                }
+                Vocabulary::Provider => "No configuration change was made and none would help.",
                 Vocabulary::Software => "No configuration change was made.",
             };
             assert!(sentence.ends_with(closing), "{sentence}");
@@ -691,9 +689,8 @@ mod tests {
     #[test]
     fn a_plan_gate_is_never_a_rate_limit_and_a_rate_limit_is_never_a_plan_gate() {
         for block in HARD_BLOCKS {
-            let joined =
-                format!("{} {} {}", block.condition, block.action, block.destination)
-                    .to_ascii_lowercase();
+            let joined = format!("{} {} {}", block.condition, block.action, block.destination)
+                .to_ascii_lowercase();
             assert!(
                 !joined.contains("rate limit") && !joined.contains("capacity"),
                 "a hard block that clears itself is not a hard block: {joined}"
@@ -751,8 +748,9 @@ mod tests {
             FailureClass::ProviderQuotaExhausted,
         ] {
             let sentence = operator_action(class).expect("a named destination");
-            assert!(sentence.ends_with("No configuration change was made.")
-                || sentence.ends_with("No configuration change was made and none would help."),
+            assert!(
+                sentence.ends_with("No configuration change was made.")
+                    || sentence.ends_with("No configuration change was made and none would help."),
                 "{sentence}"
             );
         }

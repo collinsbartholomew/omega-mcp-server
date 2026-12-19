@@ -449,7 +449,10 @@ mod tests {
             "credentials",
             "relocation",
         ] {
-            assert!(ids.contains(&expected), "{expected} is a documented surface");
+            assert!(
+                ids.contains(&expected),
+                "{expected} is a documented surface"
+            );
         }
     }
 
@@ -527,10 +530,8 @@ mod tests {
         let home = dir.path().to_string_lossy().into_owned();
         let adapter = junie(&home);
         let mcp = artifact(&adapter, "mcp");
-        std::fs::create_dir_all(
-            std::path::Path::new(&mcp.path).parent().expect("parent"),
-        )
-        .expect("dir");
+        std::fs::create_dir_all(std::path::Path::new(&mcp.path).parent().expect("parent"))
+            .expect("dir");
         std::fs::write(
             &mcp.path,
             br#"{"mcpServers":{"junie-local":{"command":"junie-mcp-server-that-does-not-exist"}}}"#,

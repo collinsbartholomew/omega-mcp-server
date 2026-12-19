@@ -40,7 +40,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::recovery::adapters::{Artifact, Adapter, SchemaFacts, Shape, home_path};
+use crate::recovery::adapters::{Adapter, Artifact, SchemaFacts, Shape, home_path};
 use crate::recovery::registry::FailureClass;
 
 /// The magic the first sixteen bytes of every SQLite store carry.
@@ -152,49 +152,54 @@ pub fn copilot_chat(home: &str) -> Adapter {
     Adapter {
         slug: "copilot-chat",
         display: "Copilot Chat",
-        artifacts: vec![Artifact {
-            id: "settings",
-            path: settings,
-            // An IDE property the host owns: writing it means guessing VS Code's
-            // own serialisation across its default ← user ← workspace ← folder
-            // precedence, so the shape's ceiling is a report.
-            shape: Shape::IdeProperty,
-            gate_installed: true,
-            schema: Some(SchemaFacts {
-                version_keys: &[],
-                current_version: "",
-                legacy_keys: MIGRATED_SETTING_KEYS,
-                migration_marker: None,
-                marker_required: false,
-            }),
-            ..Artifact::bare()
-        },
-        Artifact {
-            id: "credentials",
-            path: home_path(&credentials, "hosts.json"),
-            // A secret store the tool may only check for presence. The host-name
-            // key is inferred from the file's own name, not verified in the
-            // corpus, and the shared detector needs an *empty* value at that key
-            // to fire — so a wrong guess is inert rather than a false finding.
-            shape: Shape::SecretStore,
-            gate_installed: true,
-            credential_keys: CREDENTIAL_KEYS,
-            ..Artifact::bare()
-        },
-        Artifact {
-            id: "credential-db",
-            path: home_path(&credentials, "auth.db"),
-            // A secret store, not `Sqlite`: the only `SESSION-DB-CORRUPT` licence
-            // is crush.db's compare-and-swap row repair, and rule 52 forbids
-            // applying a data-plane verb to a credential. The header check lives
-            // in this module's own [`credential_state`] and routes to
-            // `CREDENTIAL-INVALID`, which carries no verb.
-            shape: Shape::SecretStore,
-            gate_installed: true,
-            ..Artifact::bare()
-        }],
+        artifacts: vec![
+            Artifact {
+                id: "settings",
+                path: settings,
+                // An IDE property the host owns: writing it means guessing VS Code's
+                // own serialisation across its default ← user ← workspace ← folder
+                // precedence, so the shape's ceiling is a report.
+                shape: Shape::IdeProperty,
+                gate_installed: true,
+                schema: Some(SchemaFacts {
+                    version_keys: &[],
+                    current_version: "",
+                    legacy_keys: MIGRATED_SETTING_KEYS,
+                    migration_marker: None,
+                    marker_required: false,
+                }),
+                ..Artifact::bare()
+            },
+            Artifact {
+                id: "credentials",
+                path: home_path(&credentials, "hosts.json"),
+                // A secret store the tool may only check for presence. The host-name
+                // key is inferred from the file's own name, not verified in the
+                // corpus, and the shared detector needs an *empty* value at that key
+                // to fire — so a wrong guess is inert rather than a false finding.
+                shape: Shape::SecretStore,
+                gate_installed: true,
+                credential_keys: CREDENTIAL_KEYS,
+                ..Artifact::bare()
+            },
+            Artifact {
+                id: "credential-db",
+                path: home_path(&credentials, "auth.db"),
+                // A secret store, not `Sqlite`: the only `SESSION-DB-CORRUPT` licence
+                // is crush.db's compare-and-swap row repair, and rule 52 forbids
+                // applying a data-plane verb to a credential. The header check lives
+                // in this module's own [`credential_state`] and routes to
+                // `CREDENTIAL-INVALID`, which carries no verb.
+                shape: Shape::SecretStore,
+                gate_installed: true,
+                ..Artifact::bare()
+            },
+        ],
         self_heals: vec![FailureClass::SchemaDrift],
-        degrades_silently: vec![FailureClass::CredentialInvalid, FailureClass::ProviderQuotaExhausted],
+        degrades_silently: vec![
+            FailureClass::CredentialInvalid,
+            FailureClass::ProviderQuotaExhausted,
+        ],
         fatal: vec![],
         unresearched: false,
     }
@@ -443,8 +448,8 @@ pub const SETTING_ROWS: &[SettingRow] = &[
     SettingRow {
         key: "github.copilot.chat.localeOverride",
         values: &[
-            "auto", "en", "fr", "it", "de", "es", "ru", "zh-CN", "zh-TW", "ja", "ko", "cs", "pt-br",
-            "tr", "pl",
+            "auto", "en", "fr", "it", "de", "es", "ru", "zh-CN", "zh-TW", "ja", "ko", "cs",
+            "pt-br", "tr", "pl",
         ],
         default: Some("auto"),
     },
@@ -546,16 +551,18 @@ pub fn jsonc_document(text: &str) -> Option<serde_json::Value> {
 /// layer.
 pub fn debug_endpoint_override(text: &str) -> Option<String> {
     let document = jsonc_document(text)?;
-    ["github.copilot.chat.advanced.debug.overrideCapiUrl",
-     "github.copilot.chat.advanced.debug.overrideProxyUrl"]
-        .iter()
-        .find_map(|key| {
-            document
-                .get(*key)
-                .and_then(|value| value.as_str())
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_string)
-        })
+    [
+        "github.copilot.chat.advanced.debug.overrideCapiUrl",
+        "github.copilot.chat.advanced.debug.overrideProxyUrl",
+    ]
+    .iter()
+    .find_map(|key| {
+        document
+            .get(*key)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// The dead-provider registry's own words for a base URL, or `None`.
@@ -671,7 +678,10 @@ mod tests {
         ] {
             let route = state.route_out();
             assert!(route.contains("Sign in with GitHub"), "{route}");
-            assert!(route.ends_with("No configuration change was made."), "{route}");
+            assert!(
+                route.ends_with("No configuration change was made."),
+                "{route}"
+            );
             assert_eq!(state.is_usable(), false);
         }
         assert!(CredentialState::Whole.is_usable());
@@ -695,7 +705,11 @@ mod tests {
             CredentialState::Truncated { file: "hosts.json" },
             "the half-written token"
         );
-        std::fs::write(dir.path().join("hosts.json"), b"{\"github.com\": \"gho_x\"}").expect("write");
+        std::fs::write(
+            dir.path().join("hosts.json"),
+            b"{\"github.com\": \"gho_x\"}",
+        )
+        .expect("write");
         assert_eq!(
             credential_state(dir.path().to_string_lossy().as_ref()),
             CredentialState::Whole,
@@ -720,7 +734,10 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("en")
         );
-        assert_eq!(legacy_setting_keys(&text, &["github.copilot.chat.localeOverride"]).len(), 1);
+        assert_eq!(
+            legacy_setting_keys(&text, &["github.copilot.chat.localeOverride"]).len(),
+            1
+        );
     }
 
     /// A value outside its declared domain is reported with both what the file

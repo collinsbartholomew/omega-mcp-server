@@ -120,80 +120,82 @@ pub fn aider(home: &str) -> Adapter {
     Adapter {
         slug: "aider",
         display: "Aider",
-        artifacts: vec![Artifact {
-            id: "config",
-            path: aider_config_path(home),
-            // `.aider.conf.yml` is YAML, so the declared shape is the shape the
-            // client parses: a semantic check under the right grammar, and the
-            // `yes:` footgun is a line scan rather than a parse.
-            shape: Shape::Yaml,
-            // Aider documents no backup of its own, so a repair has nothing to
-            // restore from and the class reports manual: fixing this file is the
-            // operator's, never the tool's.
-            gate_installed: true,
-            ..Artifact::bare()
-        },
-        Artifact {
-            id: "model-settings",
-            path: aider_model_settings_path(home),
-            // `.aider.model.settings.yml` is YAML, and it is the file whose
-            // deep-merged `extra_params` can carry an `api_base`: the endpoint
-            // surface for a custom base URL, as well as the file whose bad YAML
-            // aborts startup.
-            shape: Shape::Yaml,
-            gate_installed: true,
-            ..Artifact::bare()
-        },
-        Artifact {
-            id: "model-metadata",
-            path: aider_model_metadata_path(home),
-            // `.aider.model.metadata.json` is JSON5. The declared shape is the
-            // closest the registry carries; a JSON5 file with comments or
-            // trailing commas parses under aider's reader and not under the
-            // registry's, so a comment-bearing metadata file is a
-            // false-positive risk this record declares and documents rather
-            // than a file the tool refuses to name.
-            shape: Shape::Json,
-            gate_installed: true,
-            ..Artifact::bare()
-        },
-        Artifact {
-            id: "model-cache",
-            path: aider_model_cache_path(home),
-            // The one home-scoped data store aider fetches and keeps: litellm's
-            // model_prices_and_context_window.json, cached with a 24h TTL and
-            // refetched from raw.githubusercontent.com on expiry
-            // (`behaviours.md:43`). A truncated or truncated-tail cache is the
-            // "expected file gone or truncated" runtime failure, and its remedy
-            // differs from the configs': delete the cache, because an absent
-            // entry only degrades to `Warning for {model}: Unknown context window
-            // size and costs, using sane defaults.` (`messages.md:42`,
-            // `behaviours.md:53`).
-            shape: Shape::Json,
-            gate_installed: true,
-            ..Artifact::bare()
-        },
-        Artifact {
-            id: "credentials",
-            path: aider_oauth_keys_path(home),
-            // `~/.aider/oauth-keys.env` is the file-backed key store: the
-            // OAuth-acquired keys live there, and the home/git-root/cwd `.env`
-            // files load after it with `override=True`, so a repo-local `.env`
-            // can restate a key and beat it (`behaviours.md:40,87`).
-            // Presence-checked only: a credential is never written, copied,
-            // migrated or blanked by the tool.
-            shape: Shape::SecretStore,
-            gate_installed: true,
-            credential_keys: &[
-                "OPENROUTER_API_KEY",
-                "OPENAI_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "GEMINI_API_KEY",
-                "DEEPSEEK_API_KEY",
-                "GITHUB_COPILOT_TOKEN",
-            ],
-            ..Artifact::bare()
-        }],
+        artifacts: vec![
+            Artifact {
+                id: "config",
+                path: aider_config_path(home),
+                // `.aider.conf.yml` is YAML, so the declared shape is the shape the
+                // client parses: a semantic check under the right grammar, and the
+                // `yes:` footgun is a line scan rather than a parse.
+                shape: Shape::Yaml,
+                // Aider documents no backup of its own, so a repair has nothing to
+                // restore from and the class reports manual: fixing this file is the
+                // operator's, never the tool's.
+                gate_installed: true,
+                ..Artifact::bare()
+            },
+            Artifact {
+                id: "model-settings",
+                path: aider_model_settings_path(home),
+                // `.aider.model.settings.yml` is YAML, and it is the file whose
+                // deep-merged `extra_params` can carry an `api_base`: the endpoint
+                // surface for a custom base URL, as well as the file whose bad YAML
+                // aborts startup.
+                shape: Shape::Yaml,
+                gate_installed: true,
+                ..Artifact::bare()
+            },
+            Artifact {
+                id: "model-metadata",
+                path: aider_model_metadata_path(home),
+                // `.aider.model.metadata.json` is JSON5. The declared shape is the
+                // closest the registry carries; a JSON5 file with comments or
+                // trailing commas parses under aider's reader and not under the
+                // registry's, so a comment-bearing metadata file is a
+                // false-positive risk this record declares and documents rather
+                // than a file the tool refuses to name.
+                shape: Shape::Json,
+                gate_installed: true,
+                ..Artifact::bare()
+            },
+            Artifact {
+                id: "model-cache",
+                path: aider_model_cache_path(home),
+                // The one home-scoped data store aider fetches and keeps: litellm's
+                // model_prices_and_context_window.json, cached with a 24h TTL and
+                // refetched from raw.githubusercontent.com on expiry
+                // (`behaviours.md:43`). A truncated or truncated-tail cache is the
+                // "expected file gone or truncated" runtime failure, and its remedy
+                // differs from the configs': delete the cache, because an absent
+                // entry only degrades to `Warning for {model}: Unknown context window
+                // size and costs, using sane defaults.` (`messages.md:42`,
+                // `behaviours.md:53`).
+                shape: Shape::Json,
+                gate_installed: true,
+                ..Artifact::bare()
+            },
+            Artifact {
+                id: "credentials",
+                path: aider_oauth_keys_path(home),
+                // `~/.aider/oauth-keys.env` is the file-backed key store: the
+                // OAuth-acquired keys live there, and the home/git-root/cwd `.env`
+                // files load after it with `override=True`, so a repo-local `.env`
+                // can restate a key and beat it (`behaviours.md:40,87`).
+                // Presence-checked only: a credential is never written, copied,
+                // migrated or blanked by the tool.
+                shape: Shape::SecretStore,
+                gate_installed: true,
+                credential_keys: &[
+                    "OPENROUTER_API_KEY",
+                    "OPENAI_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "GEMINI_API_KEY",
+                    "DEEPSEEK_API_KEY",
+                    "GITHUB_COPILOT_TOKEN",
+                ],
+                ..Artifact::bare()
+            },
+        ],
         // Nothing self-heals: aider documents no recovery of its own that
         // resets or restores anything. Its own retry loop covers the provider
         // half (a rate-limited provider clears itself; the registry's classes
@@ -287,8 +289,7 @@ pub fn config_file_says_yes(text: &str) -> bool {
 /// has no source here — aider documents no backup or quarantine — so this
 /// string is the route out, and it also says why deleting the config is not
 /// one (`select_default_model` returns falsy with no model, exit 1).
-pub const OPERATOR_ACTION_CONFIG_CORRUPT: &str =
-    "Operator action required: a config file does not parse, so aider exits 1 before the \
+pub const OPERATOR_ACTION_CONFIG_CORRUPT: &str = "Operator action required: a config file does not parse, so aider exits 1 before the \
      session starts. Aider names the file itself: `Error loading aider model settings: {e}` \
      for `~/.aider.model.settings.yml`, `Error loading model metadata models: {e}` for \
      `~/.aider.model.metadata.json`, and a YAML `yes:` key is reported as \
@@ -312,8 +313,7 @@ pub const OPERATOR_ACTION_CONFIG_CORRUPT: &str =
 /// (its device flow) rather than a generic "set a key". Nothing here is a
 /// subscription, a plan or a quota — a bad key is a client-side state, and the
 /// provider's `AuthenticationError` is what relayed it.
-pub const OPERATOR_ACTION_CREDENTIAL_INVALID: &str =
-    "Operator action required: aider could not authenticate the key. Its own catalogue \
+pub const OPERATOR_ACTION_CREDENTIAL_INVALID: &str = "Operator action required: aider could not authenticate the key. Its own catalogue \
      prints `The API provider is not able to authenticate you. Check your API key.` for an \
      `AuthenticationError` and `Permission was denied. Check your API key and/or \
      credentials.` for a `PermissionDeniedError`, and neither is retried. Re-enter the key \
@@ -338,8 +338,7 @@ pub const OPERATOR_ACTION_CREDENTIAL_INVALID: &str =
 /// in the operator's config, the registry's own words are the reason, and the
 /// route out is the base-URL channel that carries it. This is never phrased as
 /// a client crash, and the tool never repoints a correct config.
-pub const OPERATOR_ACTION_PROVIDER_ENDPOINT_DEAD: &str =
-    "Operator action required: a provider in aider's configuration names an endpoint that \
+pub const OPERATOR_ACTION_PROVIDER_ENDPOINT_DEAD: &str = "Operator action required: a provider in aider's configuration names an endpoint that \
      is gone — the offline registry's own words for that host are the reason, quoted in \
      the finding. Aider reaches it through any channel that sets a base URL: \
      `openai-api-base:` in `~/.aider.conf.yml`, `--openai-api-base <url>`, \
@@ -357,8 +356,7 @@ pub const OPERATOR_ACTION_PROVIDER_ENDPOINT_DEAD: &str =
 /// provider owns and the client's own catalogue quote. It says nothing about
 /// subscriptions or plans aider cannot see; it names credits, the billing page,
 /// and why no wait clears it.
-pub const OPERATOR_ACTION_PROVIDER_QUOTA_EXHAUSTED: &str =
-    "Operator action required: the account's quota or balance with the provider is \
+pub const OPERATOR_ACTION_PROVIDER_QUOTA_EXHAUSTED: &str = "Operator action required: the account's quota or balance with the provider is \
      exhausted. Aider's own catalogue names the case: an `APIError` carrying \
      `\"insufficient credits\"` and `\"code\":402` prints `Insufficient credits with the \
      API provider. Please add credits.` and is not retried. Add credits at that \
@@ -470,7 +468,9 @@ mod tests {
         // (`status-codes.md:31-33`), so it stops the client.
         assert_eq!(adapter.fatal, vec![FailureClass::ConfigCorrupt]);
         assert!(
-            !adapter.degrades_silently.contains(&FailureClass::ConfigCorrupt),
+            !adapter
+                .degrades_silently
+                .contains(&FailureClass::ConfigCorrupt),
             "a corrupt config is not a silent degrader"
         );
         // Aider documents no recovery of its own: no backup, quarantine,
@@ -573,19 +573,29 @@ mod tests {
             config.contains(".aider.model.settings.yml"),
             "the file aider names in its own error"
         );
-        assert!(config.contains("No configuration change was made."), "{config}");
+        assert!(
+            config.contains("No configuration change was made."),
+            "{config}"
+        );
 
         let credential = operator_action(FailureClass::CredentialInvalid).expect("named");
-        assert!(credential.contains("--api-key provider=key"), "{credential}");
+        assert!(
+            credential.contains("--api-key provider=key"),
+            "{credential}"
+        );
         assert!(
             credential.contains("<PROVIDER>_API_KEY"),
             "the env-var channel is named, not gestured at"
         );
         assert!(
-            credential.contains("The API provider is not able to authenticate you. Check your API key."),
+            credential
+                .contains("The API provider is not able to authenticate you. Check your API key."),
             "{credential}"
         );
-        assert!(credential.contains("No configuration change was made."), "{credential}");
+        assert!(
+            credential.contains("No configuration change was made."),
+            "{credential}"
+        );
 
         let endpoint = operator_action(FailureClass::ProviderEndpointDead).expect("named");
         assert!(endpoint.contains("--openai-api-base"), "{endpoint}");

@@ -125,11 +125,7 @@ pub fn static_oauth(client_id: &str, secret_env: &str, scopes: &[String]) -> Val
 /// A slug the inventory does not carry yields [`Descriptor::unknown`], which
 /// refuses with an empty path.
 #[must_use]
-pub fn descriptor_for(
-    inventory: &[SoftwareTarget],
-    home: &str,
-    platform: Platform,
-) -> Descriptor {
+pub fn descriptor_for(inventory: &[SoftwareTarget], home: &str, platform: Platform) -> Descriptor {
     let mut descriptor = Descriptor::lookup(inventory, SLUG, home, platform);
     if descriptor.writable() {
         // Pinned rather than read from the entry: `WRITABLE-SURFACE.md` §C2 lists
@@ -243,7 +239,12 @@ mod tests {
         let path = format!("{home}/.cursor/mcp.json");
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Created, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Created,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(outcome.slice_status(), "created");
 
         let written = std::fs::read_to_string(&path).unwrap();
@@ -271,7 +272,12 @@ mod tests {
 
         // The renderer reports it and the writer refuses rather than writing a
         // shape the client does not read.
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         assert!(!std::path::Path::new(&path).exists(), "nothing was written");
     }
 
@@ -285,15 +291,27 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Updated, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
 
         let written = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert_eq!(parsed["builtinMcpServers"], json!({}));
         assert_eq!(parsed["toolCallServerName"], "cursor-internal");
-        assert_eq!(parsed["mcpServers"]["theirs"]["env"]["TOKEN"], "${env:THEIR_TOKEN}");
+        assert_eq!(
+            parsed["mcpServers"]["theirs"]["env"]["TOKEN"],
+            "${env:THEIR_TOKEN}"
+        );
         assert!(outcome.preserved.contains(&"builtinMcpServers".to_string()));
-        assert!(outcome.preserved.contains(&"toolCallServerName".to_string()));
+        assert!(
+            outcome
+                .preserved
+                .contains(&"toolCallServerName".to_string())
+        );
     }
 
     #[test]
@@ -306,7 +324,12 @@ mod tests {
         std::fs::write(&path, broken).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         let refusal = outcome.refused.expect("a refusal names why");
         assert!(refusal.reason.contains(&path), "{}", refusal.reason);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
@@ -339,16 +362,25 @@ mod tests {
 
         let untrusted =
             install_project(&d, &root.to_string_lossy(), false, None, &quiet()).unwrap();
-        assert_eq!(untrusted.status, WriteStatus::Refused, "{}", untrusted.summary());
+        assert_eq!(
+            untrusted.status,
+            WriteStatus::Refused,
+            "{}",
+            untrusted.summary()
+        );
         assert_eq!(
             untrusted.refused.map(|r| r.code),
             Some(RefusalCode::UntrustedProject)
         );
         assert!(!root.join(".cursor/mcp.json").exists());
 
-        let trusted =
-            install_project(&d, &root.to_string_lossy(), true, None, &quiet()).unwrap();
-        assert_eq!(trusted.status, WriteStatus::Created, "{}", trusted.summary());
+        let trusted = install_project(&d, &root.to_string_lossy(), true, None, &quiet()).unwrap();
+        assert_eq!(
+            trusted.status,
+            WriteStatus::Created,
+            "{}",
+            trusted.summary()
+        );
         assert!(root.join(".cursor/mcp.json").exists());
 
         // The user-global file was never touched by a project write.
@@ -390,7 +422,10 @@ mod tests {
         assert!(d.path.is_empty());
         let outcome = install_descriptor(&d, None, &quiet()).unwrap();
         assert_eq!(outcome.slice_status(), "refused");
-        assert_eq!(outcome.refused.map(|r| r.code), Some(RefusalCode::NotInInventory));
+        assert_eq!(
+            outcome.refused.map(|r| r.code),
+            Some(RefusalCode::NotInInventory)
+        );
         assert!(!std::path::Path::new(&format!("{home}/.cursor")).exists());
     }
 
@@ -404,6 +439,9 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            original
+        );
     }
 }

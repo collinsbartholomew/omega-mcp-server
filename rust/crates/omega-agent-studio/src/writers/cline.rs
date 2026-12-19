@@ -108,11 +108,7 @@ pub fn process_env(key: &str) -> String {
 /// This client's descriptor, reading the process environment for
 /// [`PATH_ENV_VAR`].
 #[must_use]
-pub fn descriptor_for(
-    inventory: &[SoftwareTarget],
-    home: &str,
-    platform: Platform,
-) -> Descriptor {
+pub fn descriptor_for(inventory: &[SoftwareTarget], home: &str, platform: Platform) -> Descriptor {
     descriptor_with(inventory, home, platform, &process_env)
 }
 
@@ -260,9 +256,13 @@ mod tests {
         let home = dir.path().to_string_lossy().to_string();
         let path = format!("{home}/.cline/cline_mcp_settings.json");
 
-        let outcome =
-            install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Created, "{}", outcome.summary());
+        let outcome = install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Created,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(outcome.slice_status(), "created");
 
         let written = std::fs::read_to_string(&path).unwrap();
@@ -340,9 +340,13 @@ mod tests {
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(&path, original).unwrap();
 
-        let outcome =
-            install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Updated, "{}", outcome.summary());
+        let outcome = install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
 
         let written = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
@@ -362,9 +366,13 @@ mod tests {
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(&path, broken).unwrap();
 
-        let outcome =
-            install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        let outcome = install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         let refusal = outcome.refused.expect("a refusal names why");
         assert!(refusal.reason.contains(&path), "{}", refusal.reason);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
@@ -377,13 +385,11 @@ mod tests {
         let home = dir.path().to_string_lossy().to_string();
         let path = format!("{home}/.cline/cline_mcp_settings.json");
 
-        let first =
-            install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
+        let first = install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
         assert_eq!(first.slice_status(), "created");
         let after_first = std::fs::read_to_string(&path).unwrap();
 
-        let second =
-            install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
+        let second = install(&[entry()], &home, Platform::Linux, None, None, &quiet()).unwrap();
         assert_eq!(second.slice_status(), "already-present");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after_first);
         assert_eq!(after_first.matches("\"omega\"").count(), 1);
@@ -429,7 +435,10 @@ mod tests {
         // The inventory does not carry the slug, so the descriptor refuses.
         let d = descriptor_with(&[], &home, Platform::Linux, &lookup);
         assert!(d.path.is_empty());
-        assert_eq!(d.refusal.as_ref().map(|r| r.code), Some(crate::writers::RefusalCode::NotInInventory));
+        assert_eq!(
+            d.refusal.as_ref().map(|r| r.code),
+            Some(crate::writers::RefusalCode::NotInInventory)
+        );
         let outcome = install_descriptor(&d, None, None, &quiet()).unwrap();
         assert_eq!(outcome.slice_status(), "refused");
         assert!(!std::path::Path::new(&override_path).exists());

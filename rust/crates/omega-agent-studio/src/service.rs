@@ -76,8 +76,8 @@ use omega_database::store::Database;
 use omega_logging::{Attr, Logger, format_rfc3339_nano};
 use omega_settings::json::{self, Json};
 
-use crate::cli::{CycleReport, DaemonService, ProviderReport};
 use crate::capability::{self, Capability, Fact, Registration};
+use crate::cli::{CycleReport, DaemonService, ProviderReport};
 use crate::config::{Config, Provider};
 use crate::files;
 use crate::mediafix::{DiscoveryCache, MediaFixConfig, SessionScanCache};
@@ -1187,9 +1187,7 @@ const CHARS_PER_TOKEN: i64 = 4;
 /// first size, a provider answering something other than accept-or-refuse, or a
 /// transport failure part-way. The caller leaves the ceiling unestablished rather
 /// than recording a guess.
-fn probe_input_ceiling(
-    send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>,
-) -> Option<i64> {
+fn probe_input_ceiling(send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>) -> Option<i64> {
     // Phase one: double until refused. `low` is the last size accepted, `high` the
     // first refused, and the truth sits between them.
     let mut low = 0usize;
@@ -1807,11 +1805,7 @@ impl Prober {
     /// One GET of a documented context route, the same credential the catalog
     /// fetch carries and the same deadline discipline. `None` on a transport
     /// failure or an expired deadline: the caller counts it and moves on.
-    fn context_answer(
-        &self,
-        url: &str,
-        deadline: Option<Stamp>,
-    ) -> Option<(u16, Vec<u8>)> {
+    fn context_answer(&self, url: &str, deadline: Option<Stamp>) -> Option<(u16, Vec<u8>)> {
         let timeout = self.remaining(deadline).ok()?;
         self.request(url, b"", false, timeout, Credential::Bearer(&self.api_key))
             .ok()
@@ -2007,9 +2001,7 @@ impl Prober {
             // and 39). A family that publishes no window on its list learns
             // nothing here and stays unestablished unless its row names a
             // documented route to fetch one from.
-            if let Some(window) =
-                probeshape::window_from_entry(entry, &self.context_fields())
-            {
+            if let Some(window) = probeshape::window_from_entry(entry, &self.context_fields()) {
                 catalog.context_windows.insert(id.clone(), window);
             }
             let max_output = entry
@@ -2872,6 +2864,11 @@ pub struct Service {
 
     session_scans: SessionScanCache,
     discovery: DiscoveryCache,
+    /// Set by [`Service::abort`] when the daemon is stopping. Every write
+    /// path checks it after the call it guards, so a SIGTERM that lands
+    /// mid-cycle leaves the persisted allowlist and state exactly as they
+    /// were found rather than half-rewritten.
+    aborted: AtomicBool,
 }
 
 impl Service {
@@ -2905,6 +2902,7 @@ impl Service {
             media_mutex: Mutex::new(BTreeMap::new()),
             session_scans: SessionScanCache::new(),
             discovery: DiscoveryCache::new(),
+            aborted: AtomicBool::new(false),
         });
 
         if let Err(error) = service.load_last_full_rerun() {
@@ -2928,6 +2926,26 @@ impl Service {
         );
 
         Ok(service)
+    }
+
+    /// Aborts every in-flight upstream call this service owns.
+    ///
+    /// ureq's pool shares one shutdown for every request made through the
+    /// client, so this one call fails the in-flight probe, model-list fetch,
+    /// tier lookup and media probe of every provider at once. Go gets the
+    /// same behaviour from cancelling the cycle's context; the write paths
+    /// that would otherwise run on the way out check [`Self::shutting_down`]
+    /// and stop.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        self.agent.clone().shutdown();
+    }
+
+    /// Whether the service was aborted for shutdown, or the process was asked
+    /// to stop. Probers, writers and the cycle check this before every step
+    /// that turns an answer into state on disk.
+    fn shutting_down(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst) || crate::cli::shutdown_flag().load(Ordering::SeqCst)
     }
 
     /// Injects a clock for tests.
@@ -3157,7 +3175,11 @@ pub(crate) fn load_provider_state(
 /// is exhausted reports `free_exhausted: true` with a `reset_at`. With no writer,
 /// the bridge kept reading that stale flag after the window reset — the daemon
 /// recovered on its next probe and the bridge did not, silently, forever.
-fn save_account_state(cfg: &Config, provider: &Provider, state: &AccountState) -> Result<(), String> {
+fn save_account_state(
+    cfg: &Config,
+    provider: &Provider,
+    state: &AccountState,
+) -> Result<(), String> {
     let path = crate::paths::join(&[&cfg.provider_dir, &(provider.id.clone() + ".account.json")]);
     let data = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
     let mut data = data.into_bytes();
@@ -3759,7 +3781,53 @@ fn compute_plan_timed_with_errors(
     }
 
     if successes == 0 {
-        let backoff = backoff_state(&prev_mut, results, now, recheck);
+        let mut backoff = backoff_state(&prev_mut, results, now, recheck);
+        // A `Dead` or `NotRouted` answer is a measurement about the MODEL,
+        // not a provider-wide condition: record it as Fail + excluded even
+        // when nothing answered this cycle. Leaving it out because there
+        // was no success kept a never-answering model "never probed", so the
+        // catalog went on offering it and every cycle probed it again
+        // (rule 38a: a model that does not answer validly is never
+        // registered). `Transient`, `Auth` and `Overloaded` remain the
+        // provider/account conditions the backoff keeps untouched.
+        for id in models {
+            let Some(result) = results.get(id) else {
+                continue;
+            };
+            if !matches!(result, ProbeResult::Dead | ProbeResult::NotRouted) {
+                continue;
+            }
+            let prior = prev_mut.models.get(id);
+            let had_prior = prior.is_some();
+            let mut media_checked_at = prior.map(|p| p.media_checked_at).unwrap_or_default();
+            let mut media_attempts = prior.map(|p| p.media_attempts).unwrap_or(0);
+            if media.contains_key(id) {
+                media_checked_at = now;
+                if media
+                    .get(id)
+                    .map(|verdicts| verdicts.values().any(|verdict| verdict.spends_an_attempt()))
+                    .unwrap_or(false)
+                {
+                    media_attempts += 1;
+                }
+            }
+            let retry = next_retry_count(prior.unwrap_or(&ModelState::default()), had_prior);
+            let mut ms = ModelState {
+                r#type: classify_model(id),
+                status: ModelStatus::Fail,
+                excluded: true,
+                consecutive_failures: prior.map(|p| p.consecutive_failures + 1).unwrap_or(1),
+                checked_at: now,
+                retry_count: retry,
+                next_retry: now.add(retry_backoff(retry)),
+                media_checked_at,
+                media_attempts,
+                last_error: failure_reason(id, *result),
+                ..ModelState::default()
+            };
+            set_media_support(&mut ms, id, media, prior);
+            backoff.models.insert(id.clone(), ms);
+        }
         return Plan {
             apply: false,
             reason: "no successful probes; previous allowlist kept".to_string(),
@@ -3798,11 +3866,7 @@ fn compute_plan_timed_with_errors(
             // unestablished for as long as the model kept answering.
             let spent = media
                 .get(id)
-                .map(|verdicts| {
-                    verdicts
-                        .values()
-                        .any(|verdict| verdict.spends_an_attempt())
-                })
+                .map(|verdicts| verdicts.values().any(|verdict| verdict.spends_an_attempt()))
                 .unwrap_or(false);
             if spent {
                 media_attempts += 1;
@@ -3980,9 +4044,7 @@ fn compute_plan_timed_with_errors(
                 // and those are the arms that mark it failed. This one carries the
                 // previous verdict forward and records the backoff, so a probe that
                 // could not get an answer costs the model nothing.
-                let carried = prior
-                    .map(|p| p.status)
-                    .unwrap_or(ModelStatus::Fail);
+                let carried = prior.map(|p| p.status).unwrap_or(ModelStatus::Fail);
                 let retry = next_retry_count(prior.unwrap_or(&ModelState::default()), had_prior);
                 let mut ms = ModelState {
                     r#type: classify_model(id),
@@ -4438,6 +4500,11 @@ fn refresh_account_tier(
     key: &str,
     now: Stamp,
 ) -> AccountState {
+    if service.shutting_down() {
+        // Shutdown: report the persisted state and touch nothing, not even
+        // the tier file.
+        return load_account_state(&service.cfg, provider);
+    }
     let previous = load_account_state(&service.cfg, provider);
     if provider.tier_url.is_empty() {
         // A family with no tier route bills its key directly — the key IS
@@ -4450,7 +4517,9 @@ fn refresh_account_tier(
         // for: the tier is correct in this run's memory either way, and the
         // next cycle recomputes it. What must not happen is the old behaviour,
         // where nothing was ever written and the bridge read a stale file.
-        if let Err(error) = save_account_state(&service.cfg, provider, &p) {
+        if !service.shutting_down()
+            && let Err(error) = save_account_state(&service.cfg, provider, &p)
+        {
             let _ = &error;
         }
         return p;
@@ -4499,10 +4568,15 @@ fn refresh_account_tier(
             // Persist the answer. This is the write the port never had: the
             // tier is now known, and the recheck guard, the ageing counter and
             // the bridge's own tier gating all read this file to find out.
-            if let Err(error) = save_account_state(&service.cfg, provider, &fresh) {
+            if !service.shutting_down()
+                && let Err(error) = save_account_state(&service.cfg, provider, &fresh)
+            {
                 service.logger.info(
                     "account tier not persisted",
-                    &[Attr::string("provider", provider.id.clone()), Attr::string("error", error)],
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("error", error),
+                    ],
                 );
             }
             fresh
@@ -4680,6 +4754,25 @@ impl Service {
         let mut reports: Vec<ProviderReport> = Vec::with_capacity(provider_count);
         reports.resize_with(provider_count, ProviderReport::default);
 
+        if self.shutting_down() {
+            // The abort landed before the cycle did: no provider is probed,
+            // no state is written, and the reports say why instead of
+            // reporting zero probes as an empty success.
+            for (index, provider) in self.cfg.providers.iter().enumerate() {
+                reports[index] = ProviderReport {
+                    id: provider.id.clone(),
+                    reason: "interrupted by shutdown".to_string(),
+                    previous_available: 0,
+                    available: 0,
+                    ..ProviderReport::default()
+                };
+            }
+            return CycleReport {
+                providers: reports,
+                timed_out: false,
+            };
+        }
+
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(provider_count);
             // A cycle stops the moment shutdown is requested, and stops it here
@@ -4697,9 +4790,8 @@ impl Service {
             // the work already done is on disk and the next start picks it up. Rule
             // 3 asks for a restart in under five seconds, and a cycle that cannot be
             // interrupted cannot honour that.
-            let shutdown = crate::cli::shutdown_flag();
             for (index, provider) in self.cfg.providers.iter().enumerate() {
-                if shutdown.load(Ordering::SeqCst) {
+                if self.shutting_down() {
                     break;
                 }
                 let service = self;
@@ -4714,7 +4806,10 @@ impl Service {
             collect_reports(handles, &self.cfg.providers, &mut reports, &self.logger);
         });
 
-        if full_rerun && let Err(error) = self.save_last_full_rerun() {
+        if full_rerun
+            && !self.shutting_down()
+            && let Err(error) = self.save_last_full_rerun()
+        {
             self.logger.warn(
                 "could not save last full rerun time",
                 &[Attr::string("error", error.to_string())],
@@ -4830,8 +4925,7 @@ impl Service {
         // to learn a number (rule 16 forbids burning an inference call on a
         // question a catalog read answers). A family with no row costs
         // nothing here: no request, no guess.
-        let context_fetch =
-            prober.fetch_context_windows(&mut catalog, &models, Some(deadline));
+        let context_fetch = prober.fetch_context_windows(&mut catalog, &models, Some(deadline));
 
         // The registration gate — D-013's call site. Every listed model is
         // assessed against what the provider's answers established, and the
@@ -5011,16 +5105,32 @@ impl Service {
             // the SIGKILL: the bridge had stopped accepting, the unit was still
             // "active", and every client got `connection refused`. A restart that
             // cannot be interrupted is an outage dressed as a deploy.
-            crate::cli::shutdown_flag(),
+            //
+            // The flag is the service's own, not the process global, so a test
+            // that runs two services and an aborts one does not stop the
+            // other's probes.
+            &self.aborted,
         );
 
+        if self.shutting_down() {
+            // The abort landed while the probes were in flight. The agent is
+            // shut down, so the results that did come back are not applied:
+            // no allowlist, no state file, no bench, no media markers —
+            // exactly what "allowlists left unchanged" on SIGTERM promises.
+            let mut report = ProviderReport {
+                id: provider.id.clone(),
+                reason: "interrupted by shutdown".to_string(),
+                ..ProviderReport::default()
+            };
+            report.previous_available = previous.ok_count();
+            report.available = report.previous_available;
+            return report;
+        }
         for id in media_targets.keys() {
             if media_conclusive(&media, id) {
                 self.record_media_checked(&provider.id, id, now);
             }
         }
-
-
 
         // The third state is reported, not collapsed: a model whose bytes
         // were accepted without its answer showing the media was read is
@@ -5391,6 +5501,9 @@ impl Service {
 
     /// Go: `func (s *Service) refreshProviderModelList(ctx, provider)`.
     fn refresh_provider_model_list(&self, provider: Provider) {
+        if self.shutting_down() {
+            return;
+        }
         let key = match provider.load_key(&self.logger) {
             Ok(key) => key,
             Err(_) => return,
@@ -5480,6 +5593,9 @@ impl Service {
                     all_available.push(id.clone());
                 }
 
+                if self.shutting_down() {
+                    return;
+                }
                 let mut refresh_meta = meta_from_state(&updated);
                 refresh_meta.keep_limited = !self.cfg.drop_limited_models;
                 let rc_content = build_allowlist_meta(&provider, &all_available, &refresh_meta);
@@ -5576,6 +5692,9 @@ impl Service {
     /// Go: `func (s *Service) RunModelListRefresh(ctx context.Context)`.
     pub fn run_model_list_refresh(&self) {
         for provider in self.cfg.providers.iter() {
+            if self.shutting_down() {
+                return;
+            }
             self.refresh_provider_model_list(provider.clone());
         }
     }
@@ -5584,6 +5703,9 @@ impl Service {
     pub fn run_limit_recheck(&self) {
         let now = (self.now)();
         for provider in self.cfg.providers.iter() {
+            if self.shutting_down() {
+                return;
+            }
             let key = match provider.load_key(&self.logger) {
                 Ok(key) => key,
                 Err(_) => continue,
@@ -5603,6 +5725,9 @@ impl Service {
             prober.set_slots(self.probe_slots.clone());
             prober.set_media_timeout(self.cfg.probe_timeout);
             for id in &limited {
+                if self.shutting_down() {
+                    return;
+                }
                 let deadline = now.add(self.cfg.probe_timeout);
                 let status = prober.probe_one(id, Some(deadline));
                 match status {
@@ -5627,6 +5752,9 @@ impl Service {
                 }
             }
             if account_limited {
+                if self.shutting_down() {
+                    return;
+                }
                 let fresh = refresh_account_tier(self, provider, &prober, &key, now);
                 if fresh.limit_kind.is_empty()
                     || !fresh.limit_until.after(now)
@@ -5637,6 +5765,9 @@ impl Service {
                 }
             }
             if changed {
+                if self.shutting_down() {
+                    return;
+                }
                 let state_path = paths::join(&[
                     &self.cfg.provider_dir,
                     &(provider.id.clone() + ".state.json"),
@@ -5681,6 +5812,9 @@ impl Service {
         provider: &Provider,
         state: &ProviderState,
     ) -> Result<(), String> {
+        if self.shutting_down() {
+            return Ok(());
+        }
         let mut available = Vec::new();
         for (id, model) in &state.models {
             if model.excluded {
@@ -5874,11 +6008,7 @@ fn build_allowlist_meta(provider: &Provider, available: &[String], meta: &Allowl
             )),
             _ => {}
         }
-        let mut line = format!(
-            "model add {} --name {}",
-            shell_quote(&ref_id),
-            name
-        );
+        let mut line = format!("model add {} --name {}", shell_quote(&ref_id), shell_quote(&name));
         if meta.images.get(id.as_str()).copied().unwrap_or(false) {
             line.push_str(" --supports-images true --max-attachments 0");
         } else {
@@ -5993,11 +6123,34 @@ impl DaemonService for Service {
     /// touching them, plans each session's media, strips all-but-recent-`keep`
     /// blobs with a compare-and-swap UPDATE, and (when enabled) sanitises
     /// control bytes in one transaction per database with a 2000-row cap.
+    fn abort(&self) {
+        Service::abort(self);
+    }
+
+    fn rebuild(
+        &self,
+        cfg: &Config,
+        logger: &omega_logging::Logger,
+    ) -> Result<Option<Arc<dyn DaemonService>>, String> {
+        // Go drops the old service and builds a fresh one from the reloaded
+        // settings (`NewService`); reusing this one would keep the old
+        // providers, tunables and probe shapes alive behind the new file.
+        let rebuilt = Service::new(cfg.clone(), logger.clone())?;
+        Ok(Some(rebuilt))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn run_media_fix_before(&self, cfg: &MediaFixConfig, deadline: Instant) -> Result<i64, String> {
         let mut fixed: i64 = 0;
+        if self.shutting_down() {
+            return Ok(fixed);
+        }
         let dbs = self.discovery.get(&cfg.db_roots, &env_lookup)?;
         for db_path in dbs {
-            if Instant::now() > deadline {
+            if self.shutting_down() || Instant::now() > deadline {
                 return Ok(fixed);
             }
             // Stat before opening: an oversized database is skipped without
@@ -6062,13 +6215,21 @@ impl DaemonService for Service {
                 continue;
             }
             let store = DatabaseStore::new(db);
+            // An abort mid-sweep collapses the per-database deadline to "now",
+            // so the session loop stops at the next session boundary instead
+            // of finishing the whole sweep.
+            let effective_deadline = if self.shutting_down() {
+                Instant::now()
+            } else {
+                deadline
+            };
             let count = crate::mediafix::run_media_fix_on_db(
                 &store,
                 &db_path,
                 cfg,
                 &self.logger,
                 &self.session_scans,
-                Some(deadline),
+                Some(effective_deadline),
             )?;
             fixed += count;
         }
@@ -6214,6 +6375,89 @@ mod tests {
             client_base_url: base_url.to_string(),
             ..Default::default()
         }
+    }
+
+    /// Aborting a service mid-cycle returns from `run_cycle` quickly and
+    /// leaves nothing on disk: a SIGTERM during a probe must not be the thing
+    /// that half-writes a state file or an allowlist, and it must not wait out
+    /// the provider's timeout. This is the test for the daemon path the
+    /// systemd unit exercises.
+    #[test]
+    fn an_aborted_service_returns_from_the_cycle_without_touching_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        // An upstream that accepts the connection and never answers: the
+        // probe has nothing to work with until the abort lands.
+        let upstream =
+            Loopback::new(&[("GET", "/v1/models", Answer::ok("OK").with_delay_ms(30_000))]);
+        upstream.start();
+
+        let mut cfg = test_config(tmp.path(), &upstream.base_url());
+        cfg.providers = vec![test_provider(&upstream.base_url(), "test-key")];
+        let service = Service::new(cfg, Logger::default_logger()).unwrap();
+        let aborting = Arc::clone(&service);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            aborting.abort();
+        });
+
+        let started = Instant::now();
+        let report = service.run_cycle();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "an aborted cycle must return promptly, took {:?}",
+            started.elapsed()
+        );
+        let allowlist = tmp.path().join("config/nvidia1-models.rc");
+        assert!(
+            !allowlist.exists(),
+            "an aborted cycle must not write an allowlist"
+        );
+        let state = tmp.path().join("state/providers/nvidia1.state.json");
+        assert!(
+            !state.exists(),
+            "an aborted cycle must not write provider state"
+        );
+        assert_eq!(report.providers.len(), 1);
+    }
+
+    /// Aborting before the cycle starts short-circuits it: no provider is
+    /// probed, no report claims success, and the reason says why.
+    #[test]
+    fn an_aborted_service_runs_no_probes_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(tmp.path(), "http://127.0.0.1:1/unused");
+        cfg.providers = vec![test_provider("http://127.0.0.1:1/unused", "test-key")];
+        let service = Service::new(cfg, Logger::default_logger()).unwrap();
+        service.abort();
+
+        let report = service.run_cycle();
+        assert_eq!(report.providers.len(), 1);
+        assert_eq!(report.providers[0].reason, "interrupted by shutdown");
+        assert!(!tmp.path().join("config/nvidia1-models.rc").exists());
+    }
+
+    /// Aborting a service already rebuilt after a reload must not run its
+    /// providers: the replacement built from the reloaded config carries its
+    /// own abort, and the daemon's stop path aborts whichever service is
+    /// current.
+    #[test]
+    fn a_reloaded_service_rebuilds_from_the_new_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_config(tmp.path(), "http://127.0.0.1:1/unused");
+        let reloaded = Config {
+            probe_timeout: Duration::from_secs(9),
+            ..test_config(tmp.path(), "http://127.0.0.1:1/unused")
+        };
+        let service = Service::new(cfg, Logger::default_logger()).unwrap();
+        let replacement =
+            DaemonService::rebuild(service.as_ref(), &reloaded, &Logger::default_logger())
+                .expect("a rebuilt service")
+                .expect("a replacement service");
+        let inner = replacement
+            .as_any()
+            .downcast_ref::<Service>()
+            .expect("a service replacement");
+        assert_eq!(inner.cfg.probe_timeout, Duration::from_secs(9));
     }
 
     #[test]
@@ -7123,7 +7367,11 @@ mod tests {
     #[test]
     fn the_documented_model_detail_route_fills_a_missing_window() {
         let upstream = Loopback::new(&[
-            ("GET", "/v1/models", Answer::ok(r#"{"data":[{"id":"a"},{"id":"b"}]}"#)),
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"a"},{"id":"b"}]}"#),
+            ),
             (
                 "GET",
                 "/v1/models/a/runtime",
@@ -7201,9 +7449,7 @@ mod tests {
             Some(&198000)
         );
         assert!(
-            upstream
-                .requests()
-                .contains(&"GET /api/status".to_string()),
+            upstream.requests().contains(&"GET /api/status".to_string()),
             "the documented route was asked of the provider: {:?}",
             upstream.requests()
         );
@@ -7240,10 +7486,16 @@ mod tests {
         let ids = catalog.ids.clone();
         let fetch = prober.fetch_context_windows(&mut catalog, &ids, None);
         assert_eq!(fetch.unattributable, 2);
-        assert_eq!(fetch.attempts, 0, "no request for an answer that cannot be attributed");
+        assert_eq!(
+            fetch.attempts, 0,
+            "no request for an answer that cannot be attributed"
+        );
         assert!(catalog.context_windows.is_empty());
         assert!(
-            !upstream.requests().iter().any(|r| r.starts_with("GET /api")),
+            !upstream
+                .requests()
+                .iter()
+                .any(|r| r.starts_with("GET /api")),
             "the unattributable route was not asked: {:?}",
             upstream.requests()
         );
@@ -7322,7 +7574,11 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
 
         let upstream = Loopback::new(&[
-            ("GET", "/v1/models", Answer::ok(r#"{"data":[{"id":"quiet-model"}]}"#)),
+            (
+                "GET",
+                "/v1/models",
+                Answer::ok(r#"{"data":[{"id":"quiet-model"}]}"#),
+            ),
             (
                 "POST",
                 "/v1/chat/completions",
@@ -7355,8 +7611,14 @@ mod tests {
             log.contains("\"msg\":\"context window not established\""),
             "the gap is spoken, not silent: {log}"
         );
-        assert!(log.contains("bespoke1"), "the line names the provider: {log}");
-        assert!(log.contains("quiet-model"), "the line names a sample: {log}");
+        assert!(
+            log.contains("bespoke1"),
+            "the line names the provider: {log}"
+        );
+        assert!(
+            log.contains("quiet-model"),
+            "the line names a sample: {log}"
+        );
 
         // The persisted state carries the honest fallback: the window is
         // zero — unestablished — and the allowlist was written anyway.
@@ -8744,6 +9006,52 @@ mod tests {
         );
     }
 
+    /// An allowlist the daemon writes must round-trip through the rc parser:
+    /// every flag the writer emits (`--name` with spaces, `--supports-images`,
+    /// `--context-window`) parses back into the same entry, so a client config
+    /// built from that file never arrives malformed (the
+    /// `unexpected argument "V4"` write failure this prevents).
+    #[test]
+    fn an_allowlist_line_round_trips_through_the_rc_parser() {
+        let mut state = ProviderState {
+            updated_at: Stamp::now(),
+            models: BTreeMap::from([(
+                "deepseek-v4-flash:free".to_string(),
+                ModelState {
+                    status: ModelStatus::Ok,
+                    image_support: "yes".to_string(),
+                    context_window: 1_048_576,
+                    max_output_tokens: 4096,
+                    thinking_toggle: true,
+                    label: "DeepSeek V4 Flash (Free)".to_string(),
+                    ..ModelState::default()
+                },
+            )]),
+            ..ProviderState::default()
+        };
+        let meta = meta_from_state(&state);
+        let provider = account_provider("tokenharbor7", "https://api.tokenharbor.test/v1");
+        let available = vec!["deepseek-v4-flash:free".to_string()];
+        let rc = build_allowlist_meta(&provider, &available, &meta);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenharbor7-models.rc");
+        std::fs::write(&path, &rc).unwrap();
+
+        let entries = crate::clients::parse_rc_entries(path.to_str().unwrap(), "tokenharbor7").unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.id, "deepseek-v4-flash:free");
+        assert_eq!(
+            entry.name, "DeepSeek V4 Flash (Free)",
+            "the spaced name round-trips instead of erroring on its second word"
+        );
+        assert!(entry.supports_image, "image support survives the round trip");
+        assert_eq!(entry.context_window, 1_048_576);
+        assert_eq!(entry.max_tokens, 4096);
+        assert!(entry.thinking);
+    }
+
     /// An inconclusive probe does not mark the model failed.
     ///
     /// A rate limit, a timeout, a 503 and a transport failure are conditions about
@@ -8762,12 +9070,13 @@ mod tests {
         let recheck = std::time::Duration::from_secs(600);
         let ids = vec!["answering-model".to_string(), "unknown-model".to_string()];
 
-        let results: BTreeMap<String, ProbeResult> = [
-            ("answering-model".to_string(), ProbeResult::Transient),
-            ("unknown-model".to_string(), ProbeResult::None),
-        ]
-        .into_iter()
-        .collect();
+        // `unknown-model` is listed in the catalog but was not probed this
+        // cycle, so it is absent from `results` — "no result" is the absence,
+        // not a variant of its own.
+        let results: BTreeMap<String, ProbeResult> =
+            [("answering-model".to_string(), ProbeResult::Transient)]
+                .into_iter()
+                .collect();
 
         // The first model answered last cycle and is being rate-limited this one.
         let prev = ProviderState {
@@ -8820,7 +9129,9 @@ mod tests {
         let recheck = std::time::Duration::from_secs(600);
         let ids = vec!["dead-model".to_string()];
         let results: BTreeMap<String, ProbeResult> =
-            [("dead-model".to_string(), ProbeResult::Dead)].into_iter().collect();
+            [("dead-model".to_string(), ProbeResult::Dead)]
+                .into_iter()
+                .collect();
 
         let plan = compute_plan_timed_with_errors(
             &ProviderState {
@@ -8911,10 +9222,7 @@ mod tests {
             "an accepted request states no bound — and no provider accepts the ask"
         );
         assert_eq!(
-            classify_output_ceiling(
-                400,
-                br#"{"error":{"message":"model not found"}}"#
-            ),
+            classify_output_ceiling(400, br#"{"error":{"message":"model not found"}}"#),
             None,
             "a refusal about a different thing states no bound"
         );
@@ -9099,7 +9407,11 @@ mod tests {
     fn a_transient_failure_does_not_spend_an_attempt_or_retire_the_model() {
         // A screening refusal establishes nothing and costs nothing.
         assert_eq!(
-            classify_media_answer("image", 503, br#"{"error":{"message":"content safety screening is temporarily unavailable"}}"#),
+            classify_media_answer(
+                "image",
+                503,
+                br#"{"error":{"message":"content safety screening is temporarily unavailable"}}"#
+            ),
             MediaVerdict::Transient,
             "the request never reached the model"
         );

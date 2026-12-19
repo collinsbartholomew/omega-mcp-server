@@ -35,8 +35,8 @@
 
 use std::io::Read;
 
-use crate::catalog::{parse_json_value, JsonValue};
-use crate::upstream::{error_code_of, error_message_of, limit_scope_with_body, LimitScope};
+use crate::catalog::{JsonValue, parse_json_value};
+use crate::upstream::{LimitScope, error_code_of, error_message_of, limit_scope_with_body};
 
 /// Who can clear the condition a verdict names. This is the axis the whole
 /// classification turns on: it decides whether the bridge rotates and waits,
@@ -273,9 +273,10 @@ impl FamilyStatusRule {
         }
         if let Some(text) = &when.message {
             match message_of(observation.body) {
-                Some(found) if found
-                    .to_ascii_lowercase()
-                    .contains(&text.to_ascii_lowercase()) => {}
+                Some(found)
+                    if found
+                        .to_ascii_lowercase()
+                        .contains(&text.to_ascii_lowercase()) => {}
                 _ => return false,
             }
         }
@@ -419,7 +420,8 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
             reason: "key_limit_reached".to_string(),
             action: Some("raise the key's spend limit or wait for its reset".to_string()),
             destination: Some(
-                "https://openrouter.ai/docs/api_reference/limits.md#handling-402-errors".to_string(),
+                "https://openrouter.ai/docs/api_reference/limits.md#handling-402-errors"
+                    .to_string(),
             ),
         },
     });
@@ -436,7 +438,8 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
             reason: "credits_exhausted".to_string(),
             action: Some("add credits or shrink the request".to_string()),
             destination: Some(
-                "https://openrouter.ai/docs/api_reference/limits.md#handling-402-errors".to_string(),
+                "https://openrouter.ai/docs/api_reference/limits.md#handling-402-errors"
+                    .to_string(),
             ),
         },
     });
@@ -630,17 +633,8 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
     // Family rows are offered before generic rows and in table order, so a
     // family whose codes share a substring lists the specific code first
     // (Qianfan's input/output TPM before plain TPM/RPM).
-    for (
-        family,
-        status,
-        error_code,
-        message,
-        clearer,
-        scope,
-        reason,
-        action,
-        destination,
-    ) in AUDITED_FACTS
+    for (family, status, error_code, message, clearer, scope, reason, action, destination) in
+        AUDITED_FACTS
     {
         rows.push(FamilyStatusRule {
             family: Some(family.to_string()),
@@ -685,13 +679,47 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // Retrying billing, spend, or quota errors won't restore API access … Do
     // not bench the route; fix billing." The transient pair (`rate_limit_exceeded`,
     // `slow_down`) is left to the generic table, which is exactly its verdict.
-    ("openai", Some(429), Some("credit_balance_exhausted"), None, Clearer::Operator, LimitScope::Account, "credit_balance_exhausted", Some("add prepaid credits to the organization — retrying billing, spend, or quota errors won't restore API access"), Some("https://platform.openai.com/docs/guides/error-codes")),
+    (
+        "openai",
+        Some(429),
+        Some("credit_balance_exhausted"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "credit_balance_exhausted",
+        Some(
+            "add prepaid credits to the organization — retrying billing, spend, or quota errors won't restore API access",
+        ),
+        Some("https://platform.openai.com/docs/guides/error-codes"),
+    ),
     // One row covers all three spend scopes: the codes share the
     // `spend_limit_exceeded` suffix (`organization_`, `project_`, `api_key_`),
     // and the corpus scopes the fix to whichever limit was reached — the row
     // cannot tell the scopes apart, so it names all three in the action.
-    ("openai", Some(429), Some("spend_limit_exceeded"), None, Clearer::Operator, LimitScope::Account, "spend_limit_exceeded", Some("increase or remove the reached spend limit (organization, project, or API key), or wait for the monthly reset"), Some("https://platform.openai.com/docs/guides/error-codes")),
-    ("openai", Some(429), Some("organization_usage_limit_exceeded"), None, Clearer::Operator, LimitScope::Account, "organization_usage_limit_exceeded", Some("request a higher OpenAI-assigned usage limit or contact support"), Some("https://platform.openai.com/docs/guides/error-codes")),
+    (
+        "openai",
+        Some(429),
+        Some("spend_limit_exceeded"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "spend_limit_exceeded",
+        Some(
+            "increase or remove the reached spend limit (organization, project, or API key), or wait for the monthly reset",
+        ),
+        Some("https://platform.openai.com/docs/guides/error-codes"),
+    ),
+    (
+        "openai",
+        Some(429),
+        Some("organization_usage_limit_exceeded"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "organization_usage_limit_exceeded",
+        Some("request a higher OpenAI-assigned usage limit or contact support"),
+        Some("https://platform.openai.com/docs/guides/error-codes"),
+    ),
     // --- KIMICODING (rust/docs/providers/KIMICODING/status-codes.md +
     // messages.md): "429 — Quota & Account Limits — the largest single class
     // on this platform, and the one that must be split… quota errors are
@@ -700,17 +728,109 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // no machine-readable code is documented for any of them, so the message
     // is the only honest channel (the corpus: the envelope shape itself is
     // unestablished, and `message_of` reads the envelope OR the plain text).
-    ("kimicoding", Some(429), None, Some("5-hour usage limit"), Clearer::Operator, LimitScope::Account, "quota_5h_window", Some("wait for the 5-hour window to roll, purchase Extra Usage, or upgrade the plan"), Some("https://www.kimi.com/membership/subscription?tab=quota")),
-    ("kimicoding", Some(429), None, Some("weekly (7-day) usage limit"), Clearer::Operator, LimitScope::Account, "quota_weekly_window", Some("wait for the 7-day refresh, buy Extra Usage, or upgrade"), Some("https://www.kimi.com/membership/subscription?tab=quota")),
-    ("kimicoding", Some(429), None, Some("monthly usage limit"), Clearer::Operator, LimitScope::Account, "quota_monthly_cycle", Some("wait for the next billing cycle or upgrade — all membership benefits share one monthly quota"), Some("https://www.kimi.com/membership/subscription?tab=quota")),
-    ("kimicoding", Some(429), None, Some("credit balance is insufficient"), Clearer::Operator, LimitScope::Account, "credit_balance_insufficient", Some("top up, then retry"), Some("https://www.kimi.com/membership/subscription?tab=quota")),
-    ("kimicoding", Some(429), None, Some("extra usage balance has run out"), Clearer::Operator, LimitScope::Account, "org_extra_usage_exhausted", Some("contact the organization admin to add Extra Usage"), Some("https://www.kimi.com/membership/subscription?tab=quota")),
-    ("kimicoding", Some(429), None, Some("extra usage limit set for your account"), Clearer::Operator, LimitScope::Account, "org_extra_usage_limit", Some("contact the organization admin to increase the limit"), Some("https://www.kimi.com/membership/subscription?tab=quota")),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("5-hour usage limit"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "quota_5h_window",
+        Some("wait for the 5-hour window to roll, purchase Extra Usage, or upgrade the plan"),
+        Some("https://www.kimi.com/membership/subscription?tab=quota"),
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("weekly (7-day) usage limit"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "quota_weekly_window",
+        Some("wait for the 7-day refresh, buy Extra Usage, or upgrade"),
+        Some("https://www.kimi.com/membership/subscription?tab=quota"),
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("monthly usage limit"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "quota_monthly_cycle",
+        Some(
+            "wait for the next billing cycle or upgrade — all membership benefits share one monthly quota",
+        ),
+        Some("https://www.kimi.com/membership/subscription?tab=quota"),
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("credit balance is insufficient"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "credit_balance_insufficient",
+        Some("top up, then retry"),
+        Some("https://www.kimi.com/membership/subscription?tab=quota"),
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("extra usage balance has run out"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "org_extra_usage_exhausted",
+        Some("contact the organization admin to add Extra Usage"),
+        Some("https://www.kimi.com/membership/subscription?tab=quota"),
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("extra usage limit set for your account"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "org_extra_usage_limit",
+        Some("contact the organization admin to increase the limit"),
+        Some("https://www.kimi.com/membership/subscription?tab=quota"),
+    ),
     // The transient three: the generic table's verdict IS the corpus's
     // (TRANSIENT OVERLOAD), so these rows only name the class in the record.
-    ("kimicoding", Some(429), None, Some("concurrent request limit"), Clearer::Time, LimitScope::Model, "concurrent_request_limit", None, None),
-    ("kimicoding", Some(429), None, Some("too many requests at the moment"), Clearer::Time, LimitScope::Model, "too_many_requests", None, None),
-    ("kimicoding", Some(429), None, Some("engine is currently overloaded"), Clearer::Time, LimitScope::Model, "engine_overloaded", None, None),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("concurrent request limit"),
+        Clearer::Time,
+        LimitScope::Model,
+        "concurrent_request_limit",
+        None,
+        None,
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("too many requests at the moment"),
+        Clearer::Time,
+        LimitScope::Model,
+        "too_many_requests",
+        None,
+        None,
+    ),
+    (
+        "kimicoding",
+        Some(429),
+        None,
+        Some("engine is currently overloaded"),
+        Clearer::Time,
+        LimitScope::Model,
+        "engine_overloaded",
+        None,
+        None,
+    ),
     // --- ZHIPU (rust/docs/providers/ZHIPU/status-codes.md): "the status alone
     // is therefore *not* sufficient to classify a Zhipu failure — `429` covers
     // six business codes from 'you are being throttled' to 'your enterprise
@@ -725,45 +845,337 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // 1316/1317 — "Wait until ${next_flush_time}") are Time at Account scope,
     // the HMS precedent: no operator action is required for the condition to
     // clear, so a hard block would be a lie about recoverability.
-    ("zhipu", Some(429), Some("1113"), None, Clearer::Operator, LimitScope::Account, "account_arrears", Some("top up the account — retrying will not clear it"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1308"), None, Clearer::Time, LimitScope::Account, "usage_cap_reset_scheduled", None, None),
-    ("zhipu", Some(429), Some("1309"), None, Clearer::Operator, LimitScope::Account, "coding_plan_expired", Some("renew the GLM Coding Plan subscription"), Some("https://bigmodel.cn/claude-code")),
-    ("zhipu", Some(429), Some("1310"), None, Clearer::Time, LimitScope::Account, "periodic_cap_reset_scheduled", None, None),
+    (
+        "zhipu",
+        Some(429),
+        Some("1113"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "account_arrears",
+        Some("top up the account — retrying will not clear it"),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1308"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "usage_cap_reset_scheduled",
+        None,
+        None,
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1309"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "coding_plan_expired",
+        Some("renew the GLM Coding Plan subscription"),
+        Some("https://bigmodel.cn/claude-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1310"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "periodic_cap_reset_scheduled",
+        None,
+        None,
+    ),
     // 1311 is the plan ceiling that excludes ONE model: the scope is the pair,
     // not the account — the rest of the plan's models still serve.
-    ("zhipu", Some(429), Some("1311"), None, Clearer::Operator, LimitScope::Model, "plan_excludes_model", Some("upgrade the plan or use a model the plan includes"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1313"), None, Clearer::Operator, LimitScope::Account, "fair_use_restricted", Some("apply to lift the restriction in the console (Personal Center → Coding Plan overview); a backoff will not help"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1314"), None, Clearer::Operator, LimitScope::Account, "enterprise_plan_expired", Some("contact the enterprise administrator — the enterprise plan has lapsed"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1315"), None, Clearer::Operator, LimitScope::Account, "key_product_type_mismatch", Some("replace the API key with one of the matching product type — the key is limited to enterprise coding-plan scenarios"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1316"), None, Clearer::Time, LimitScope::Account, "usage_cap_balance_insufficient", None, None),
-    ("zhipu", Some(429), Some("1317"), None, Clearer::Time, LimitScope::Account, "usage_cap_balance_insufficient_weekly", None, None),
+    (
+        "zhipu",
+        Some(429),
+        Some("1311"),
+        None,
+        Clearer::Operator,
+        LimitScope::Model,
+        "plan_excludes_model",
+        Some("upgrade the plan or use a model the plan includes"),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1313"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "fair_use_restricted",
+        Some(
+            "apply to lift the restriction in the console (Personal Center → Coding Plan overview); a backoff will not help",
+        ),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1314"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "enterprise_plan_expired",
+        Some("contact the enterprise administrator — the enterprise plan has lapsed"),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1315"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "key_product_type_mismatch",
+        Some(
+            "replace the API key with one of the matching product type — the key is limited to enterprise coding-plan scenarios",
+        ),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1316"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "usage_cap_balance_insufficient",
+        None,
+        None,
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1317"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "usage_cap_balance_insufficient_weekly",
+        None,
+        None,
+    ),
     // 1318–1321 are monthly SPEND ceilings: the corpus's lead remedy is the
     // administrator ("请联系管理员调整"), D-018 files spend caps as hard blocks.
-    ("zhipu", Some(429), Some("1318"), None, Clearer::Operator, LimitScope::Account, "subaccount_monthly_spend_cap", Some("ask the administrator to raise the sub-account's monthly spend cap, or wait for the reset"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1319"), None, Clearer::Operator, LimitScope::Account, "subaccount_monthly_spend_cap_weekly", Some("ask the administrator to raise the sub-account's monthly spend cap, or wait for the reset"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1320"), None, Clearer::Operator, LimitScope::Account, "enterprise_monthly_spend_cap", Some("ask the enterprise administrator to raise the monthly spend cap, or wait for the reset"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
-    ("zhipu", Some(429), Some("1321"), None, Clearer::Operator, LimitScope::Account, "enterprise_monthly_spend_cap_weekly", Some("ask the enterprise administrator to raise the monthly spend cap, or wait for the reset"), Some("https://docs.bigmodel.cn/cn/api/api-code")),
+    (
+        "zhipu",
+        Some(429),
+        Some("1318"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "subaccount_monthly_spend_cap",
+        Some(
+            "ask the administrator to raise the sub-account's monthly spend cap, or wait for the reset",
+        ),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1319"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "subaccount_monthly_spend_cap_weekly",
+        Some(
+            "ask the administrator to raise the sub-account's monthly spend cap, or wait for the reset",
+        ),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1320"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "enterprise_monthly_spend_cap",
+        Some(
+            "ask the enterprise administrator to raise the monthly spend cap, or wait for the reset",
+        ),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
+    (
+        "zhipu",
+        Some(429),
+        Some("1321"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "enterprise_monthly_spend_cap_weekly",
+        Some(
+            "ask the enterprise administrator to raise the monthly spend cap, or wait for the reset",
+        ),
+        Some("https://docs.bigmodel.cn/cn/api/api-code"),
+    ),
     // --- ZAI (rust/docs/providers/ZAI/status-codes.md): "the same two-layer
     // scheme as its China sibling ZHIPU" — the identical business-code set,
     // published in English. The same split applies; the destinations are Z.ai's.
-    ("zai", Some(429), Some("1113"), None, Clearer::Operator, LimitScope::Account, "account_arrears", Some("recharge or acquire a resource package — retrying will not clear it"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1308"), None, Clearer::Time, LimitScope::Account, "usage_cap_reset_scheduled", None, None),
-    ("zai", Some(429), Some("1309"), None, Clearer::Operator, LimitScope::Account, "coding_plan_expired", Some("renew the subscription"), Some("https://z.ai/subscribe")),
-    ("zai", Some(429), Some("1310"), None, Clearer::Time, LimitScope::Account, "periodic_cap_reset_scheduled", None, None),
-    ("zai", Some(429), Some("1311"), None, Clearer::Operator, LimitScope::Model, "plan_excludes_model", Some("upgrade the plan or use a model the plan includes"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1313"), None, Clearer::Operator, LimitScope::Account, "fair_use_restricted", Some("submit the appeal request; a backoff will not help"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1314"), None, Clearer::Operator, LimitScope::Account, "enterprise_plan_expired", Some("contact the enterprise administrator — the enterprise package has expired"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1315"), None, Clearer::Operator, LimitScope::Account, "key_product_type_mismatch", Some("replace the API key with one of the matching product type"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1316"), None, Clearer::Time, LimitScope::Account, "usage_cap_balance_insufficient", None, None),
-    ("zai", Some(429), Some("1317"), None, Clearer::Time, LimitScope::Account, "usage_cap_balance_insufficient_weekly", None, None),
+    (
+        "zai",
+        Some(429),
+        Some("1113"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "account_arrears",
+        Some("recharge or acquire a resource package — retrying will not clear it"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1308"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "usage_cap_reset_scheduled",
+        None,
+        None,
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1309"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "coding_plan_expired",
+        Some("renew the subscription"),
+        Some("https://z.ai/subscribe"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1310"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "periodic_cap_reset_scheduled",
+        None,
+        None,
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1311"),
+        None,
+        Clearer::Operator,
+        LimitScope::Model,
+        "plan_excludes_model",
+        Some("upgrade the plan or use a model the plan includes"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1313"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "fair_use_restricted",
+        Some("submit the appeal request; a backoff will not help"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1314"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "enterprise_plan_expired",
+        Some("contact the enterprise administrator — the enterprise package has expired"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1315"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "key_product_type_mismatch",
+        Some("replace the API key with one of the matching product type"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1316"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "usage_cap_balance_insufficient",
+        None,
+        None,
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1317"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "usage_cap_balance_insufficient_weekly",
+        None,
+        None,
+    ),
     // Z.ai's English table repeats one sentence for 1318–1321 ("Extra usage is
     // not available due to monthly spend limit"); ZHIPU's Chinese original
     // distinguishes sub-account (1318/1319) from enterprise (1320/1321) — the
     // more informative reading ships for both.
-    ("zai", Some(429), Some("1318"), None, Clearer::Operator, LimitScope::Account, "subaccount_monthly_spend_cap", Some("ask the administrator to raise the monthly spend limit, or wait for the reset"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1319"), None, Clearer::Operator, LimitScope::Account, "subaccount_monthly_spend_cap_weekly", Some("ask the administrator to raise the monthly spend limit, or wait for the reset"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1320"), None, Clearer::Operator, LimitScope::Account, "enterprise_monthly_spend_cap", Some("ask the administrator to raise the monthly spend limit, or wait for the reset"), Some("https://docs.z.ai/api-reference/api-code")),
-    ("zai", Some(429), Some("1321"), None, Clearer::Operator, LimitScope::Account, "enterprise_monthly_spend_cap_weekly", Some("ask the administrator to raise the monthly spend limit, or wait for the reset"), Some("https://docs.z.ai/api-reference/api-code")),
+    (
+        "zai",
+        Some(429),
+        Some("1318"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "subaccount_monthly_spend_cap",
+        Some("ask the administrator to raise the monthly spend limit, or wait for the reset"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1319"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "subaccount_monthly_spend_cap_weekly",
+        Some("ask the administrator to raise the monthly spend limit, or wait for the reset"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1320"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "enterprise_monthly_spend_cap",
+        Some("ask the administrator to raise the monthly spend limit, or wait for the reset"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
+    (
+        "zai",
+        Some(429),
+        Some("1321"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "enterprise_monthly_spend_cap_weekly",
+        Some("ask the administrator to raise the monthly spend limit, or wait for the reset"),
+        Some("https://docs.z.ai/api-reference/api-code"),
+    ),
     // --- QIANFAN (rust/docs/providers/QIANFAN/status-codes.md): "`429` alone
     // carries eleven codes spread across RPM, TPM, *input* TPM, *output* TPM,
     // offline-batch, preemptible-QPS, app-QPS, cluster-QPS, cluster-RPM,
@@ -775,23 +1187,173 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // OVERLOAD: the generic table's verdict, named here so the record says
     // which of the eleven bit. Specific-first order: `input_tpm_rate_limit_exceeded`
     // CONTAINS `tpm_rate_limit_exceeded`, and rows fire in table order.
-    ("qianfan", Some(429), Some("coding_plan_hour_quota_exceeded"), None, Clearer::Time, LimitScope::Account, "coding_plan_hour_quota", None, None),
-    ("qianfan", Some(429), Some("coding_plan_week_quota_exceeded"), None, Clearer::Time, LimitScope::Account, "coding_plan_week_quota", None, None),
-    ("qianfan", Some(429), Some("coding_plan_month_quota_exceeded"), None, Clearer::Time, LimitScope::Account, "coding_plan_month_quota", None, None),
-    ("qianfan", Some(429), Some("input_tpm_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "input_tpm_rate_limit", None, None),
-    ("qianfan", Some(429), Some("output_tpm_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "output_tpm_rate_limit", None, None),
-    ("qianfan", Some(429), Some("cluster_rpm_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "cluster_rpm_rate_limit", None, None),
-    ("qianfan", Some(429), Some("cluster_tpm_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "cluster_tpm_rate_limit", None, None),
-    ("qianfan", Some(429), Some("cluster_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "cluster_rate_limit", None, None),
-    ("qianfan", Some(429), Some("rpm_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "rpm_rate_limit", None, None),
-    ("qianfan", Some(429), Some("tpm_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "tpm_rate_limit", None, None),
-    ("qianfan", Some(429), Some("offline_batch_reasoning_refused"), None, Clearer::Time, LimitScope::Model, "offline_batch_refused", None, None),
-    ("qianfan", Some(429), Some("preemptible_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "preemptible_rate_limit", None, None),
-    ("qianfan", Some(429), Some("user_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "app_qps_rate_limit", None, None),
-    ("qianfan", Some(429), Some("coding_plan_rate_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "coding_plan_rate_limit", None, None),
+    (
+        "qianfan",
+        Some(429),
+        Some("coding_plan_hour_quota_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "coding_plan_hour_quota",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("coding_plan_week_quota_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "coding_plan_week_quota",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("coding_plan_month_quota_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "coding_plan_month_quota",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("input_tpm_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "input_tpm_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("output_tpm_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "output_tpm_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("cluster_rpm_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "cluster_rpm_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("cluster_tpm_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "cluster_tpm_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("cluster_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "cluster_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("rpm_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "rpm_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("tpm_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "tpm_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("offline_batch_reasoning_refused"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "offline_batch_refused",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("preemptible_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "preemptible_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("user_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "app_qps_rate_limit",
+        None,
+        None,
+    ),
+    (
+        "qianfan",
+        Some(429),
+        Some("coding_plan_rate_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "coding_plan_rate_limit",
+        None,
+        None,
+    ),
     // The one 429 where the corpus's own remedy is to switch model ("the
     // current model is experiencing high demand"): transient, model-scoped.
-    ("qianfan", Some(429), Some("coding_plan_cluster_rate_limited"), None, Clearer::Time, LimitScope::Model, "coding_plan_model_demand", None, None),
+    (
+        "qianfan",
+        Some(429),
+        Some("coding_plan_cluster_rate_limited"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "coding_plan_model_demand",
+        None,
+        None,
+    ),
     // --- CLOUDFLAREGATEWAY (rust/docs/providers/CLOUDFLAREGATEWAY/status-codes.md):
     // `429` `2018` is "gateway-scope, not model-scope — the limit is shared
     // across all gateways in the account… This error is a rate limit, not a
@@ -800,7 +1362,17 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // account. The scope fix is Account; the message is the corpus's verbatim
     // (the internal code's wire placement is not documented, so the message —
     // quoted in full — is the channel that cannot be a guess).
-    ("cloudflaregateway", Some(429), None, Some("unified billing rate limit"), Clearer::Time, LimitScope::Account, "unified_billing_rate_limit", None, None),
+    (
+        "cloudflaregateway",
+        Some(429),
+        None,
+        Some("unified billing rate limit"),
+        Clearer::Time,
+        LimitScope::Account,
+        "unified_billing_rate_limit",
+        None,
+        None,
+    ),
     // --- CLOUDFLAREWORKERS (rust/docs/providers/CLOUDFLAREWORKERS/status-codes.md):
     // `429` `3036` — "You have used up your daily free allocation of 10,000
     // neurons… Treat as the free-tier boundary… Do not bench this as overload."
@@ -808,14 +1380,36 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // own instruction is the tiebreaker: not a benchable overload. (3040, the
     // capacity signal, is left to the generic table — "this is the row a bench
     // should measure" is exactly what it does.)
-    ("cloudflareworkers", Some(429), None, Some("daily free allocation"), Clearer::Operator, LimitScope::Account, "daily_free_allocation_exhausted", Some("upgrade to Cloudflare's Workers Paid plan, or wait for the daily allocation window — retries do not restore service until then"), Some("https://developers.cloudflare.com/workers-ai/platform/errors/")),
+    (
+        "cloudflareworkers",
+        Some(429),
+        None,
+        Some("daily free allocation"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "daily_free_allocation_exhausted",
+        Some(
+            "upgrade to Cloudflare's Workers Paid plan, or wait for the daily allocation window — retries do not restore service until then",
+        ),
+        Some("https://developers.cloudflare.com/workers-ai/platform/errors/"),
+    ),
     // --- HELICONEGATEWAY (rust/docs/providers/HELICONEGATEWAY/status-codes.md):
     // "A `429` is not only a rate limit here. Helicone's table defines it as
     // 'Insufficient credits / No Helicone credits, no BYOK'… Read the body
     // before deciding whether to wait or to pay." The credits body's message is
     // the documented discriminator ("Insufficient credits"); the rate-limit
     // reading falls to the generic table, which is its verdict.
-    ("heliconegateway", Some(429), None, Some("insufficient credits"), Clearer::Operator, LimitScope::Account, "insufficient_credits", Some("add credits at /credits or configure provider keys at /settings/providers"), Some("https://docs.helicone.ai/gateway/concepts/error-handling.md")),
+    (
+        "heliconegateway",
+        Some(429),
+        None,
+        Some("insufficient credits"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "insufficient_credits",
+        Some("add credits at /credits or configure provider keys at /settings/providers"),
+        Some("https://docs.helicone.ai/gateway/concepts/error-handling.md"),
+    ),
     // --- TOKENHARBOR (rust/docs/providers/TOKENHARBOR/status-codes.md): the
     // per-key spend cap `spend_limit_exceeded` is a ROLLING window the corpus
     // classes TRANSIENT — "Wait for spend to age out of the window, raise the
@@ -824,17 +1418,59 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // account IS the key, so the scope is Account. The 402 no-plan case is the
     // active-remedy counterpart: "Top up at the dashboard or use a key from the
     // account that holds the Pass."
-    ("tokenharbor", Some(429), Some("spend_limit_exceeded"), None, Clearer::Time, LimitScope::Account, "spend_limit_exceeded", None, None),
-    ("tokenharbor", Some(402), None, Some("no active plan"), Clearer::Operator, LimitScope::Account, "no_active_plan", Some("top up at the dashboard or use a key from the account that holds the Pass"), Some("https://tokenharbor.ai/docs/integrations/claude-code-deepseek")),
+    (
+        "tokenharbor",
+        Some(429),
+        Some("spend_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Account,
+        "spend_limit_exceeded",
+        None,
+        None,
+    ),
+    (
+        "tokenharbor",
+        Some(402),
+        None,
+        Some("no active plan"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "no_active_plan",
+        Some("top up at the dashboard or use a key from the account that holds the Pass"),
+        Some("https://tokenharbor.ai/docs/integrations/claude-code-deepseek"),
+    ),
     // --- UPSTAGE (rust/docs/providers/UPSTAGE/status-codes.md): `429` with
     // `usage_limit_exceeded` — "the organisation reached its monthly postpaid
     // billing limit… This is not a rate limit, so retrying alone does not help."
-    ("upstage", Some(429), Some("usage_limit_exceeded"), None, Clearer::Operator, LimitScope::Account, "usage_limit_exceeded", Some("purchase credits or have the Org Owner raise the monthly postpaid billing limit — this is not a rate limit, so retrying alone does not help"), Some("https://console.upstage.ai/docs/resources/error-codes")),
+    (
+        "upstage",
+        Some(429),
+        Some("usage_limit_exceeded"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "usage_limit_exceeded",
+        Some(
+            "purchase credits or have the Org Owner raise the monthly postpaid billing limit — this is not a rate limit, so retrying alone does not help",
+        ),
+        Some("https://console.upstage.ai/docs/resources/error-codes"),
+    ),
     // --- SARVAM (rust/docs/providers/SARVAM/status-codes.md): `seat_budget_exhausted_error`
     // — "A seat in your organisation has used its spend budget for the period…
     // top up — retrying will not clear it." (The corpus's other three 429 codes
     // are capacity/rate and belong to the generic table.)
-    ("sarvam", Some(429), Some("seat_budget_exhausted_error"), None, Clearer::Operator, LimitScope::Account, "seat_budget_exhausted", Some("top up the seat's spend budget — retrying will not clear it"), Some("https://docs.sarvam.ai/api/getting-started/errors-troubleshooting.md")),
+    (
+        "sarvam",
+        Some(429),
+        Some("seat_budget_exhausted_error"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "seat_budget_exhausted",
+        Some("top up the seat's spend budget — retrying will not clear it"),
+        Some("https://docs.sarvam.ai/api/getting-started/errors-troubleshooting.md"),
+    ),
     // --- FEATHERLESS (rust/docs/providers/FEATHERLESS/status-codes.md): "on
     // chat and text completions every 429 has `type: rate_limit_error`; the
     // `code` field tells four causes apart" — D-018: "two of Featherless's four
@@ -843,56 +1479,190 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // 60 s"), so Time at pair scope: nobody must act for them to clear, and a
     // hard block would be a lie about recoverability. (`capacity_exhausted` and
     // `request_throttled` are the corpus's transient pair — generic table.)
-    ("featherless", Some(429), Some("concurrency_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "concurrency_limit", None, None),
-    ("featherless", Some(429), Some("model_switching_limit_exceeded"), None, Clearer::Time, LimitScope::Model, "model_switching_limit", None, None),
+    (
+        "featherless",
+        Some(429),
+        Some("concurrency_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "concurrency_limit",
+        None,
+        None,
+    ),
+    (
+        "featherless",
+        Some(429),
+        Some("model_switching_limit_exceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "model_switching_limit",
+        None,
+        None,
+    ),
     // --- REQUESTY (rust/docs/providers/REQUESTY/status-codes.md): `412` —
     // "Reached monthly spend limit for API key… a dated limit, not an
     // overload." A spend cap the bare table files as None (caller's to fix):
     // the classification filed an account block under "the caller's to fix".
-    ("requesty", Some(412), None, None, Clearer::Operator, LimitScope::Account, "monthly_spend_limit_reached", Some("wait for the next billing cycle or have an admin increase the spend limit"), None),
+    (
+        "requesty",
+        Some(412),
+        None,
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "monthly_spend_limit_reached",
+        Some("wait for the next billing cycle or have an admin increase the spend limit"),
+        None,
+    ),
     // --- LITELLM (rust/docs/providers/LITELLM/status-codes.md): the spend-cap
     // rejection arrives as `422 budget_exceeded` — "a budget, not a rate
     // window; retrying cannot help until the window/cap changes" — and the
     // guardrail tag-budget form answers with the verbatim message prefix
     // "Budget has been exceeded! Tag=". D-018's row: relayed as a caller error,
     // no escalation.
-    ("litellm", Some(422), Some("budget_exceeded"), None, Clearer::Operator, LimitScope::Account, "budget_exceeded", Some("raise the budget or wait for the budget window to reset — a budget, not a rate window; retrying cannot help"), None),
-    ("litellm", Some(422), None, Some("budget has been exceeded"), Clearer::Operator, LimitScope::Account, "budget_exceeded", Some("raise the budget or wait for the budget window to reset — a budget, not a rate window; retrying cannot help"), None),
+    (
+        "litellm",
+        Some(422),
+        Some("budget_exceeded"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "budget_exceeded",
+        Some(
+            "raise the budget or wait for the budget window to reset — a budget, not a rate window; retrying cannot help",
+        ),
+        None,
+    ),
+    (
+        "litellm",
+        Some(422),
+        None,
+        Some("budget has been exceeded"),
+        Clearer::Operator,
+        LimitScope::Account,
+        "budget_exceeded",
+        Some(
+            "raise the budget or wait for the budget window to reset — a budget, not a rate window; retrying cannot help",
+        ),
+        None,
+    ),
     // --- OPENROUTER's typed 400s (rust/docs/providers/OPENROUTER/status-codes.md):
     // the canonical `error_type` — read from every skin by `error_code_of`.
     // `token_limit_exceeded` is a spend cap wearing a 400's clothes (D-018's
     // "LITELLM / OPENROUTER / ANTHROPIC (org)" row); `image_too_large` is D-019
     // class 2 — the caller's to clear, nothing benched.
-    ("openrouter", Some(400), Some("token_limit_exceeded"), None, Clearer::Operator, LimitScope::Account, "token_limit_exceeded", Some("raise or remove OpenRouter's token budget (the credit-based cap)"), Some("https://openrouter.ai/docs/api_reference/errors-and-debugging.md")),
-    ("openrouter", Some(400), Some("image_too_large"), None, Clearer::Caller, LimitScope::None, "image_too_large", None, None),
+    (
+        "openrouter",
+        Some(400),
+        Some("token_limit_exceeded"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "token_limit_exceeded",
+        Some("raise or remove OpenRouter's token budget (the credit-based cap)"),
+        Some("https://openrouter.ai/docs/api_reference/errors-and-debugging.md"),
+    ),
+    (
+        "openrouter",
+        Some(400),
+        Some("image_too_large"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "image_too_large",
+        None,
+        None,
+    ),
     // --- ARK (rust/docs/providers/ARK/status-codes.md): D-019's unlisted class
     // 1 — `ModelAccountIpmRateLimitExceeded`, "IPM (Images Per Minute) limit of
     // the model is exceeded": a FIFTH limit dimension (images per minute)
     // beside RPM/TPM. Transient, model-scoped — the bench happens to work, the
     // row is what says WHY.
-    ("ark", Some(429), Some("modelaccountipmratelimitexceeded"), None, Clearer::Time, LimitScope::Model, "ipm_rate_limit", None, None),
+    (
+        "ark",
+        Some(429),
+        Some("modelaccountipmratelimitexceeded"),
+        None,
+        Clearer::Time,
+        LimitScope::Model,
+        "ipm_rate_limit",
+        None,
+        None,
+    ),
     // Unlisted class 2 — `OutofContextError`: "Total tokens of image and text
     // exceed max message tokens" — the image+text COMBINED count; a
     // text-only pre-check would miss it. The caller's to clear: shrink the
     // payload, bench nothing.
-    ("ark", Some(400), Some("outofcontexterror"), None, Clearer::Caller, LimitScope::None, "context_length_exceeded", None, None),
+    (
+        "ark",
+        Some(400),
+        Some("outofcontexterror"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "context_length_exceeded",
+        None,
+        None,
+    ),
     // Class 8 / unlisted 5 — the moderation family, output side included:
     // `Input*/Output*SensitiveContentDetected` (with the `.DeepFake` and
     // `.PolicyViolation` suffixes) and the `*RiskDetection` codes. "Change the
     // input and retry" — an output rejection is fixed upstream, by different
     // content: the caller clears it, the account is never benched.
-    ("ark", Some(400), Some("sensitivecontentdetected"), None, Clearer::Caller, LimitScope::None, "content_moderated", None, None),
-    ("ark", Some(400), Some("riskdetection"), None, Clearer::Caller, LimitScope::None, "content_moderated", None, None),
+    (
+        "ark",
+        Some(400),
+        Some("sensitivecontentdetected"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "content_moderated",
+        None,
+        None,
+    ),
+    (
+        "ark",
+        Some(400),
+        Some("riskdetection"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "content_moderated",
+        None,
+        None,
+    ),
     // Unlisted class 8 — activation state wearing a 404's clothes: `ModelNotOpen`
     // ("Your account has not activated the model… Please activate the model
     // service in the Ark Console"). The bare table scopes 404 to the pair as a
     // routing fault; the corpus says the operator must activate the service.
-    ("ark", Some(404), Some("modelnotopen"), None, Clearer::Operator, LimitScope::Model, "model_not_activated", Some("activate the model service in the Volcano Ark console"), None),
+    (
+        "ark",
+        Some(404),
+        Some("modelnotopen"),
+        None,
+        Clearer::Operator,
+        LimitScope::Model,
+        "model_not_activated",
+        Some("activate the model service in the Volcano Ark console"),
+        None,
+    ),
     // The same activation state as a 403 (`OperationDenied.ServiceNotOpen`):
     // the generic table already says Operator for 403; the row names the
     // corpus's exact action and keeps the scope at the pair (per-model
     // activation).
-    ("ark", Some(403), Some("servicenotopen"), None, Clearer::Operator, LimitScope::Model, "model_service_not_activated", Some("activate the model service in the Volcano Ark console activation management page"), None),
+    (
+        "ark",
+        Some(403),
+        Some("servicenotopen"),
+        None,
+        Clearer::Operator,
+        LimitScope::Model,
+        "model_service_not_activated",
+        Some("activate the model service in the Volcano Ark console activation management page"),
+        None,
+    ),
     // --- DASHSCOPE (rust/docs/providers/DASHSCOPE/status-codes.md): "the
     // largest class: 62 documented codes covering request format, parameter
     // ranges, image/audio/file validation, tool-call message layout,
@@ -904,67 +1674,297 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     //
     // Class 3 — the worst survivor: "an overflowed session can never succeed
     // as-is… no surface says 'trim the conversation'". The row names it.
-    ("dashscope", Some(400), Some("context_length_exceeded"), None, Clearer::Caller, LimitScope::None, "context_length_exceeded", None, None),
+    (
+        "dashscope",
+        Some(400),
+        Some("context_length_exceeded"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "context_length_exceeded",
+        None,
+        None,
+    ),
     // Class 2 — image over the size cap: `image_size_exceeded` and
     // `image_file_size_exceeded` share the `size_exceeded` suffix, so one row
     // states both facts' remedy ("reduce the payload").
-    ("dashscope", Some(400), Some("size_exceeded"), None, Clearer::Caller, LimitScope::None, "image_over_cap", None, None),
+    (
+        "dashscope",
+        Some(400),
+        Some("size_exceeded"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "image_over_cap",
+        None,
+        None,
+    ),
     // Classes 2/6 — the invalid-image family: `invalid_image_url`,
     // `invalid_image_format`, `invalid_image_base64` share the `invalid_image`
     // prefix. (`InvalidImage.NoHumanFace` and friends spell differently — no
     // underscore — and are not caught by this row.)
-    ("dashscope", Some(400), Some("invalid_image"), None, Clearer::Caller, LimitScope::None, "invalid_image", None, None),
+    (
+        "dashscope",
+        Some(400),
+        Some("invalid_image"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "invalid_image",
+        None,
+        None,
+    ),
     // Class 7 / unlisted 8 — "an operator action wearing a caller-error's
     // clothes": the model is not activated on the account. The corpus's action
     // is verbatim: "activate the model in the Model Square first". Activation
     // is per model, so the block scopes to the pair.
-    ("dashscope", Some(400), None, Some("product is not activated"), Clearer::Operator, LimitScope::Model, "model_not_activated", Some("activate the model in the Model Square first, then retry"), None),
+    (
+        "dashscope",
+        Some(400),
+        None,
+        Some("product is not activated"),
+        Clearer::Operator,
+        LimitScope::Model,
+        "model_not_activated",
+        Some("activate the model in the Model Square first, then retry"),
+        None,
+    ),
     // Class 12 / unlisted — thinking-mode × transport coupling, the corpus's
     // verbatim messages: "parameter.enable_thinking must be set to false for
     // non-streaming calls", "The value of the enable_thinking parameter is
     // restricted to True", "This model only support stream mode".
-    ("dashscope", Some(400), None, Some("enable_thinking"), Clearer::Caller, LimitScope::None, "thinking_transport_coupling", None, None),
-    ("dashscope", Some(400), None, Some("only support stream mode"), Clearer::Caller, LimitScope::None, "thinking_transport_coupling", None, None),
+    (
+        "dashscope",
+        Some(400),
+        None,
+        Some("enable_thinking"),
+        Clearer::Caller,
+        LimitScope::None,
+        "thinking_transport_coupling",
+        None,
+        None,
+    ),
+    (
+        "dashscope",
+        Some(400),
+        None,
+        Some("only support stream mode"),
+        Clearer::Caller,
+        LimitScope::None,
+        "thinking_transport_coupling",
+        None,
+        None,
+    ),
     // Class 4 — parameter ranges: `invalid_sampling_config` ("max_new_tokens
     // must be greater than 0", "Temperature should be in [0.0, 2.0)", …).
-    ("dashscope", Some(400), Some("invalid_sampling_config"), None, Clearer::Caller, LimitScope::None, "invalid_sampling_config", None, None),
+    (
+        "dashscope",
+        Some(400),
+        Some("invalid_sampling_config"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "invalid_sampling_config",
+        None,
+        None,
+    ),
     // Unlisted 11 — the audio/video/file input gates: `InvalidFile.*`
     // (DownloadFailed, AudioLengthError, NoHuman, FacePose, FPS, Resolution…)
     // and `Audio.*` (DurationLimitError, PreprocessError, DecoderError…).
-    ("dashscope", Some(400), Some("invalidfile"), None, Clearer::Caller, LimitScope::None, "media_input_gate", None, None),
-    ("dashscope", Some(400), Some("audio."), None, Clearer::Caller, LimitScope::None, "media_input_gate", None, None),
+    (
+        "dashscope",
+        Some(400),
+        Some("invalidfile"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "media_input_gate",
+        None,
+        None,
+    ),
+    (
+        "dashscope",
+        Some(400),
+        Some("audio."),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "media_input_gate",
+        None,
+        None,
+    ),
     // --- DASHSCOPEINTL (rust/docs/providers/DASHSCOPEINTL/status-codes.md):
     // "the same 62-code class as the CN site" — D-019 names the pair together
     // ("DASHSCOPE+DASHSCOPEINTL"). The mirror of the rows above, fact for fact.
-    ("dashscopeintl", Some(400), Some("context_length_exceeded"), None, Clearer::Caller, LimitScope::None, "context_length_exceeded", None, None),
-    ("dashscopeintl", Some(400), Some("size_exceeded"), None, Clearer::Caller, LimitScope::None, "image_over_cap", None, None),
-    ("dashscopeintl", Some(400), Some("invalid_image"), None, Clearer::Caller, LimitScope::None, "invalid_image", None, None),
-    ("dashscopeintl", Some(400), None, Some("product is not activated"), Clearer::Operator, LimitScope::Model, "model_not_activated", Some("activate the model in the Model Square first, then retry"), None),
-    ("dashscopeintl", Some(400), None, Some("enable_thinking"), Clearer::Caller, LimitScope::None, "thinking_transport_coupling", None, None),
-    ("dashscopeintl", Some(400), None, Some("only support stream mode"), Clearer::Caller, LimitScope::None, "thinking_transport_coupling", None, None),
-    ("dashscopeintl", Some(400), Some("invalid_sampling_config"), None, Clearer::Caller, LimitScope::None, "invalid_sampling_config", None, None),
-    ("dashscopeintl", Some(400), Some("invalidfile"), None, Clearer::Caller, LimitScope::None, "media_input_gate", None, None),
-    ("dashscopeintl", Some(400), Some("audio."), None, Clearer::Caller, LimitScope::None, "media_input_gate", None, None),
+    (
+        "dashscopeintl",
+        Some(400),
+        Some("context_length_exceeded"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "context_length_exceeded",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        Some("size_exceeded"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "image_over_cap",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        Some("invalid_image"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "invalid_image",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        None,
+        Some("product is not activated"),
+        Clearer::Operator,
+        LimitScope::Model,
+        "model_not_activated",
+        Some("activate the model in the Model Square first, then retry"),
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        None,
+        Some("enable_thinking"),
+        Clearer::Caller,
+        LimitScope::None,
+        "thinking_transport_coupling",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        None,
+        Some("only support stream mode"),
+        Clearer::Caller,
+        LimitScope::None,
+        "thinking_transport_coupling",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        Some("invalid_sampling_config"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "invalid_sampling_config",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        Some("invalidfile"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "media_input_gate",
+        None,
+        None,
+    ),
+    (
+        "dashscopeintl",
+        Some(400),
+        Some("audio."),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "media_input_gate",
+        None,
+        None,
+    ),
     // --- NANOGPT (rust/docs/providers/NANOGPT/status-codes.md): the 400 class
     // carries the content and context codes D-019 names — `content_policy_violation`
     // ("needs different content, not a wait") and `context_length_exceeded`.
-    ("nanogpt", Some(400), Some("context_length_exceeded"), None, Clearer::Caller, LimitScope::None, "context_length_exceeded", None, None),
-    ("nanogpt", Some(400), Some("content_policy_violation"), None, Clearer::Caller, LimitScope::None, "content_moderated", None, None),
+    (
+        "nanogpt",
+        Some(400),
+        Some("context_length_exceeded"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "context_length_exceeded",
+        None,
+        None,
+    ),
+    (
+        "nanogpt",
+        Some(400),
+        Some("content_policy_violation"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "content_moderated",
+        None,
+        None,
+    ),
     // --- KILOCODE (rust/docs/providers/KILOCODE/status-codes.md): the 400 code
     // "carries the documented context-window overflow" verbatim: "This request
     // exceeds the model's context window of 200000 tokens. Your request contains
     // approximately 250000 tokens." (Its 413 — "most commonly… many large
     // inline images" — is the generic table's caller-shape already; the row
     // would only restate it.)
-    ("kilocode", Some(400), None, Some("context window"), Clearer::Caller, LimitScope::None, "context_length_exceeded", None, None),
+    (
+        "kilocode",
+        Some(400),
+        None,
+        Some("context window"),
+        Clearer::Caller,
+        LimitScope::None,
+        "context_length_exceeded",
+        None,
+        None,
+    ),
     // --- AIMLAPI (rust/docs/providers/AIMLAPI/status-codes.md): `400
     // invalid_image` — "An image in the latest message is refused by the
     // decision model… resize it on your side" (unlisted class 4: content-level
     // image rejection, distinct from format/size) — and `400
     // content_policy_violation`, "do not resend the same content to another
     // model". Both are the caller's to clear.
-    ("aimlapi", Some(400), Some("invalid_image"), None, Clearer::Caller, LimitScope::None, "invalid_image_decision_model", None, None),
-    ("aimlapi", Some(400), Some("content_policy_violation"), None, Clearer::Caller, LimitScope::None, "content_moderated", None, None),
+    (
+        "aimlapi",
+        Some(400),
+        Some("invalid_image"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "invalid_image_decision_model",
+        None,
+        None,
+    ),
+    (
+        "aimlapi",
+        Some(400),
+        Some("content_policy_violation"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "content_moderated",
+        None,
+        None,
+    ),
     // --- CEREBRAS (rust/docs/providers/CEREBRAS/status-codes.md): the 413
     // `ContentTooLarge` messages D-019 class 1 and unlisted 3 name — image COUNT
     // ("Number of image inputs exceeds maximum", per-plan caps Free 2 /
@@ -972,16 +1972,56 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // which neither count nor bytes catch. The operator's own example — "more
     // images than allowed" — is Caller-clear: the corpus names the remedy
     // ("Reduce payload size/count or image dimensions"), nothing is benched.
-    ("cerebras", Some(413), None, Some("image inputs exceeds"), Clearer::Caller, LimitScope::None, "image_count_exceeded", None, None),
-    ("cerebras", Some(413), None, Some("per-side limit"), Clearer::Caller, LimitScope::None, "image_dimensions_exceeded", None, None),
+    (
+        "cerebras",
+        Some(413),
+        None,
+        Some("image inputs exceeds"),
+        Clearer::Caller,
+        LimitScope::None,
+        "image_count_exceeded",
+        None,
+        None,
+    ),
+    (
+        "cerebras",
+        Some(413),
+        None,
+        Some("per-side limit"),
+        Clearer::Caller,
+        LimitScope::None,
+        "image_dimensions_exceeded",
+        None,
+        None,
+    ),
     // --- STEPFUN (rust/docs/providers/STEPFUN/status-codes.md): the 400 class's
     // documented causes — "the image count exceeds the limit" and "the image
     // cannot be downloaded" (unlisted 10: the PROVIDER fetches the URL and
     // fails; the bridge cannot pre-validate, nor should it, but the row names
     // the class). The wire text follows the corpus's English rendering of the
     // Chinese catalogue; a miss falls to the generic caller-shape, same verdict.
-    ("stepfun", Some(400), None, Some("image count exceeds"), Clearer::Caller, LimitScope::None, "image_count_exceeded", None, None),
-    ("stepfun", Some(400), None, Some("cannot be downloaded"), Clearer::Caller, LimitScope::None, "image_url_undownloadable", None, None),
+    (
+        "stepfun",
+        Some(400),
+        None,
+        Some("image count exceeds"),
+        Clearer::Caller,
+        LimitScope::None,
+        "image_count_exceeded",
+        None,
+        None,
+    ),
+    (
+        "stepfun",
+        Some(400),
+        None,
+        Some("cannot be downloaded"),
+        Clearer::Caller,
+        LimitScope::None,
+        "image_url_undownloadable",
+        None,
+        None,
+    ),
     // --- HUNYUAN (rust/docs/providers/HUNYUAN/status-codes.md): D-018 Q4 names
     // "Hunyuan's ten billing-state codes… a router that treats all of them as
     // auth failure will send the operator to the wrong console page." The
@@ -990,10 +2030,50 @@ const AUDITED_FACTS: &[AuditedFact] = &[
     // the code at ANY status — family-scoped, the codes are distinctive, and
     // the alternative is facts no row can carry. D-019 class 1's
     // `InvalidParameter.ImageCountLimitExceededError` joins them.
-    ("hunyuan", None, Some("lowbalance"), None, Clearer::Operator, LimitScope::Account, "balance_insufficient", Some("top up the account balance"), None),
-    ("hunyuan", None, Some("chargeresourceexhaust"), None, Clearer::Operator, LimitScope::Account, "charge_resource_exhausted", Some("top up — the billing resources are exhausted"), None),
-    ("hunyuan", None, Some("servicenotactivated"), None, Clearer::Operator, LimitScope::Account, "service_not_activated", Some("confirm the service is activated in the console"), None),
-    ("hunyuan", None, Some("imagecountlimitexceeded"), None, Clearer::Caller, LimitScope::None, "image_count_exceeded", None, None),
+    (
+        "hunyuan",
+        None,
+        Some("lowbalance"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "balance_insufficient",
+        Some("top up the account balance"),
+        None,
+    ),
+    (
+        "hunyuan",
+        None,
+        Some("chargeresourceexhaust"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "charge_resource_exhausted",
+        Some("top up — the billing resources are exhausted"),
+        None,
+    ),
+    (
+        "hunyuan",
+        None,
+        Some("servicenotactivated"),
+        None,
+        Clearer::Operator,
+        LimitScope::Account,
+        "service_not_activated",
+        Some("confirm the service is activated in the console"),
+        None,
+    ),
+    (
+        "hunyuan",
+        None,
+        Some("imagecountlimitexceeded"),
+        None,
+        Clearer::Caller,
+        LimitScope::None,
+        "image_count_exceeded",
+        None,
+        None,
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1140,9 +2220,7 @@ fn generic_clearer(status: u16, body: &[u8]) -> Clearer {
     // must be replaced, which no wait and no different payload will do.
     if (401..=403).contains(&status) || crate::upstream::is_auth_failure(body, status) {
         return match message_of(body) {
-            Some(message) if message.to_ascii_lowercase().contains("moderation") => {
-                Clearer::Caller
-            }
+            Some(message) if message.to_ascii_lowercase().contains("moderation") => Clearer::Caller,
             _ => Clearer::Operator,
         };
     }
@@ -1172,7 +2250,10 @@ pub fn degraded_answer(body: &[u8]) -> Option<&'static str> {
     if !matches!(value, JsonValue::Object(_)) {
         return None;
     }
-    if value.get("error").is_some_and(|error| !matches!(error, JsonValue::Null)) {
+    if value
+        .get("error")
+        .is_some_and(|error| !matches!(error, JsonValue::Null))
+    {
         return Some("error_in_200_body");
     }
     for choice in value
@@ -1506,7 +2587,10 @@ impl ProviderRecord {
             _ => Provenance::Provider,
         };
         Some(ProviderRecord {
-            at: value.get("at").and_then(|field| field.as_i64()).unwrap_or(0) as u64,
+            at: value
+                .get("at")
+                .and_then(|field| field.as_i64())
+                .unwrap_or(0) as u64,
             family: text("family"),
             account: text("account"),
             model: text("model"),
@@ -1579,17 +2663,8 @@ mod tests {
         let rows = shipped_family_rules();
         // The fact tuple is Copy, so the `&(...)` pattern binds its fields by
         // value — no reference-binding ambiguity to navigate.
-        for &(
-            family,
-            _status,
-            _code,
-            _message,
-            _clearer,
-            _scope,
-            reason,
-            _action,
-            _destination,
-        ) in AUDITED_FACTS
+        for &(family, _status, _code, _message, _clearer, _scope, reason, _action, _destination) in
+            AUDITED_FACTS
         {
             assert!(
                 rows.iter().any(|rule| rule
@@ -1814,7 +2889,9 @@ mod tests {
             ("1316", "usage_cap_balance_insufficient"),
             ("1317", "usage_cap_balance_insufficient_weekly"),
         ] {
-            let body = format!(r#"{{"error":{{"code":"{code}","message":"limit resets at next_flush_time"}}}}"#);
+            let body = format!(
+                r#"{{"error":{{"code":"{code}","message":"limit resets at next_flush_time"}}}}"#
+            );
             let verdict = verdict("zhipu", 429, body.as_bytes());
             assert_eq!(verdict.clearer, Clearer::Time, "{code}");
             assert_eq!(verdict.scope, LimitScope::Account);
@@ -1848,10 +2925,14 @@ mod tests {
         for (code, reason) in [
             ("coding_plan_hour_quota_exceeded", "coding_plan_hour_quota"),
             ("coding_plan_week_quota_exceeded", "coding_plan_week_quota"),
-            ("coding_plan_month_quota_exceeded", "coding_plan_month_quota"),
+            (
+                "coding_plan_month_quota_exceeded",
+                "coding_plan_month_quota",
+            ),
         ] {
-            let body =
-                format!(r#"{{"error":{{"code":"{code}","message":"quota exceeded","type":"quota_exceeded"}}}}"#);
+            let body = format!(
+                r#"{{"error":{{"code":"{code}","message":"quota exceeded","type":"quota_exceeded"}}}}"#
+            );
             let verdict = verdict("qianfan", 429, body.as_bytes());
             assert_eq!(verdict.clearer, Clearer::Time, "{code}");
             assert_eq!(verdict.scope, LimitScope::Account);
@@ -1871,7 +2952,10 @@ mod tests {
             ("preemptible_rate_limit_exceeded", "preemptible_rate_limit"),
             ("user_rate_limit_exceeded", "app_qps_rate_limit"),
             ("coding_plan_rate_limit_exceeded", "coding_plan_rate_limit"),
-            ("coding_plan_cluster_rate_limited", "coding_plan_model_demand"),
+            (
+                "coding_plan_cluster_rate_limited",
+                "coding_plan_model_demand",
+            ),
         ] {
             let body = format!(r#"{{"error":{{"code":"{code}","message":"rate limit reached"}}}}"#);
             let verdict = verdict("qianfan", 429, body.as_bytes());
@@ -2007,7 +3091,9 @@ mod tests {
             ("concurrency_limit_exceeded", "concurrency_limit"),
             ("model_switching_limit_exceeded", "model_switching_limit"),
         ] {
-            let body = format!(r#"{{"error":{{"type":"rate_limit_error","code":"{code}","message":"ceiling"}}}}"#);
+            let body = format!(
+                r#"{{"error":{{"type":"rate_limit_error","code":"{code}","message":"ceiling"}}}}"#
+            );
             let verdict = verdict("featherless", 429, body.as_bytes());
             assert_eq!(verdict.clearer, Clearer::Time, "{code}");
             assert_eq!(verdict.scope, LimitScope::Model);
@@ -2031,10 +3117,7 @@ mod tests {
         );
         assert_eq!(spend.clearer, Clearer::Operator);
         assert_eq!(spend.scope, LimitScope::Account);
-        assert_eq!(
-            spend.reason.as_deref(),
-            Some("monthly_spend_limit_reached")
-        );
+        assert_eq!(spend.reason.as_deref(), Some("monthly_spend_limit_reached"));
         assert!(spend.action.is_some());
 
         // LITELLM: the spend-cap 422, both documented wire forms.
@@ -2182,7 +3265,10 @@ mod tests {
                 let body = format!(r#"{{"code":"InvalidParameter","message":"{message}"}}"#);
                 let verdict = verdict(family, 400, body.as_bytes());
                 assert_eq!(verdict.clearer, Clearer::Caller, "{message}");
-                assert_eq!(verdict.reason.as_deref(), Some("thinking_transport_coupling"));
+                assert_eq!(
+                    verdict.reason.as_deref(),
+                    Some("thinking_transport_coupling")
+                );
             }
 
             // The activation state: the ONE payload-shape fact that is not the
@@ -2218,7 +3304,10 @@ mod tests {
             400,
             br#"{"error":{"code":"context_length_exceeded","message":"over the window"}}"#,
         );
-        assert_eq!(nanogpt_context.reason.as_deref(), Some("context_length_exceeded"));
+        assert_eq!(
+            nanogpt_context.reason.as_deref(),
+            Some("context_length_exceeded")
+        );
 
         // KILOCODE: the verbatim context-window overflow message.
         let kilo = verdict(
@@ -2264,7 +3353,10 @@ mod tests {
             br#"{"error":{"message":"Image dimensions 20000x3000 exceed the 15000px per-side limit"}}"#,
         );
         assert_eq!(dimensions.clearer, Clearer::Caller);
-        assert_eq!(dimensions.reason.as_deref(), Some("image_dimensions_exceeded"));
+        assert_eq!(
+            dimensions.reason.as_deref(),
+            Some("image_dimensions_exceeded")
+        );
 
         // STEPFUN: the image count and the URL the provider cannot fetch.
         let count = verdict(
@@ -2340,10 +3432,26 @@ mod tests {
     #[test]
     fn hunyuan_billing_states_are_operator_rows() {
         for (code, reason, operator) in [
-            ("ResourceUnavailable.LowBalance", "balance_insufficient", true),
-            ("ResourceInsufficient.ChargeResourceExhaust", "charge_resource_exhausted", true),
-            ("FailedOperation.ServiceNotActivated", "service_not_activated", true),
-            ("InvalidParameter.ImageCountLimitExceededError", "image_count_exceeded", false),
+            (
+                "ResourceUnavailable.LowBalance",
+                "balance_insufficient",
+                true,
+            ),
+            (
+                "ResourceInsufficient.ChargeResourceExhaust",
+                "charge_resource_exhausted",
+                true,
+            ),
+            (
+                "FailedOperation.ServiceNotActivated",
+                "service_not_activated",
+                true,
+            ),
+            (
+                "InvalidParameter.ImageCountLimitExceededError",
+                "image_count_exceeded",
+                false,
+            ),
         ] {
             let body = format!(r#"{{"error":{{"code":"{code}","message":"rejected"}}}}"#);
             // The status is not established for these codes; a row keyed on the
@@ -2368,17 +3476,8 @@ mod tests {
     /// NEVER benches (rules 14/41), and a Time fact carries no operator action.
     #[test]
     fn the_axis_discipline_holds_over_every_row() {
-        for &(
-            family,
-            _status,
-            _code,
-            _message,
-            clearer,
-            scope,
-            _reason,
-            action,
-            _destination,
-        ) in AUDITED_FACTS
+        for &(family, _status, _code, _message, clearer, scope, _reason, action, _destination) in
+            AUDITED_FACTS
         {
             match clearer {
                 Clearer::Operator => assert!(

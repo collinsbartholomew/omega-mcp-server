@@ -6,7 +6,7 @@
 //! looks like a secret (or whose value contains a token) masked.
 
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::json::{append_json_string, format_rfc3339_nano};
 use crate::redact::{mask_secrets, secret_key_matches};
@@ -95,10 +95,15 @@ impl Clock for SystemClock {
 
 /// A logger that emits one JSON object per line, with the base attributes
 /// every record carries (the Go `With(...)` fields).
+///
+/// Cloning the logger clones a handle onto the same underlying sinks: the
+/// daemon hands a logger to each reloaded service it builds, and they must
+/// all answer to the same stderr/clock rather than fork the output.
+#[derive(Clone)]
 pub struct Logger {
     level: Level,
-    output: Box<dyn Output>,
-    clock: Box<dyn Clock>,
+    output: Arc<dyn Output>,
+    clock: Arc<dyn Clock>,
     base: Vec<Attr>,
 }
 
@@ -106,8 +111,8 @@ impl Logger {
     pub fn new(level: Level, output: impl Output) -> Self {
         Logger {
             level,
-            output: Box::new(output),
-            clock: Box::new(SystemClock),
+            output: Arc::new(output),
+            clock: Arc::new(SystemClock),
             base: Vec::new(),
         }
     }
@@ -117,7 +122,7 @@ impl Logger {
     }
 
     pub fn with_clock(mut self, clock: impl Clock) -> Self {
-        self.clock = Box::new(clock);
+        self.clock = Arc::new(clock);
         self
     }
 
