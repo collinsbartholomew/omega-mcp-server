@@ -2773,6 +2773,23 @@ fn join_instance<E: Write>(stderr: &mut E, port: u16) -> i32 {
         // The instance's answers are read through the same capped frame reader
         // the instance itself uses, so an over-long answer is refused by name
         // rather than buffered whole into this process.
+        //
+        // Cleared before every read, because `read_frame` delegates to
+        // `BufRead::read_line`, which APPENDS to the buffer it is given. Every
+        // other frame loop in this crate clears first — the instance's own stdio
+        // loop and its TCP accept loop both do — and this one was the only place
+        // that did not.
+        //
+        // The consequence was that the second answer was read INTO the first
+        // answer's buffer, so `println!` re-emitted every previous response
+        // concatenated with the new one. A joined client — which is every client
+        // that did not launch the instance, the normal case when the daemon hosts
+        // the surface — therefore received duplicate JSON-RPC responses for
+        // ids it had already completed, from its second response onward. Strict
+        // SDK clients error on unknown or duplicate ids, and once the accumulated
+        // buffer passed the frame cap the reader reported it oversized and the
+        // join died.
+        line.clear();
         match read_frame(&mut reader, &mut line) {
             Ok(FrameRead::End) => break,
             Ok(FrameRead::Oversized) => {
@@ -2782,7 +2799,12 @@ fn join_instance<E: Write>(stderr: &mut E, port: u16) -> i32 {
             Ok(FrameRead::Frame) => {
                 // stdout, not a buffered writer: MCP is line-delimited and a
                 // client blocks on the answer, so it must not sit in a buffer.
-                println!("{line}");
+                //
+                // `print!` rather than `println!`: the frame reader leaves the
+                // newline in the buffer, so printing one more appends a blank
+                // line to the stream between every answer.
+                print!("{line}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             // A timeout is the instance thinking, not the transport ending:
             // keep serving this client.
@@ -2790,8 +2812,23 @@ fn join_instance<E: Write>(stderr: &mut E, port: u16) -> i32 {
             Err(error) => return fail(stderr, error),
         }
     }
+    // Return without joining the forwarder.
+    //
+    // The forwarder thread is blocked reading the client's next request, and a
+    // client mid-conversation keeps stdin open — so joining here blocked forever
+    // while the client waited for an answer that would never come. It was never
+    // told the instance had died; it simply hung.
+    //
+    // There is no way to unblock that read from here: `std::io::Stdin` is a
+    // handle to the process-wide descriptor, so dropping it closes nothing, and
+    // the descriptor itself was moved into the forwarder. Returning is what ends
+    // it — the process exits, the operating system closes the descriptors, and
+    // the client sees the end of the stream rather than an endless wait.
+    //
+    // `thread::scope` would have been the wrong tool for the same reason: it joins
+    // every thread when its closure returns, which is precisely the wait being
+    // avoided.
     let _ = &mut line;
-    let _ = from_client.join();
     0
 }
 

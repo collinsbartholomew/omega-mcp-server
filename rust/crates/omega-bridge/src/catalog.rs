@@ -725,9 +725,21 @@ fn parse_provider(value: &JsonValue) -> Option<PersistedProvider> {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 limit_kind: str_field(model_map, "limit_kind"),
+                // Both shapes, through the same helper the account path uses.
+                //
+                // The daemon serialises `ModelState.limit_until` as a JSON INTEGER
+                // of Unix nanoseconds (`stamp_serde` calls `serialize_i64`), so
+                // reading only `as_string()` returned `None` for every model limit
+                // the daemon ever wrote. `model_gated` treats a non-empty
+                // `limit_kind` with a `None` `limit_until` as STILL IN FORCE, so a
+                // rate-limited model stayed gated until the daemon rewrote the file.
+                //
+                // The same defect was fixed here for `PersistedAccount`, which routes
+                // through `parse_timestamp`; the model path was missed, and the
+                // consequence is permanent over-blocking of exactly the models that
+                // were limited.
                 limit_until: object_get(model_map, "limit_until")
-                    .and_then(|v| v.as_string())
-                    .and_then(parse_rfc3339),
+                    .and_then(parse_timestamp),
                 free: object_get(model_map, "free")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),

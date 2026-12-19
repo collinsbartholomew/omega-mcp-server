@@ -446,6 +446,17 @@ fn streaming_agent() -> &'static ureq::Agent {
 /// left unbounded — it runs exactly as long as the model keeps producing
 /// tokens, and the transport deadlines on the streaming agent (connect, the
 /// response head) are what bound it.
+/// How long a stream may go without delivering a chunk before it is cut.
+///
+/// A stream that delivers headers and then stalls holds the client connection and
+/// one of the `max_connections` slots for as long as the peer allows, and nothing
+/// bounded it: `timeout_recv_response` stops at the headers.
+///
+/// This bounds the wait for the NEXT chunk, not the duration of a transfer, so a
+/// model generating steadily at any length is unaffected. Ninety seconds of silence
+/// mid-stream is a dead peer rather than a slow one.
+pub(crate) const HEADER_STALL_BOUND: Duration = Duration::from_secs(90);
+
 pub(crate) fn post(
     url: &str,
     body: &[u8],
@@ -455,7 +466,24 @@ pub(crate) fn post(
     header_budget: Duration,
 ) -> Result<UpstreamResponse, String> {
     let configured = if stream {
-        streaming_agent().post(url).config()
+        // The stream path took the agent's builder configuration and nothing else,
+        // so BOTH budgets the caller passed were discarded on every streaming call.
+        //
+        // `header_budget` is the bound that matters most here: it is what stops one
+        // account that accepts a connection and never answers from holding a client's
+        // turn. Its own doc claimed it was "overridden per request from
+        // BridgeTunables::header_timeout" and no such override existed, so an operator
+        // raising it for a slow-first-token provider got no effect at all — invisible
+        // because the default is also 30s, which is what the builder hard-codes.
+        //
+        // `timeout_recv_body` is the other half: a stream that delivers headers and
+        // then stalls would hold the client connection and one of the
+        // `max_connections` slots for as long as the peer allowed.
+        streaming_agent()
+            .post(url)
+            .config()
+            .timeout_recv_response(Some(header_budget.min(budget)))
+            .timeout_recv_body(Some(HEADER_STALL_BOUND))
     } else {
         agent()
             .post(url)

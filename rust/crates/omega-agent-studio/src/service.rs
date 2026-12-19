@@ -3433,7 +3433,15 @@ fn apply_catalog_meta(state: &mut ProviderState, catalog: &ModelCatalog) -> i64 
         {
             continue;
         }
-        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        // A model the fold dropped is not resurrected. The fold's map holds only
+        // the allowed models, so this loop used to fabricate a fresh record for
+        // every catalog entry that was policy-filtered, tier-gated or not a chat
+        // model — with `excluded: false`, which is what let a `free_only` policy's
+        // paid models reach a client config the next time a limit changed. Go's
+        // `applyCatalogMeta` skips models absent from state.
+        let Some(mut model) = state.models.get(id).cloned() else {
+            continue;
+        };
         model.context_window = *window;
         state.models.insert(id.clone(), model);
         updates += 1;
@@ -3445,7 +3453,15 @@ fn apply_catalog_meta(state: &mut ProviderState, catalog: &ModelCatalog) -> i64 
         {
             continue;
         }
-        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        // A model the fold dropped is not resurrected. The fold's map holds only
+        // the allowed models, so this loop used to fabricate a fresh record for
+        // every catalog entry that was policy-filtered, tier-gated or not a chat
+        // model — with `excluded: false`, which is what let a `free_only` policy's
+        // paid models reach a client config the next time a limit changed. Go's
+        // `applyCatalogMeta` skips models absent from state.
+        let Some(mut model) = state.models.get(id).cloned() else {
+            continue;
+        };
         model.label = label.clone();
         state.models.insert(id.clone(), model);
         updates += 1;
@@ -3457,7 +3473,15 @@ fn apply_catalog_meta(state: &mut ProviderState, catalog: &ModelCatalog) -> i64 
         {
             continue;
         }
-        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        // A model the fold dropped is not resurrected. The fold's map holds only
+        // the allowed models, so this loop used to fabricate a fresh record for
+        // every catalog entry that was policy-filtered, tier-gated or not a chat
+        // model — with `excluded: false`, which is what let a `free_only` policy's
+        // paid models reach a client config the next time a limit changed. Go's
+        // `applyCatalogMeta` skips models absent from state.
+        let Some(mut model) = state.models.get(id).cloned() else {
+            continue;
+        };
         model.thinking_toggle = true;
         state.models.insert(id.clone(), model);
         updates += 1;
@@ -3477,7 +3501,14 @@ fn apply_catalog_meta(state: &mut ProviderState, catalog: &ModelCatalog) -> i64 
         {
             continue;
         }
-        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        // And here fabrication is worse than elsewhere: it writes
+        // `image_support: "yes"` for a model that has no record at all, asserting
+        // a capability nothing measured. A model the fold dropped is one the
+        // operator's policy or the account's tier excluded, or one that is not a
+        // chat model — none of which a catalog's vision flag should reach.
+        let Some(mut model) = state.models.get(id).cloned() else {
+            continue;
+        };
         if model.image_support != "no" {
             model.image_support = "yes".to_string();
             state.models.insert(id.clone(), model);
@@ -3491,7 +3522,11 @@ fn apply_catalog_meta(state: &mut ProviderState, catalog: &ModelCatalog) -> i64 
         {
             continue;
         }
-        let mut model = state.models.get(id).cloned().unwrap_or_default();
+        // A model the fold dropped is not resurrected, for the same reason as
+        // the loops above: the fabricated record carries `excluded: false`.
+        let Some(mut model) = state.models.get(id).cloned() else {
+            continue;
+        };
         model.max_output_tokens = *max_output;
         state.models.insert(id.clone(), model);
         updates += 1;
@@ -3972,6 +4007,42 @@ fn compute_plan_timed_with_errors(
                     media_checked_at,
                     media_attempts,
                     last_error: failure_reason(id, ProbeResult::Transient),
+                    // Every established fact carried forward.
+                    //
+                    // `..ModelState::default()` erased all of them, and this arm is
+                    // the DOMINANT one: a model inside its recheck window is not
+                    // probed, so it arrives here every cycle. Go has the branch the
+                    // port dropped — `plan.go` does
+                    // `if !ok { next.Models[id] = prior }`, "Model was not probed
+                    // (skipped due to retry window). Keep prior state unchanged."
+                    //
+                    // What the default erased, every applied cycle:
+                    //
+                    // - `context_window` and `max_output_tokens`, so both ceilings
+                    //   went back to unestablished for every model not probed
+                    // - the three modality words, which is why an image capability a
+                    //   probe had established kept disappearing: `set_media_support`
+                    //   below writes only for a model in THIS cycle's media map, so a
+                    //   model that is not a media target lost the word the default had
+                    //   just wiped
+                    // - `label`, `free` and `thinking_toggle`
+                    // - `limit_kind` and `limit_until`, so a rate-limit record vanished
+                    //   and `pending_model_limits` stopped watching the model
+                    // - `excluded`, which is the worst of them: a model previously
+                    //   marked dead was silently UN-excluded while sitting in its own
+                    //   backoff window, and `write_allowlist_from_state` then offered it
+                    //   to clients again — rule 38a undone by a cycle that never probed it
+                    context_window: prior.map(|p| p.context_window).unwrap_or_default(),
+                    max_output_tokens: prior.map(|p| p.max_output_tokens).unwrap_or_default(),
+                    label: prior.map(|p| p.label.clone()).unwrap_or_default(),
+                    free: prior.map(|p| p.free).unwrap_or_default(),
+                    thinking_toggle: prior.map(|p| p.thinking_toggle).unwrap_or_default(),
+                    image_support: prior.map(|p| p.image_support.clone()).unwrap_or_default(),
+                    audio_support: prior.map(|p| p.audio_support.clone()).unwrap_or_default(),
+                    video_support: prior.map(|p| p.video_support.clone()).unwrap_or_default(),
+                    limit_kind: prior.map(|p| p.limit_kind.clone()).unwrap_or_default(),
+                    limit_until: prior.map(|p| p.limit_until).unwrap_or_default(),
+                    excluded: prior.map(|p| p.excluded).unwrap_or(false),
                     ..ModelState::default()
                 };
                 set_media_support(&mut ms, id, media, prior);
@@ -4689,11 +4760,32 @@ impl Service {
             collect_reports(handles, &self.cfg.providers, &mut reports, &self.logger);
         });
 
-        if full_rerun && let Err(error) = self.save_last_full_rerun() {
-            self.logger.warn(
-                "could not save last full rerun time",
-                &[Attr::string("error", error.to_string())],
-            );
+        if full_rerun {
+            // Record that this cycle WAS the full rerun, before saving it.
+            //
+            // `save_last_full_rerun` wrote the stamp it found, and nothing ever
+            // updated the stamp — so the file held either nothing, or the moment the
+            // first full rerun first fell due. Both failure modes are real:
+            //
+            // - absent, so the stamp stays zero and `full_rerun` is false forever:
+            //   full reruns never happen at all
+            // - present, so once the interval elapses `full_rerun` is true on EVERY
+            //   subsequent cycle, because the saved stamp never advances — every
+            //   model probed every cycle, bypassing all backoff, which is unbounded
+            //   work against the provider accounts
+            //
+            // Go sets `s.lastFullRerun = start` before saving it.
+            let start = (self.now)();
+            {
+                let mut guard = mutex_guard(&self.last_full_rerun);
+                *guard = start;
+            }
+            if let Err(error) = self.save_last_full_rerun() {
+                self.logger.warn(
+                    "could not save last full rerun time",
+                    &[Attr::string("error", error.to_string())],
+                );
+            }
         }
 
         CycleReport {
