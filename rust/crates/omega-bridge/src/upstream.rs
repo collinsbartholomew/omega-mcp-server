@@ -172,7 +172,12 @@ pub(crate) fn short_stand_down(after: Duration, bench: Duration) -> Duration {
 /// bridge *knows* the pair cannot be served, and re-hitting it on a timer
 /// burns a call the bridge can predict will be refused.
 pub(crate) fn limit_stand_down(after: Duration, cooldown: Duration) -> Duration {
-    if after > cooldown { after } else { cooldown }
+    // Capped at the same ceiling a throttle is, because both come from the same
+    // header. Honouring a provider's stated window upward is right — HMS answers
+    // `Retry-After: 30512` and a shorter bench is a re-offer known to be refused —
+    // but an unbounded one lets any answer on the upstream socket remove an account
+    // from rotation for 5.8 × 10¹¹ years, with no recovery short of a restart.
+    after.min(PROVIDER_STATED_WAIT_CEILING).max(cooldown)
 }
 
 /// How long a pair throttled by a rate limit stands down before the request
@@ -199,8 +204,31 @@ pub(crate) fn limit_stand_down(after: Duration, cooldown: Duration) -> Duration 
 /// `gate` is the operator's bound for a provider that states nothing —
 /// `BridgeTunables::throttle_gate`, 5 s by default.
 pub(crate) fn throttle_gate(after: Duration, gate: Duration) -> Duration {
-    if after > Duration::ZERO { after } else { gate }
+    if after > Duration::ZERO {
+        after.min(PROVIDER_STATED_WAIT_CEILING)
+    } else {
+        gate
+    }
 }
+
+/// The longest wait a provider's own `Retry-After` can impose.
+///
+/// The hint is honoured at face value, which is right for a stated window — HMS
+/// answers `Retry-After: 30512` and a bench shorter than that is a re-offer the
+/// bridge can predict will be refused. But nothing bounded it, and a `Retry-After`
+/// is an arbitrary number in a header:
+///
+/// - `Retry-After: 18446744073709551615` benches that pair for 5.8 × 10¹¹ years
+/// - an HTTP-date out to the year 11999 does the same
+/// - `retry_after_seconds` relays the same number back to the client as its own
+///
+/// So anything able to answer on the upstream socket could remove an account or a
+/// pair from rotation permanently, with no recovery short of a daemon restart.
+///
+/// Eight hours is the ceiling: longer than any quota window the corpus documents,
+/// and a provider stating more than that is either wrong or adversarial. A bench
+/// this long is still a real signal — it stands down — but it recovers.
+const PROVIDER_STATED_WAIT_CEILING: Duration = Duration::from_secs(8 * 60 * 60);
 
 /// Seconds to put in a Retry-After header; 0 means "no hint to send".
 pub(crate) fn retry_after_seconds(d: Duration) -> u64 {
