@@ -330,8 +330,29 @@ fn set_mode(_path: &str, _mode: u32) -> io::Result<()> {
 /// The error of any step, including a missing destination directory.
 pub fn atomic_write(path: &str, data: &[u8], perm: u32) -> io::Result<()> {
     let dir = crate::paths::dir(path);
-    let tmp = temp_path(&dir);
-    let result = write_via_temp(&tmp, path, data, perm);
+    // A name is chosen and then created, and another thread can take the name in
+    // between — `temp_path` tests existence and `create_temp` creates, and those
+    // are two steps.
+    //
+    // The provider threads all write into the same directory with the same pid, so
+    // they collided on `.omega-tmp-<pid>-0` on every cycle: eight providers, eight
+    // threads, one name. The loser got `File exists (os error 17)` and its state
+    // was never saved — the log says `could not save probe schedule` — so a cycle
+    // could probe a provider and then not record what it learned.
+    //
+    // Retrying the pick-and-create on `AlreadyExists` closes the race without
+    // changing the naming: the loser takes the next attempt number.
+    let mut tmp = temp_path(&dir);
+    let mut result = write_via_temp(&tmp, path, data, perm);
+    let mut retries = 0u32;
+    while matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+        && retries < 64
+    {
+        retries += 1;
+        let _ = fs::remove_file(&tmp);
+        tmp = temp_path(&dir);
+        result = write_via_temp(&tmp, path, data, perm);
+    }
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }

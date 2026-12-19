@@ -1629,6 +1629,14 @@ pub struct Prober {
     free_only: bool,
     routes: Mutex<BTreeMap<String, String>>,
     media_timeout: Duration,
+    /// How long ONE probe may take, measured from when the worker starts it.
+    ///
+    /// A worker cannot use a cycle-wide deadline for this: the queue is a hundred
+    /// and seventy requests on a family of eight accounts, and a shared deadline is
+    /// spent by the first few. Every remaining probe then returns `Transient`
+    /// without asking the provider anything, which records no error and leaves the
+    /// model failed for a reason nothing measured.
+    probe_timeout: Duration,
     /// The family's row in the probe-shape data, when it has one: the route
     /// the family's liveness answer is read from, and what that answer
     /// means. A family with no row is classified by status alone.
@@ -1705,6 +1713,7 @@ impl Prober {
             free_only: false,
             routes: Mutex::new(BTreeMap::new()),
             media_timeout: Duration::ZERO,
+            probe_timeout: Duration::from_secs(90),
             probe_shape: None,
         }
     }
@@ -1720,6 +1729,14 @@ impl Prober {
     }
 
     /// Go: `func (p *Prober) SetMediaTimeout(timeout time.Duration)`.
+    /// The per-attempt probe bound, from the operator's `probe_timeout`.
+    pub fn set_probe_timeout(&mut self, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        self.probe_timeout = timeout;
+    }
+
     pub fn set_media_timeout(&mut self, timeout: Duration) {
         if timeout.is_zero() {
             return;
@@ -2297,7 +2314,20 @@ impl Prober {
                     Some(Json::Array(items)) if !items.is_empty()
                 );
                 if !has_choices && !has_data && !has_results {
-                    return ProbeResult::Dead;
+                    // A 200 that carries no answer is INCONCLUSIVE, not dead.
+                    //
+                    // `Dead` excludes the model — permanently, until a later probe
+                    // answers — and an empty 200 is exactly what a provider returns
+                    // when it is overloaded, rate-shaping, or holding the request in
+                    // a queue that timed out server-side. Reading that as "this model
+                    // will never answer" retires a model the provider is actively
+                    // failing to schedule, and the operator loses it from the catalog
+                    // for a condition that clears.
+                    //
+                    // A genuine "this model is gone" is a 404 or a 410, and those are
+                    // already `NotRouted`. A 200 is the endpoint answering, so the
+                    // model is not gone — it just did not answer this time.
+                    return ProbeResult::Transient;
                 }
                 ProbeResult::Ok
             }
@@ -2549,7 +2579,24 @@ impl Prober {
                         let Some(id) = ids.get(index) else {
                             return;
                         };
-                        let result = self.probe_one(id, deadline);
+                        // Each probe gets its OWN timeout, measured from now.
+                        //
+                        // `probe_timeout` was turned into one deadline for the
+                        // whole cycle, and every worker spent it down: the first few
+                        // models in the queue were probed, the deadline passed, and
+                        // every remaining probe returned `Transient` without asking
+                        // the provider anything.
+                        //
+                        // Measured: NVIDIA answers in forty to fifty seconds under
+                        // load, and a family of eight accounts with twenty-odd models
+                        // each is a hundred and seventy probes. At the configured
+                        // ninety seconds, everything after roughly the second model
+                        // was recorded as a transient failure — which is exactly the
+                        // operator's report that only a few models work, and why the
+                        // failing ones carried no error: a probe that never happened
+                        // records nothing.
+                        let attempt_deadline = deadline.map(|_| Stamp::now().add(self.probe_timeout));
+                        let result = self.probe_one(id, attempt_deadline);
                         mutex_guard(&results).insert(id.clone(), result);
                         if result == ProbeResult::Ok
                             && classify_model(id) == ModelType::Chat
@@ -2559,7 +2606,7 @@ impl Prober {
                             for modality in ["image", "audio", "video"] {
                                 verdicts.insert(
                                     modality.to_string(),
-                                    self.probe_chat_media(id, modality, deadline),
+                                    self.probe_chat_media(id, modality, attempt_deadline),
                                 );
                             }
                             mutex_guard(&media).insert(id.clone(), verdicts);
@@ -2572,7 +2619,7 @@ impl Prober {
                             && classify_model(id) == ModelType::Chat
                             && ceiling_targets.get(id).copied().unwrap_or(false)
                         {
-                            if let Some(ceiling) = self.probe_output_ceiling(id, deadline) {
+                            if let Some(ceiling) = self.probe_output_ceiling(id, attempt_deadline) {
                                 mutex_guard(&ceilings).insert(id.clone(), ceiling);
                             }
                             // The INPUT ceiling, which no catalog field states and
@@ -2587,7 +2634,7 @@ impl Prober {
                             // one, and the bridge could not refuse an over-context
                             // request for it.
                             if input_targets.get(id).copied().unwrap_or(false) {
-                                if let Some(window) = self.probe_input_ceiling(id, deadline) {
+                                if let Some(window) = self.probe_input_ceiling(id, attempt_deadline) {
                                     mutex_guard(&windows).insert(id.clone(), window);
                                 }
                             }
@@ -5079,6 +5126,7 @@ impl Service {
         let mut prober = Prober::new(self.agent.clone(), &provider.base_url, &key);
         prober.set_slots(self.probe_slots.clone());
         prober.set_media_timeout(self.cfg.media_probe_timeout);
+        prober.set_probe_timeout(self.cfg.probe_timeout);
         // The family's probe-shape row, when it has one. The data lives in
         // `provider-probes.json` (the shipped rows plus the operator's own
         // file), so a family opts in by a row and never by a branch here.
@@ -5475,7 +5523,19 @@ impl Service {
             report.error = Some(message);
             report.available = update.previous_available;
             if update.state_dirty {
-                record_probe_limits(&mut update.state.clone(), &prober, now, &self.cfg);
+                // Into the REAL state, not a clone.
+                //
+                // `&mut update.state.clone()` mutated a temporary that was dropped
+                // at the end of the statement, so the save below wrote the state
+                // WITHOUT the limits this line had just recorded. A deferred cycle
+                // therefore learned a provider's limits and then discarded them,
+                // and the bridge lost the rotation signal exactly when the cycle had
+                // gone wrong.
+                //
+                // Go records into the real state before saving, for the stated
+                // reason: "Live limits observed in this cycle are persisted too so
+                // the bridge can rotate away."
+                record_probe_limits(&mut update.state, &prober, now, &self.cfg);
                 let state_path = paths::join(&[
                     &self.cfg.provider_dir,
                     &(provider.id.clone() + ".state.json"),
