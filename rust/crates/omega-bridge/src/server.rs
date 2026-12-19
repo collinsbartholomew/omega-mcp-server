@@ -8351,8 +8351,17 @@ mod tests {
     /// it per entry.
     #[test]
     fn the_operators_model_policy_reaches_the_catalog() {
+        // The free entry states its price as zero rather than omitting the block.
+        //
+        // An empty or unrecognisable pricing block means the price is UNKNOWN, not
+        // free: `PriceValue::zero` used to return true for an unset price, so a paid
+        // model whose block used a key this parser does not read was advertised as
+        // free and served on the free tier. This fixture now says what it means —
+        // the price is zero — which is also what the account's own comment below
+        // describes: the marker is what makes the entry free, and a stated zero
+        // agrees with it rather than standing in for it.
         let mixed = r#"{"data":[
-            {"id":"free-model","endpoint":"/v1/chat/completions","pricing":{}},
+            {"id":"free-model","endpoint":"/v1/chat/completions","pricing":{"prompt":"0","completion":"0"}},
             {"id":"paid-model","endpoint":"/v1/chat/completions","pricing":{"prompt":"0.000001","completion":"0.000002"}}
         ]}"#;
         let upstream = Loopback::json(mixed);

@@ -170,6 +170,18 @@ impl ClientWriters {
     /// non-fatal (a cycle must not die because one client config is
     /// unreadable).
     pub fn write_all(&self, cfg: &Config, logger: &Logger) -> Result<(), String> {
+        // Every writer runs; a failure is recorded and the loop continues.
+        //
+        // Returning on the first error meant one unreadable client config froze
+        // every writer AFTER it in the list, for the life of the process. In the
+        // daemon's periodic path that is a silent stall: a single bad config meant
+        // no client further down was ever refreshed again, with one Error line per
+        // cycle and nothing saying the fleet had stopped being maintained.
+        //
+        // A client that cannot be written is that client's problem, and the
+        // operator is told which. The remaining clients are independent of it and
+        // must still be kept current.
+        let mut failures: Vec<&str> = Vec::new();
         for writer in &self.writers {
             if writer.conditional && !cfg.zed_enabled {
                 continue;
@@ -182,10 +194,17 @@ impl ClientWriters {
                         Attr::string("error", error.clone()),
                     ],
                 );
-                return Err(error);
+                failures.push(writer.name);
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{} client config(s) could not be written: {}",
+            failures.len(),
+            failures.join(", ")
+        ))
     }
 }
 
@@ -1196,25 +1215,38 @@ fn run_daemon(
             return 0;
         }
         let now = Instant::now();
-        let mut deadline = SHUTDOWN_POLL_INTERVAL;
+        // The nearest deadline, floored so an overdue due does not spin.
+        //
+        // The floor used to be applied to the whole wait rather than to the dues
+        // that had passed, which made the nearest-deadline computation dead code:
+        // the minimum over six intervals is always at most one poll, so
+        // `.max(SHUTDOWN_POLL_INTERVAL)` returned exactly one poll, always. The
+        // loop therefore woke four times a second for the life of the process,
+        // plus a `stat` on the settings file per wakeup while reloading is on,
+        // even when the next cycle was ten minutes away.
+        //
+        // Flooring only the OVERDUE dues keeps the intent — a due that has passed
+        // computes a zero wait, and a zero wait returns at once, so a sweep still
+        // running would spin at 100% CPU — while letting a genuinely distant
+        // deadline be slept through.
+        let mut nearest: Option<Duration> = None;
         for due in [
             refresh_due,
             cycle_due,
             limit_due,
             update_due,
-            Some(media_at),
+            current.media_fix.enabled.then_some(media_at),
         ]
         .into_iter()
         .flatten()
         {
-            deadline = deadline.min(due.saturating_duration_since(now));
+            let left = due.saturating_duration_since(now);
+            // A due already past waits one poll rather than nothing, so the loop
+            // acts on it without spinning.
+            let left = left.max(SHUTDOWN_POLL_INTERVAL);
+            nearest = Some(nearest.map_or(left, |current: Duration| current.min(left)));
         }
-        // A due that has already passed computes a zero deadline, and a zero
-        // deadline makes the wait below return at once: a sweep that is still
-        // running reaches the next iteration with its slot due again, so the
-        // loop spins at 100% CPU for the whole sweep. Snap to one poll, which
-        // is the shortest wait the loop can act on anyway.
-        deadline = deadline.max(SHUTDOWN_POLL_INTERVAL);
+        let deadline = nearest.unwrap_or(SHUTDOWN_POLL_INTERVAL);
 
         match reload_rx.recv_timeout(deadline) {
             Ok(next) => {
@@ -1452,8 +1484,14 @@ fn poll_settings_reload(
     if stamp.as_deref() == Some(next_stamp.as_str()) {
         return;
     }
-    *stamp = Some(next_stamp);
-
+    // The stamp is committed only after the file has loaded.
+    //
+    // Recording it first meant a torn read lost the change permanently. Editors
+    // routinely write in two steps, so the stat can land mid-write and the parse
+    // can fail; the stamp was already advanced, the file settles at the same
+    // (modified, size) it was compared against, and it is never re-polled. The
+    // daemon then runs on the stale configuration until the operator edits again —
+    // with a single warning line and no indication the change was dropped.
     let lookup = crate::env::default_lookup();
     let Ok(settings) = omega_settings::load(&current.settings_path, &*lookup) else {
         // Go: the watcher logs and keeps the running settings.
@@ -1463,6 +1501,7 @@ fn poll_settings_reload(
         );
         return;
     };
+    *stamp = Some(next_stamp);
     let next = crate::config::config_from_settings(settings, &*lookup, &current.settings_path);
     let _ = tx.send(next);
 }

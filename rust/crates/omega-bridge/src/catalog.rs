@@ -54,17 +54,45 @@ pub struct PriceValue {
 }
 
 impl PriceValue {
-    /// Zero when absent or numerically zero.
+    /// Whether this price is KNOWN to be zero — that is, free.
+    ///
+    /// An absent price is UNKNOWN, not free, and the two must not be confused.
+    /// The struct's own doc says so: "Absent or unreadable means unknown (not
+    /// zero); numerically zero means free." This method did the opposite, so a
+    /// paid model whose pricing block used a key this parser does not read came
+    /// out with every price unset, `all_zero()` returned true, and the entry was
+    /// advertised as free and served on the free tier.
+    ///
+    /// `parse_pricing` reads seven key names. A block spelling its prices
+    /// differently — `input_token_cost`, `per_request`, a nested object, a string
+    /// that fails to parse — yields seven unset prices, and treating that as free
+    /// is the difference between serving a paid model on a free grant and
+    /// exhausting it.
     pub fn zero(&self) -> bool {
-        !self.set || self.value == 0.0
+        self.set && self.value == 0.0
+    }
+
+    /// Whether the provider stated this price at all.
+    pub fn known(&self) -> bool {
+        self.set
     }
 }
 
 impl UpstreamPricing {
-    /// Whether every price in the block is absent or zero: what a free-tier
-    /// entry looks like.
+    /// Whether every price the provider PUBLISHED is zero.
+    ///
+    /// A price the provider did not publish is unknown and does not block: a
+    /// gateway that states only `prompt` and `completion` says nothing about cache
+    /// pricing, and treating four unpublished prices as evidence against "free"
+    /// made every such entry paid — the catalog came out empty under a `free_only`
+    /// policy.
+    ///
+    /// At least one published price is required, because a block that states
+    /// nothing has said nothing. `zero()` above is what keeps an unrecognised key
+    /// from reading as free: a block whose prices are all spelled in a way this
+    /// parser does not read publishes nothing, so it is not free either.
     pub fn all_zero(&self) -> bool {
-        [
+        let published = [
             &self.input,
             &self.output,
             &self.cache_read,
@@ -72,9 +100,9 @@ impl UpstreamPricing {
             &self.prompt,
             &self.completion,
             &self.cache_input,
-        ]
-        .iter()
-        .all(|price| price.zero())
+        ];
+        let stated: Vec<&PriceValue> = published.iter().copied().filter(|p| p.known()).collect();
+        !stated.is_empty() && stated.iter().all(|price| price.zero())
     }
 }
 
