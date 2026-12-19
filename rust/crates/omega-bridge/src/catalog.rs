@@ -655,25 +655,57 @@ impl StateFileCache {
     }
 
     fn load(&mut self, path: &Path) -> Option<CachedState> {
-        let metadata = fs::metadata(path).ok()?;
-        let modified = metadata.modified().ok();
-        let size = metadata.len();
-        if let Some(cached) = self
-            .entries
-            .get(path)
-            .filter(|cached| cached.size == size && cached.mod_time == modified)
-        {
-            return Some(cached.clone());
-        }
-        let body = fs::read(path).ok()?;
-        let entry = CachedState {
-            mod_time: modified,
-            size,
-            account: parse_json_value(&body).and_then(|value| parse_account(&value)),
-            provider: parse_json_value(&body).and_then(|value| parse_provider(&value)),
+        // A file that cannot be read keeps its PREVIOUS parse.
+        //
+        // The cache's own documentation promised this: "a transient read error must
+        // not empty the roster." The code did the opposite — both `fs::metadata` and
+        // `fs::read` returned `None` on failure, so a momentary stat or read error
+        // yielded the empty roster the doc says must never happen, and the fold then
+        // treated every model on that account as absent.
+        //
+        // The cached copy is only consulted on the mtime-and-size hit path; it was
+        // never used as a fallback.
+        let read_attempted = |path: &Path| -> Option<(Option<std::time::SystemTime>, u64, Vec<u8>)> {
+            let metadata = fs::metadata(path).ok()?;
+            let modified = metadata.modified().ok();
+            let size = metadata.len();
+            let body = fs::read(path).ok()?;
+            Some((modified, size, body))
         };
-        self.entries.insert(path.to_path_buf(), entry.clone());
-        Some(entry)
+
+        if let Some((modified, size, body)) = read_attempted(path) {
+            if let Some(cached) = self
+                .entries
+                .get(path)
+                .filter(|cached| cached.size == size && cached.mod_time == modified)
+            {
+                return Some(cached.clone());
+            }
+            let parsed = parse_json_value(&body);
+            // A body that does not parse is not cached as a successful empty read.
+            //
+            // Storing `account: None, provider: None` under valid metadata means a
+            // half-written state file reads as "no models" for as long as that
+            // mtime and size hold — and the writers do write in two steps, so a
+            // torn read is a real case rather than a hypothetical one. The previous
+            // parse stays instead.
+            let account = parsed.as_ref().and_then(parse_account);
+            let provider = parsed.as_ref().and_then(parse_provider);
+            if account.is_none() && provider.is_none() {
+                return self.entries.get(path).cloned();
+            }
+            let entry = CachedState {
+                mod_time: modified,
+                size,
+                account,
+                provider,
+            };
+            self.entries.insert(path.to_path_buf(), entry.clone());
+            return Some(entry);
+        }
+
+        // The file could not be read at all. Serve what was last parsed.
+        self.entries.get(path).cloned()
     }
 }
 
