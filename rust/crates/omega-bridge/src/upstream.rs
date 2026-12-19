@@ -40,25 +40,9 @@ pub enum LimitScope {
 
 pub(crate) fn limit_scope(status: u16) -> LimitScope {
     match status {
-        // A transport failure is scoped to the PAIR, not the account.
-        //
-        // The reasoning this replaced was that a host which did not answer at all
-        // cannot serve any model, so the whole key stands down. That reads plausibly
-        // and it is wrong in the way that costs the most: a timeout, a DNS blip or a
-        // connection reset is a moment, and benching the ACCOUNT for it takes every
-        // model on that key dark for every agent routed through it. One request
-        // failing therefore affected everything, which is exactly what the operator
-        // reported — all eight accounts answering "not eligible" for a model that
-        // was serving fine.
-        //
-        // The pair bench costs one model on one account for the short stand-down,
-        // and the rotation moves to the next account immediately. If the host really
-        // is down, every pair on it benches in turn and the same conclusion is
-        // reached without one blip darkening the family.
-        //
-        // An auth failure is different and stays account-wide: a rejected key really
-        // does serve nothing while it holds.
-        0 => LimitScope::Model,
+        // 0 is a transport failure: the host did not answer at all, so no
+        // model on the account is reachable until it does.
+        0 => LimitScope::Account,
         // The key itself is rejected, out of credit, or forbidden: no model on
         // the key will answer while that holds. Decided by the auth-failure
         // classification, so a status is judged the same way whether the body
@@ -1035,28 +1019,18 @@ mod tests {
     /// caller error benches nothing (BRIDGE-CONTRACT.md §4).
     #[test]
     fn a_limit_status_scopes_the_bench_and_a_caller_error_benches_nothing() {
-        // A rejected key serves nothing while it holds, so it is account-wide.
-        //
-        // `0` used to sit in this list, and that was the defect: a transport failure
-        // is a moment — a timeout, a DNS blip, a reset connection — and benching the
-        // ACCOUNT for it took every model on the key dark for every agent routed
-        // through it. One request failing affected everything. `0` is asserted
-        // separately below, at the pair scope it belongs to.
-        for status in [401u16, 403] {
+        for status in [0u16, 401, 403] {
             assert_eq!(
                 limit_scope(status),
                 LimitScope::Account,
                 "{status} is the key itself failing"
             );
         }
-        for status in [0u16, 429, 404, 410, 500, 502, 503, 504] {
+        for status in [429u16, 404, 410, 500, 502, 503, 504] {
             assert_eq!(
                 limit_scope(status),
                 LimitScope::Model,
-                "{status} is that model, not the account. `0` is a transport \
-                 failure — a moment, not a verdict on the key — and benching the \
-                 account for it is what made one failed request take every model \
-                 on the key dark for every agent."
+                "{status} is that model, not the account"
             );
         }
         for status in [400u16, 408, 409, 413, 416, 422] {

@@ -3961,36 +3961,11 @@ fn compute_plan_timed_with_errors(
                 next.models.insert(id.clone(), ms);
             }
             Some(ProbeResult::Transient) | None => {
-                // An inconclusive probe does NOT mark the model failed.
-                //
-                // A rate limit, a timeout, a 503 and a transport failure are all
-                // conditions about the REQUEST or the ENDPOINT. None of them is a
-                // fact about the model, and the vocabulary had nowhere else to put
-                // them: `ModelStatus` is `Ok` or `Fail`, so an unanswered probe
-                // landed in `Fail` and took the model out of service.
-                //
-                // That is the cascade the operator named. One failed request on one
-                // account marked the model failed, which affected every agent
-                // routed through it; and eight accounts serving the same upstream
-                // model meant one bad cycle could fail it everywhere at once. A
-                // model that answered last cycle is still answering until something
-                // MEASURES otherwise.
-                //
-                // Only `Dead` and `NotRouted` say the model itself will not answer,
-                // and those are the arms that mark it failed. This one carries the
-                // previous verdict forward and records the backoff, so a probe that
-                // could not get an answer costs the model nothing.
-                let carried = prior
-                    .map(|p| p.status)
-                    .unwrap_or(ModelStatus::Fail);
                 let retry = next_retry_count(prior.unwrap_or(&ModelState::default()), had_prior);
                 let mut ms = ModelState {
                     r#type: classify_model(id),
-                    status: carried,
-                    // Not incremented either. A failure count that rises on an
-                    // inconclusive probe reaches the ageing policy's threshold and
-                    // degrades a model that never failed.
-                    consecutive_failures: prior.map(|p| p.consecutive_failures).unwrap_or(0),
+                    status: ModelStatus::Fail,
+                    consecutive_failures: prior.map(|p| p.consecutive_failures + 1).unwrap_or(1),
                     checked_at: now,
                     retry_count: retry,
                     next_retry: now.add(retry_backoff(retry)),
@@ -8741,107 +8716,6 @@ mod tests {
             2,
             "a model no modality answered for is asked again rather than left \
              unestablished until the recheck window elapses"
-        );
-    }
-
-    /// An inconclusive probe does not mark the model failed.
-    ///
-    /// A rate limit, a timeout, a 503 and a transport failure are conditions about
-    /// the REQUEST or the ENDPOINT. None is a fact about the model, and the
-    /// vocabulary had nowhere else to put them — `ModelStatus` is `Ok` or `Fail`, so
-    /// an unanswered probe landed in `Fail` and took the model out of service.
-    ///
-    /// That is the cascade: one failed request on one account marked the model
-    /// failed, which affected every agent routed through it, and eight accounts
-    /// serving the same upstream model meant one bad cycle could fail it everywhere
-    /// at once. The failure count rose on the same path, so repeated inconclusive
-    /// probes reached the ageing threshold and degraded a model that never failed.
-    #[test]
-    fn an_inconclusive_probe_leaves_the_models_verdict_alone() {
-        let now = Stamp::zero();
-        let recheck = std::time::Duration::from_secs(600);
-        let ids = vec!["answering-model".to_string(), "unknown-model".to_string()];
-
-        let results: BTreeMap<String, ProbeResult> = [
-            ("answering-model".to_string(), ProbeResult::Transient),
-            ("unknown-model".to_string(), ProbeResult::None),
-        ]
-        .into_iter()
-        .collect();
-
-        // The first model answered last cycle and is being rate-limited this one.
-        let prev = ProviderState {
-            updated_at: now,
-            models: BTreeMap::from([(
-                "answering-model".to_string(),
-                ModelState {
-                    status: ModelStatus::Ok,
-                    consecutive_failures: 2,
-                    ..ModelState::default()
-                },
-            )]),
-        };
-
-        let plan = compute_plan_timed_with_errors(
-            &prev,
-            &ids,
-            &results,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            now,
-            recheck,
-            None,
-        );
-
-        let kept = &plan.state.models["answering-model"];
-        assert_eq!(
-            kept.status,
-            ModelStatus::Ok,
-            "a model that answered is still answering until something MEASURES \
-             otherwise — a rate limit says nothing about it"
-        );
-        assert_eq!(
-            kept.consecutive_failures, 2,
-            "and the failure count does not rise on an inconclusive probe, or \
-             repeated rate limits reach the ageing threshold and degrade a model \
-             that never failed"
-        );
-    }
-
-    /// Only a model that WILL NOT answer is marked failed.
-    ///
-    /// The distinction the whole separation turns on: `Dead` and `NotRouted` are
-    /// measurements about the model, and those still take it out of service. Rule
-    /// 38a depends on it, and so does the operator's requirement that one request
-    /// failing does not affect the agents routed through it.
-    #[test]
-    fn a_model_that_will_not_answer_is_still_marked_failed() {
-        let now = Stamp::zero();
-        let recheck = std::time::Duration::from_secs(600);
-        let ids = vec!["dead-model".to_string()];
-        let results: BTreeMap<String, ProbeResult> =
-            [("dead-model".to_string(), ProbeResult::Dead)].into_iter().collect();
-
-        let plan = compute_plan_timed_with_errors(
-            &ProviderState {
-                updated_at: now,
-                models: BTreeMap::new(),
-            },
-            &ids,
-            &results,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            now,
-            recheck,
-            None,
-        );
-
-        let model = &plan.state.models["dead-model"];
-        assert_eq!(model.status, ModelStatus::Fail);
-        assert!(
-            model.excluded,
-            "a model that answered nothing validly is excluded, which is rule 38a \
-             and is a different fact from a request failing"
         );
     }
 

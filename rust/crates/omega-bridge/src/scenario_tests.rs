@@ -225,29 +225,19 @@ fn defect_e4b_retry_after_from_is_first_wins_while_the_contract_asks_for_the_wid
 /// (upstream.rs) bundles `0` in with 401/403 and so silently agrees with it. This
 /// test pins the current classification so fixing it is a visible change.
 #[test]
-fn a_transport_failure_is_scoped_to_the_pair_and_only_an_auth_failure_is_wider() {
-    // DEFECT R3, now fixed. This test used to pin the defect — assert that a
-    // transport failure was classified account-wide, so that fixing it would be a
-    // visible change. It has been fixed, and the assertion is inverted with it.
-    //
-    // The defect cost more than a wrong bench scope. A timeout, a DNS blip or a
-    // connection reset is a moment, and classifying it account-wide took every
-    // model on that key dark for every agent routed through it: one request
-    // failing affected everything. That is what the operator reported — all eight
-    // accounts answering "not eligible" for a model that was serving fine.
-    //
-    // A pair bench costs one model on one account for the short stand-down, and
-    // the rotation moves to the next account at once. If the host really is down,
-    // every pair on it benches in turn and the same conclusion is reached.
+fn defect_r3_the_status_table_scopes_a_transport_failure_to_the_whole_account() {
+    // PINNED DEFECT: a transport failure (status 0) is classified account-wide.
     assert_eq!(
         limit_scope(0),
-        LimitScope::Model,
-        "a transport failure is a moment, not a verdict on the key"
+        LimitScope::Account,
+        "DEFECT R3 (pinned): a transport failure is classified account-wide, \
+         contradicting §4's 'never the whole account'"
     );
-    // A per-model provider fault was already scoped to the pair, and stays so.
+    // The contrast that shows why it is a gap: a per-model provider fault (503,
+    // a busy queue) is scoped to the pair, never the account.
     assert_eq!(limit_scope(503), LimitScope::Model);
-    // An auth failure genuinely IS account-wide: a rejected key serves nothing
-    // while it holds, which is a different fact from a request not arriving.
+    // And an auth failure (401) IS correctly account-wide — the gap is that 0 is
+    // lumped in with it rather than scoped to the pair like 503.
     assert_eq!(limit_scope(401), LimitScope::Account);
 }
 

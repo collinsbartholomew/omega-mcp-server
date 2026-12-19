@@ -1570,41 +1570,6 @@ impl Server {
                 }
             }
         }
-        // Retain every family's previously served entries, whether the fetch
-        // succeeded or failed.
-        //
-        // Retention used to happen only on `Err`. That meant a fetch which
-        // SUCCEEDED and returned fewer models than before silently dropped the
-        // difference — and the catalog then oscillated: the seed served 149 models
-        // from the daemon's state, the first successful fetch replaced that with 53,
-        // and a client asking for one of the 96 was told `unknown model`. The
-        // operator's agents died on exactly that, over and over, with the model
-        // visibly present in the list seconds earlier.
-        //
-        // A model the daemon recorded as servable stays servable until something
-        // MEASURES otherwise, and the measurement is `excluded` — a model the probe
-        // proved answers nothing validly. A provider's listing changing between
-        // cycles is not that measurement; it is often a partial answer, a
-        // pagination difference, or one account's view rather than the family's.
-        //
-        // Retaining costs a request that may 404 on a model the provider dropped.
-        // Dropping costs a client a model it was configured to use, and tells it the
-        // model does not exist. The second is worse, and it is the failure the
-        // operator reported.
-        let fetched_families: HashSet<String> =
-            pending.iter().map(|account| account.family.clone()).collect();
-        for entry in &previous_catalog {
-            // Only the families this refresh actually asked. An entry whose family
-            // has no configured account is not retained: nothing queried it, and
-            // keeping it would serve a model no account can reach.
-            if !fetched_families.contains(&entry.family) {
-                continue;
-            }
-            if !by_id.contains_key(&entry.id) {
-                by_id.insert(entry.id.clone(), entry.clone());
-                order.push(entry.id.clone());
-            }
-        }
         order.sort();
         let catalog: Vec<CatalogEntry> = order
             .iter()
@@ -3230,49 +3195,7 @@ impl Server {
                 ));
                 continue;
             }
-            // The account is not eligible, and the reason is now NAMED rather than
-            // left as the bare "is not eligible".
-            //
-            // The old message covered two completely different situations with one
-            // sentence and no cause: a bench that had just expired within this
-            // second, and a persisted account or model limit read from the daemon's
-            // own state. An operator seeing "nvidia1 is not eligible for X" could
-            // not tell a momentary gate from an exhausted key, and rule 43 exists
-            // precisely so the cause is named.
-            let persisted = self
-                .load_account_state(&account.id)
-                .map(|state| {
-                    let gated = account_gated(Some(&state), SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now));
-                    (gated, state.limit_kind.clone())
-                })
-                .unwrap_or((false, String::new()));
-            if persisted.0 {
-                reasons.push(format!(
-                    "{} is limited by the account's own state{}",
-                    account.id,
-                    if persisted.1.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", persisted.1)
-                    }
-                ));
-                continue;
-            }
-            let model_gated = self
-                .load_model_state(&account.id, &model)
-                .map(|state| { model_gated(&state, SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now)) })
-                .unwrap_or(false);
-            if model_gated {
-                reasons.push(format!("{} is limited for this model", account.id));
-                continue;
-            }
-            // No bench and no persisted limit: the model is simply not on this
-            // account's tier-eligible set, which is a fact about the account's plan
-            // rather than a limit that lifts.
-            reasons.push(format!(
-                "{} does not serve {} on this account's tier",
-                account.id, model
-            ));
+            reasons.push(format!("{} is not eligible for {}", account.id, model));
         }
         if accounts == 0 {
             reasons.push(format!("no accounts for the {family} family"));
