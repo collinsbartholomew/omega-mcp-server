@@ -63,8 +63,8 @@
 //! Until those exist, [`Descriptor::provider_key`], [`Descriptor::model_key`]
 //! and [`ProjectTrust`] are named gaps rather than invented values.
 
-pub mod amp;
 pub mod amazon_q;
+pub mod amp;
 pub mod chatbox;
 pub mod claude;
 pub mod cline;
@@ -105,7 +105,7 @@ pub use descriptor::{
     ConfigFormat, Descriptor, McpVerdict, Platform, ProjectTrust, Refusal, RefusalCode, Scope,
     Transport,
 };
-pub use render::{Desired, Rendered, ServerSpec, SectionSpec, Skipped};
+pub use render::{Desired, Rendered, SectionSpec, ServerSpec, Skipped};
 
 use crate::files::atomic_write;
 
@@ -295,7 +295,10 @@ pub fn write(
                 descriptor,
                 refusal(
                     RefusalCode::UnresolvablePath,
-                    format!("{} could not be read, so it will not be replaced: {err}", path),
+                    format!(
+                        "{} could not be read, so it will not be replaced: {err}",
+                        path
+                    ),
                 ),
             ));
         }
@@ -306,9 +309,9 @@ pub fn write(
     let rendered = render::render(descriptor, desired);
     let patches: Vec<merge::SectionPatch> = rendered.patches;
     let nothing_to_do = patches.is_empty()
-        || patches.iter().all(|patch| {
-            patch.key.is_empty() && patch.block.is_none() && patch.entries.is_empty()
-        });
+        || patches
+            .iter()
+            .all(|patch| patch.key.is_empty() && patch.block.is_none() && patch.entries.is_empty());
     if nothing_to_do && !rendered.skipped.is_empty() {
         return Ok(WriteOutcome {
             slug: descriptor.slug.clone(),
@@ -704,7 +707,10 @@ pub fn write_by_slug(
     desired: &Desired,
     logger: &Logger,
 ) -> Result<harness::Results, String> {
-    match CLIENT_WRITERS.iter().find(|(registered, _)| *registered == slug) {
+    match CLIENT_WRITERS
+        .iter()
+        .find(|(registered, _)| *registered == slug)
+    {
         Some((_, writer)) => writer(entry, home, platform, scope, desired, logger),
         None => {
             let d = Descriptor::unknown(slug);
@@ -726,7 +732,13 @@ mod tests {
         Logger::new(omega_logging::Level::Info, |_line: &str| {})
     }
 
-    fn entry(slug: &str, format: &str, path: &str, mcp_key: &str, project_path: &str) -> SoftwareTarget {
+    fn entry(
+        slug: &str,
+        format: &str,
+        path: &str,
+        mcp_key: &str,
+        project_path: &str,
+    ) -> SoftwareTarget {
         SoftwareTarget {
             slug: slug.to_string(),
             name: slug.to_string(),
@@ -783,10 +795,18 @@ mod tests {
                 Platform::Linux,
             );
             let outcome = write_client(&d, &desired("omega"), &quiet()).unwrap();
-            assert_eq!(outcome.status, WriteStatus::Created, "{format}: {}", outcome.summary());
+            assert_eq!(
+                outcome.status,
+                WriteStatus::Created,
+                "{format}: {}",
+                outcome.summary()
+            );
             let written = fs::read_to_string(&path).unwrap();
             assert!(written.contains(expect), "{format}: {written}");
-            assert!(written.contains("omega-auto-services"), "{format}: {written}");
+            assert!(
+                written.contains("omega-auto-services"),
+                "{format}: {written}"
+            );
         }
     }
 
@@ -801,7 +821,13 @@ mod tests {
         fs::write(&path, original).unwrap();
 
         let d = Descriptor::resolve(
-            &entry("example", "jsonc", &path.to_string_lossy(), "mcpServers", ""),
+            &entry(
+                "example",
+                "jsonc",
+                &path.to_string_lossy(),
+                "mcpServers",
+                "",
+            ),
             "/home/op",
             Platform::Linux,
         );
@@ -809,7 +835,12 @@ mod tests {
         want.owned_mcp_names = vec!["omega".to_string()];
         let outcome = write_client(&d, &want, &quiet()).unwrap();
 
-        assert_eq!(outcome.status, WriteStatus::Updated, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.contains("// my own comment"));
         assert!(written.contains("\"theme\": \"dark\""));
@@ -821,7 +852,11 @@ mod tests {
         assert!(outcome.preserved.contains(&"providers".to_string()));
         assert!(outcome.preserved.contains(&"models".to_string()));
         // Almost the whole file was carried over untouched.
-        assert!(outcome.preserved_bytes > original.len() / 2, "{}", outcome.preserved_bytes);
+        assert!(
+            outcome.preserved_bytes > original.len() / 2,
+            "{}",
+            outcome.preserved_bytes
+        );
     }
 
     #[test]
@@ -838,10 +873,23 @@ mod tests {
         );
         let outcome = write_client(&d, &desired("omega"), &quiet()).unwrap();
 
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         let refusal = outcome.refused.expect("a refusal names why");
-        assert!(refusal.reason.contains(&path.to_string_lossy().to_string()), "{}", refusal.reason);
-        assert_eq!(fs::read_to_string(&path).unwrap(), broken, "the file was consumed");
+        assert!(
+            refusal.reason.contains(&path.to_string_lossy().to_string()),
+            "{}",
+            refusal.reason
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            broken,
+            "the file was consumed"
+        );
     }
 
     #[test]
@@ -867,7 +915,10 @@ mod tests {
 
         let written = fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
-        assert_eq!(parsed["mcpServers"]["omega"]["command"], "/new/omega-auto-services");
+        assert_eq!(
+            parsed["mcpServers"]["omega"]["command"],
+            "/new/omega-auto-services"
+        );
         assert_eq!(parsed["mcpServers"]["theirs"]["command"], "keep-me");
 
         // A name the tool owned last time and does not want now is removed;
@@ -877,8 +928,12 @@ mod tests {
         let mut again = desired("omega");
         again.owned_mcp_names = vec!["omega".to_string()];
         let outcome = write_client(&d, &again, &quiet()).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(parsed["mcpServers"]["theirs"]["command"], "keep-me", "not owned, not removed");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["theirs"]["command"], "keep-me",
+            "not owned, not removed"
+        );
     }
 
     #[test]
@@ -890,7 +945,11 @@ mod tests {
             ("toml", "mcp_servers"),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let name = if format == "toml" { "config.toml" } else { "settings.json" };
+            let name = if format == "toml" {
+                "config.toml"
+            } else {
+                "settings.json"
+            };
             let path = dir.path().join(name);
             let d = Descriptor::resolve(
                 &entry("example", format, &path.to_string_lossy(), mcp_key, ""),
@@ -898,9 +957,17 @@ mod tests {
                 Platform::Linux,
             );
             let outcome = write_client(&d, &desired("omega"), &quiet()).unwrap();
-            assert_eq!(outcome.status, WriteStatus::Created, "{format}: {}", outcome.summary());
+            assert_eq!(
+                outcome.status,
+                WriteStatus::Created,
+                "{format}: {}",
+                outcome.summary()
+            );
             let written = fs::read_to_string(&path).unwrap();
-            assert!(written.contains(mcp_key), "{format} must land under {mcp_key}: {written}");
+            assert!(
+                written.contains(mcp_key),
+                "{format} must land under {mcp_key}: {written}"
+            );
             assert!(
                 !written.contains("mcpServers") || mcp_key == "mcpServers",
                 "a hardcoded key leaked into {format}: {written}"
@@ -910,13 +977,25 @@ mod tests {
 
     #[test]
     fn a_client_the_inventory_does_not_carry_refuses_rather_than_guessing_a_path() {
-        let inventory = vec![entry("claude-code", "json", "~/.claude/settings.json", "mcpServers", ".mcp.json")];
+        let inventory = vec![entry(
+            "claude-code",
+            "json",
+            "~/.claude/settings.json",
+            "mcpServers",
+            ".mcp.json",
+        )];
         let d = Descriptor::lookup(&inventory, "brand-new-editor", "/home/op", Platform::Linux);
-        assert!(d.path.is_empty(), "a refusal must not carry a path to guess at");
+        assert!(
+            d.path.is_empty(),
+            "a refusal must not carry a path to guess at"
+        );
 
         let outcome = write_client(&d, &desired("omega"), &quiet()).unwrap();
         assert_eq!(outcome.status, WriteStatus::Refused);
-        assert_eq!(outcome.refused.as_ref().map(|r| r.code), Some(RefusalCode::NotInInventory));
+        assert_eq!(
+            outcome.refused.as_ref().map(|r| r.code),
+            Some(RefusalCode::NotInInventory)
+        );
         assert!(outcome.refused.unwrap().reason.contains("brand-new-editor"));
     }
 
@@ -928,7 +1007,13 @@ mod tests {
         let path = root.join(".mcp.json");
 
         let d = Descriptor::resolve(
-            &entry("example", "json", &format!("{}/global.json", dir.path().display()), "mcpServers", ".mcp.json"),
+            &entry(
+                "example",
+                "json",
+                &format!("{}/global.json", dir.path().display()),
+                "mcpServers",
+                ".mcp.json",
+            ),
             "/home/op",
             Platform::Linux,
         );
@@ -943,8 +1028,16 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(untrusted.status, WriteStatus::Refused, "{}", untrusted.summary());
-        assert_eq!(untrusted.refused.map(|r| r.code), Some(RefusalCode::UntrustedProject));
+        assert_eq!(
+            untrusted.status,
+            WriteStatus::Refused,
+            "{}",
+            untrusted.summary()
+        );
+        assert_eq!(
+            untrusted.refused.map(|r| r.code),
+            Some(RefusalCode::UntrustedProject)
+        );
         assert!(!path.exists(), "an untrusted folder's file was written");
 
         let trusted = write(
@@ -957,7 +1050,12 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(trusted.status, WriteStatus::Created, "{}", trusted.summary());
+        assert_eq!(
+            trusted.status,
+            WriteStatus::Created,
+            "{}",
+            trusted.summary()
+        );
         assert!(path.exists());
     }
 
@@ -980,7 +1078,12 @@ mod tests {
             want.owned_mcp_names = vec!["omega".to_string()];
 
             let first = write_client(&d, &want, &quiet()).unwrap();
-            assert_eq!(first.status, WriteStatus::Created, "{format}: {}", first.summary());
+            assert_eq!(
+                first.status,
+                WriteStatus::Created,
+                "{format}: {}",
+                first.summary()
+            );
             let after_first = fs::read_to_string(&path).unwrap();
 
             let second = write_client(&d, &want, &quiet()).unwrap();
@@ -990,10 +1093,19 @@ mod tests {
                 "{format}: the second write must be a no-op, got {}\n{after_first}",
                 second.summary()
             );
-            assert_eq!(fs::read_to_string(&path).unwrap(), after_first, "{format} changed on the second write");
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                after_first,
+                "{format} changed on the second write"
+            );
 
             let third = write_client(&d, &want, &quiet()).unwrap();
-            assert_eq!(third.status, WriteStatus::Unchanged, "{format}: {}", third.summary());
+            assert_eq!(
+                third.status,
+                WriteStatus::Unchanged,
+                "{format}: {}",
+                third.summary()
+            );
         }
     }
 
@@ -1011,7 +1123,10 @@ mod tests {
         let d = Descriptor::resolve(&e, "/home/op", Platform::Linux);
         let outcome = write_client(&d, &desired("omega"), &quiet()).unwrap();
         assert_eq!(outcome.status, WriteStatus::Refused);
-        assert_eq!(outcome.refused.map(|r| r.code), Some(RefusalCode::NotInstalled));
+        assert_eq!(
+            outcome.refused.map(|r| r.code),
+            Some(RefusalCode::NotInstalled)
+        );
         assert!(!dir.path().join("absent").exists());
     }
 
@@ -1031,22 +1146,45 @@ mod tests {
     #[test]
     fn the_inventory_report_separates_writable_from_refused() {
         let inventory = vec![
-            entry("claude-code", "json", "~/.claude/settings.json", "mcpServers", ".mcp.json"),
-            entry("zed", "json", "~/.config/zed/settings.json", "context_servers", ""),
+            entry(
+                "claude-code",
+                "json",
+                "~/.claude/settings.json",
+                "mcpServers",
+                ".mcp.json",
+            ),
+            entry(
+                "zed",
+                "json",
+                "~/.config/zed/settings.json",
+                "context_servers",
+                "",
+            ),
             {
                 let mut e = entry("aider", "yaml", "~/.aider.conf.yml", "", ".aider.conf.yml");
                 e.enabled = false;
                 e
             },
             {
-                let mut e = entry("cherry-studio", "sqlite", "~/.config/cherrystudio/db.sqlite", "", "");
+                let mut e = entry(
+                    "cherry-studio",
+                    "sqlite",
+                    "~/.config/cherrystudio/db.sqlite",
+                    "",
+                    "",
+                );
                 e.file_installable = false;
                 e.mcp_verdict = "UNKNOWN".to_string();
                 e
             },
         ];
         let (writable, refused) = inventory_report(&inventory, "/home/op", Platform::Linux);
-        assert_eq!(writable.len(), 2, "{:?}", writable.iter().map(|d| &d.slug).collect::<Vec<_>>());
+        assert_eq!(
+            writable.len(),
+            2,
+            "{:?}",
+            writable.iter().map(|d| &d.slug).collect::<Vec<_>>()
+        );
         assert_eq!(refused.len(), 2);
         assert!(refused.iter().all(|d| d.refusal.is_some()));
         assert!(refused.iter().all(|d| d.path.is_empty()));
@@ -1100,8 +1238,17 @@ mod slice_tests {
         // is what makes "the inventory does not carry it" a real refusal rather
         // than a guess.
         for slug in SLICE {
-            let d = Descriptor::lookup(&[entry(slug, &format!("~/{slug}.json"))], slug, "/home/op", Platform::Linux);
-            assert!(d.writable(), "{slug}: {}", d.refusal.map(|r| r.reason).unwrap_or_default());
+            let d = Descriptor::lookup(
+                &[entry(slug, &format!("~/{slug}.json"))],
+                slug,
+                "/home/op",
+                Platform::Linux,
+            );
+            assert!(
+                d.writable(),
+                "{slug}: {}",
+                d.refusal.map(|r| r.reason).unwrap_or_default()
+            );
             assert_eq!(d.mcp_key, "mcpServers", "{slug}");
         }
     }
@@ -1158,7 +1305,10 @@ mod slice_tests {
 
         let first = write_with_backup(&d, &slice_desired(None), &quiet()).unwrap();
         assert_eq!(first.slice_status(), "merged");
-        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            original
+        );
 
         // Plant an older, more valuable backup and prove the no-op keeps it.
         std::fs::write(format!("{path}.bak"), "the older backup").unwrap();

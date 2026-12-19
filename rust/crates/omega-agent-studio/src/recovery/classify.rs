@@ -195,11 +195,7 @@ pub fn classify(artifact: &Artifact, home: &str) -> Option<FailureClass> {
 }
 
 /// The classifier, with the caller's evidence.
-pub fn classify_with(
-    artifact: &Artifact,
-    home: &str,
-    probe: &Probe,
-) -> Option<FailureClass> {
+pub fn classify_with(artifact: &Artifact, home: &str, probe: &Probe) -> Option<FailureClass> {
     for detector in DETECTORS {
         if let Some(class) = detector(artifact, home, probe) {
             return Some(class);
@@ -244,11 +240,7 @@ fn detect_config_corrupt(artifact: &Artifact, _home: &str, _probe: &Probe) -> Op
 /// a live holder is the failure this class exists to avoid. A repair takes the
 /// tool's **own** advisory lock and refuses when a live holder exists; a stale
 /// client lock is never deleted.
-fn detect_lock_held(
-    artifact: &Artifact,
-    _home: &str,
-    probe: &Probe,
-) -> Option<FailureClass> {
+fn detect_lock_held(artifact: &Artifact, _home: &str, probe: &Probe) -> Option<FailureClass> {
     // A caller may supply the discovered lock directly. Otherwise the
     // adapter's declaration says this artifact has a client lock at all, and
     // the conventional sibling is the only path we may infer from it.
@@ -256,7 +248,9 @@ fn detect_lock_held(
     let lock_path = if probe.lock_path.is_empty() {
         artifact.lock_name?;
         let name = Path::new(&artifact.path).file_name()?;
-        declared_lock = artifact.parent()?.join(format!("{}.lock", name.to_string_lossy()));
+        declared_lock = artifact
+            .parent()?
+            .join(format!("{}.lock", name.to_string_lossy()));
         declared_lock.as_path()
     } else {
         Path::new(&probe.lock_path)
@@ -311,7 +305,10 @@ fn detect_partial_write(artifact: &Artifact, _home: &str, _probe: &Probe) -> Opt
     // adapter's to name; this port reports any `.tmp`/`.new` sibling beside the
     // artifact, which is the shape every atomic writer in the corpus leaves.
     let parent = Path::new(&artifact.path).parent()?;
-    let name = Path::new(&artifact.path).file_name()?.to_string_lossy().into_owned();
+    let name = Path::new(&artifact.path)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
     for sibling in fs::read_dir(parent).ok()? {
         let Ok(entry) = sibling else { continue };
         let sibling_name = entry.file_name().to_string_lossy().into_owned();
@@ -549,10 +546,7 @@ fn detect_credential_invalid(
     }
     // Everything below reads the artifact's own bytes, so it applies only to a
     // shape the tool may open.
-    if !matches!(
-        artifact.shape,
-        Shape::SecretStore | Shape::KeychainEntry
-    ) {
+    if !matches!(artifact.shape, Shape::SecretStore | Shape::KeychainEntry) {
         return None;
     }
     // The read returns early when the artifact cannot be read at all, which is
@@ -683,7 +677,12 @@ fn detect_provider_endpoint_dead(
     // credential, database, lock or env artifact in the same client.
     if matches!(
         artifact.shape,
-        Shape::Json | Shape::Jsonc | Shape::Toml | Shape::Yaml | Shape::IdeProperty | Shape::GuiHeld
+        Shape::Json
+            | Shape::Jsonc
+            | Shape::Toml
+            | Shape::Yaml
+            | Shape::IdeProperty
+            | Shape::GuiHeld
     ) && let Some(recorded) = probe.recorded()
         && recorded.status == 404
         && !recorded.body.to_ascii_lowercase().contains("auth")
@@ -700,7 +699,11 @@ fn detect_provider_endpoint_dead(
 /// The report names the variable, the raw value and the coerced effective value,
 /// because reporting only the effective value hides what the operator typed. A
 /// path-relocating variable routes to `PATH-RELOCATED` and is never edited here.
-fn detect_env_config_invalid(artifact: &Artifact, _home: &str, _probe: &Probe) -> Option<FailureClass> {
+fn detect_env_config_invalid(
+    artifact: &Artifact,
+    _home: &str,
+    _probe: &Probe,
+) -> Option<FailureClass> {
     if !matches!(artifact.shape, Shape::Env) {
         return None;
     }
@@ -879,9 +882,7 @@ fn json_key_present(doc: &serde_json::Value, key: &str) -> bool {
             }
             map.values().any(|value| json_key_present(value, key))
         }
-        serde_json::Value::Array(items) => {
-            items.iter().any(|value| json_key_present(value, key))
-        }
+        serde_json::Value::Array(items) => items.iter().any(|value| json_key_present(value, key)),
         _ => false,
     }
 }
@@ -1112,7 +1113,10 @@ mod tests {
     #[test]
     fn a_backup_past_the_retention_window_is_stale() {
         let (dir, _adapter, artifact) = artifact(b"{\"settings\":{}}", true);
-        let parent = Path::new(&artifact.path).parent().expect("parent").to_path_buf();
+        let parent = Path::new(&artifact.path)
+            .parent()
+            .expect("parent")
+            .to_path_buf();
         let stale = parent.join("config-backup-2020-01-01T00_00_00.000Z.json");
         std::fs::write(&stale, b"{\"old\":true}").expect("write stale");
         // Put the mtime well past the 30-day window.
@@ -1132,7 +1136,10 @@ mod tests {
     #[test]
     fn a_recent_backup_is_not_stale() {
         let (dir, _adapter, artifact) = artifact(b"{\"settings\":{}}", true);
-        let parent = Path::new(&artifact.path).parent().expect("parent").to_path_buf();
+        let parent = Path::new(&artifact.path)
+            .parent()
+            .expect("parent")
+            .to_path_buf();
         let fresh = parent.join("config-backup-2026-12-15T10_00_00.000Z.json");
         std::fs::write(&fresh, b"{\"fresh\":true}").expect("write fresh");
         assert_eq!(classify(&artifact, "/home/omega"), None);
@@ -1203,7 +1210,10 @@ mod tests {
         let jsonc = dir.path().join("settings.jsonc");
         let valid_jsonc = b"{\n // a brace in prose: {\n \"url\": \"https://example.com//x\",\n}\n";
         let artifact = artifact_at(&jsonc, valid_jsonc, Shape::Jsonc);
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
         std::fs::write(&jsonc, b"{\"enabled\": nope}").expect("write corrupt JSONC");
         assert_eq!(
             classify_with(&artifact, "/home/omega", &Probe::bare()),
@@ -1211,8 +1221,15 @@ mod tests {
         );
 
         let toml = dir.path().join("config.toml");
-        let artifact = artifact_at(&toml, b"model = \"gpt-5\"\n[mcp_servers.omega]\ncommand = \"omega\"\n", Shape::Toml);
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        let artifact = artifact_at(
+            &toml,
+            b"model = \"gpt-5\"\n[mcp_servers.omega]\ncommand = \"omega\"\n",
+            Shape::Toml,
+        );
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
         std::fs::write(&toml, b"this is not toml").expect("write corrupt TOML");
         assert_eq!(
             classify_with(&artifact, "/home/omega", &Probe::bare()),
@@ -1295,7 +1312,11 @@ mod tests {
     fn a_stale_version_marker_is_schema_drift_not_config_corrupt() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, b"{\"$schema\":\"https://old.example/settings.json\"}").expect("write");
+        std::fs::write(
+            &path,
+            b"{\"$schema\":\"https://old.example/settings.json\"}",
+        )
+        .expect("write");
         let artifact = Artifact {
             schema: Some(adapters::SchemaFacts {
                 version_keys: &["$schema"],
@@ -1377,7 +1398,10 @@ mod tests {
             }),
             ..bare_artifact(&path, Shape::Json)
         };
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
     }
 
     /// `STATE-LOSS`: the store fell out of the client's own window, quoted from
@@ -1415,7 +1439,10 @@ mod tests {
             retention_days: Some(30),
             ..bare_artifact(&path, Shape::Json)
         };
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
     }
 
     #[test]
@@ -1432,7 +1459,10 @@ mod tests {
             retention_days: Some(30),
             ..bare_artifact(&path, Shape::Json)
         };
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
     }
 
     /// `SESSION-DB-CORRUPT` header arm: a store whose magic is wrong is not a
@@ -1456,7 +1486,10 @@ mod tests {
         let path = dir.path().join("crush.db");
         std::fs::write(&path, b"SQLite format 3\0").expect("write");
         let artifact = bare_artifact(&path, Shape::Sqlite);
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
     }
 
     #[test]
@@ -1593,7 +1626,10 @@ mod tests {
             trust_classes: &[],
             ..bare_artifact(&path, Shape::Json)
         };
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
     }
 
     /// `PLUGIN-MCP-BROKEN`: a stdio command that is not on PATH is broken, and
@@ -1623,13 +1659,12 @@ mod tests {
         // registration is never flagged.
         std::fs::write(dir.path().join("omega"), b"#!/bin/sh\n").expect("binary");
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.path().join("omega"), std::fs::Permissions::from_mode(0o755))
-            .expect("mode");
-        std::fs::write(
-            &path,
-            b"{\"mcp\":{\"omega\":{\"command\":\"omega\"}}}",
+        std::fs::set_permissions(
+            dir.path().join("omega"),
+            std::fs::Permissions::from_mode(0o755),
         )
-        .expect("write");
+        .expect("mode");
+        std::fs::write(&path, b"{\"mcp\":{\"omega\":{\"command\":\"omega\"}}}").expect("write");
         assert_eq!(
             classify_with(&artifact, "/home/omega", &probe),
             None,
@@ -1714,16 +1749,25 @@ mod tests {
         // The pair itself: the raw string, and the fallback the client computed.
         let text = std::fs::read_to_string(&path).expect("read");
         let raw = env_assignment(&text, "AUDIT_LOG_LEVEL").expect("the raw value");
-        assert_eq!(raw, "verbose", "the report can name what the operator typed");
+        assert_eq!(
+            raw, "verbose",
+            "the report can name what the operator typed"
+        );
         assert!(
             !coercion_is_valid(adapters::EnvKind::LogLevel, &raw),
             "and the coercion that silently landed on NONE"
         );
         // A valid level is not a finding, and an absent variable is not one.
         std::fs::write(&path, b"AUDIT_LOG_LEVEL=INFO\n").expect("write");
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
         std::fs::write(&path, b"# nothing\n").expect("write");
-        assert_eq!(classify_with(&artifact, "/home/omega", &Probe::bare()), None);
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None
+        );
     }
 
     /// `PATH-RELOCATED`: a set relocation variable is reported, and an unset one
@@ -1909,7 +1953,11 @@ mod tests {
         std::fs::write(&path, b"SQLite format 3\0").expect("write");
         let artifact = bare_artifact(&path, Shape::Sqlite);
         let probe = Probe {
-            lock_path: dir.path().join("crush.db.lock").to_string_lossy().into_owned(),
+            lock_path: dir
+                .path()
+                .join("crush.db.lock")
+                .to_string_lossy()
+                .into_owned(),
             lock_holder: Some(0),
             ..Probe::bare()
         };

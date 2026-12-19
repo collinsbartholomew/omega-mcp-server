@@ -353,20 +353,17 @@ pub const DESTINATION_MCP: &str = "Settings > MCP";
 /// The diagnostics channel Trae documents for a failing server: "Output panel
 /// (⌘⇧U / Ctrl+Shift+U), channel 'MCP Server Host'; or the server list's gear
 /// icon → Logs" (`trae/behaviours.md:42`).
-pub const DESTINATION_MCP_LOGS: &str =
-    "the Output panel (⌘⇧U / Ctrl+Shift+U), channel \"MCP Server Host\", or the server list's gear icon → Logs";
+pub const DESTINATION_MCP_LOGS: &str = "the Output panel (⌘⇧U / Ctrl+Shift+U), channel \"MCP Server Host\", or the server list's gear icon → Logs";
 
 /// The plan and billing surface: the daily/monthly quota reset, the plan that
 /// gates a model, and the On-Demand Usage toggle.
-pub const DESTINATION_BILLING: &str =
-    "TRAE's plan and billing page (docs.trae.ai/ide/new-plans-and-billing) and the On-Demand Usage page (docs.trae.ai/ide/on-demand-usage)";
+pub const DESTINATION_BILLING: &str = "TRAE's plan and billing page (docs.trae.ai/ide/new-plans-and-billing) and the On-Demand Usage page (docs.trae.ai/ide/on-demand-usage)";
 
 /// The device cap page, which signs an account out of another client.
 pub const DESTINATION_DEVICE_LIMIT: &str = "the \"Device limit reached\" page → Sign out";
 
 /// The region page. Region is IP-decided and "Nothing to fix client-side".
-pub const DESTINATION_REGIONS: &str =
-    "TRAE's \"Supported countries and regions\" page (docs.trae.ai/ide/supported-countries-and-regions)";
+pub const DESTINATION_REGIONS: &str = "TRAE's \"Supported countries and regions\" page (docs.trae.ai/ide/supported-countries-and-regions)";
 
 /// The one address the docs give for a blocked account: 4015's own text.
 pub const DESTINATION_SUPPORT: &str = "feedback@mail.trae.ai";

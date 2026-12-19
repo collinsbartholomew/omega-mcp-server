@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn the_default_client_cap_is_the_historical_number() {
         assert_eq!(RateLimiter::new(100, 200).client_cap(), 10_000);
-        let default = RateLimiter::new(100, 200);
+        let default = Arc::new(RateLimiter::new(100, 200));
         let handler = default.middleware(answered());
         for octet in 1..=50u8 {
             let address = format!("10.0.0.{octet}");
@@ -348,7 +348,7 @@ mod tests {
     fn a_non_positive_client_cap_falls_back_to_the_default() {
         assert_eq!(RateLimiter::with_client_cap(1, 1, 0).client_cap(), 10_000);
         assert_eq!(RateLimiter::with_client_cap(1, 1, -5).client_cap(), 10_000);
-        let limiter = RateLimiter::with_client_cap(100, 200, -1);
+        let limiter = Arc::new(RateLimiter::with_client_cap(100, 200, -1));
         let handler = limiter.middleware(answered());
         for _ in 0..5 {
             let response = handler(&from("10.0.0.9"));

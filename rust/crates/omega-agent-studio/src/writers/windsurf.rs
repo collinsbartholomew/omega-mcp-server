@@ -332,11 +332,7 @@ pub fn swap_channel(path: &str, channel: Channel) -> String {
 /// This client's descriptor, reading the process environment for
 /// [`CHANNEL_ENV_VAR`].
 #[must_use]
-pub fn descriptor_for(
-    inventory: &[SoftwareTarget],
-    home: &str,
-    platform: Platform,
-) -> Descriptor {
+pub fn descriptor_for(inventory: &[SoftwareTarget], home: &str, platform: Platform) -> Descriptor {
     descriptor_with(inventory, home, platform, &process_env)
 }
 
@@ -503,8 +499,7 @@ mod tests {
             enabled: true,
             config_path_linux: "~/.codeium/windsurf/mcp_config.json".to_string(),
             config_path_darwin: "~/.codeium/windsurf/mcp_config.json".to_string(),
-            config_path_windows: "%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json"
-                .to_string(),
+            config_path_windows: "%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json".to_string(),
             format: "json".to_string(),
             mcp_key: "mcpServers".to_string(),
             mcp_verdict: "FILE".to_string(),
@@ -559,10 +554,10 @@ mod tests {
             // And the write really lands in the resolved channel's directory.
             let outcome = install_descriptor(&d, None, &quiet()).unwrap();
             assert_eq!(outcome.slice_status(), "created", "{dir_name}");
-            assert!(std::path::Path::new(&format!(
-                "{home}/.codeium/{dir_name}/{CONFIG_FILE_NAME}"
-            ))
-            .exists());
+            assert!(
+                std::path::Path::new(&format!("{home}/.codeium/{dir_name}/{CONFIG_FILE_NAME}"))
+                    .exists()
+            );
         }
     }
 
@@ -638,14 +633,22 @@ mod tests {
         );
 
         let outcome = install_descriptor(&d, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
-        assert_eq!(outcome.refused.as_ref().map(|r| r.code), Some(RefusalCode::UnresolvablePath));
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(
+            outcome.refused.as_ref().map(|r| r.code),
+            Some(RefusalCode::UnresolvablePath)
+        );
         // Nothing was written into either candidate.
         for name in ["windsurf", "windsurf-next"] {
-            assert!(!std::path::Path::new(&format!(
-                "{home}/.codeium/{name}/{CONFIG_FILE_NAME}"
-            ))
-            .exists());
+            assert!(
+                !std::path::Path::new(&format!("{home}/.codeium/{name}/{CONFIG_FILE_NAME}"))
+                    .exists()
+            );
         }
     }
 
@@ -663,7 +666,10 @@ mod tests {
         // A prefix must not be read as the shorter channel's name.
         assert_eq!(channel_in_segment("windsurf-next"), Some(Channel::Next));
         assert_eq!(channel_in_segment("windsurf"), Some(Channel::Stable));
-        assert_eq!(channel_in_segment("WINDSURF-INSIDERS"), Some(Channel::Insiders));
+        assert_eq!(
+            channel_in_segment("WINDSURF-INSIDERS"),
+            Some(Channel::Insiders)
+        );
         assert_eq!(channel_in_segment("codeium"), None);
     }
 
@@ -674,7 +680,10 @@ mod tests {
         want.servers[0].url = Some("http://127.0.0.1:8091/mcp".to_string());
         let d = descriptor_with(&[entry()], "/home/op", Platform::Linux, &no_env);
         apply_windsurf_fields(&mut want);
-        assert_eq!(want.servers[0].url, None, "url must be dropped, not duplicated");
+        assert_eq!(
+            want.servers[0].url, None,
+            "url must be dropped, not duplicated"
+        );
         assert_eq!(
             want.servers[0]
                 .extra
@@ -702,7 +711,12 @@ mod tests {
         let path = format!("{home}/.codeium/windsurf/{CONFIG_FILE_NAME}");
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Created, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Created,
+            "{}",
+            outcome.summary()
+        );
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains("//"), "strict JSON: {written}");
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
@@ -717,15 +731,27 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Updated, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
 
         let written = std::fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
         assert_eq!(parsed["alwaysApproveList"], serde_json::json!([]));
         assert_eq!(parsed["autoBalanceStrategy"], "off");
-        assert_eq!(parsed["mcpServers"]["theirs"]["serverUrl"], "https://example.test/mcp");
+        assert_eq!(
+            parsed["mcpServers"]["theirs"]["serverUrl"],
+            "https://example.test/mcp"
+        );
         assert!(outcome.preserved.contains(&"alwaysApproveList".to_string()));
-        assert!(outcome.preserved.contains(&"autoBalanceStrategy".to_string()));
+        assert!(
+            outcome
+                .preserved
+                .contains(&"autoBalanceStrategy".to_string())
+        );
     }
 
     #[test]
@@ -736,7 +762,12 @@ mod tests {
         std::fs::write(&path, broken).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         let refusal = outcome.refused.expect("a refusal names why");
         assert!(refusal.reason.contains(&path), "{}", refusal.reason);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
@@ -765,7 +796,10 @@ mod tests {
         assert!(d.path.is_empty());
         let outcome = install_descriptor(&d, None, &quiet()).unwrap();
         assert_eq!(outcome.slice_status(), "refused");
-        assert_eq!(outcome.refused.map(|r| r.code), Some(RefusalCode::NotInInventory));
+        assert_eq!(
+            outcome.refused.map(|r| r.code),
+            Some(RefusalCode::NotInInventory)
+        );
     }
 
     #[test]
@@ -776,7 +810,10 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            original
+        );
     }
 
     #[test]

@@ -968,7 +968,10 @@ pub fn redact_url(value: &str) -> String {
         return "(not set)".to_string();
     }
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     let authority = match without_query.split_once("://") {
         Some((scheme, rest)) => {
             let host = rest.rsplit('@').next().unwrap_or(rest);
@@ -977,7 +980,11 @@ pub fn redact_url(value: &str) -> String {
             }
             format!("{scheme}://{host}")
         }
-        None => without_query.rsplit('@').next().unwrap_or(without_query).to_string(),
+        None => without_query
+            .rsplit('@')
+            .next()
+            .unwrap_or(without_query)
+            .to_string(),
     };
     if authority.is_empty() {
         "(unparseable)".to_string()
@@ -1049,7 +1056,9 @@ pub fn conditions_in_settings(text: &str, settings_path: &str) -> Vec<CodyFindin
     let Some(settings) = document.as_object() else {
         return vec![CodyFinding::new(
             CodyCondition::SettingsNotAnObject,
-            format!("the top level of {settings_path} is not an object, so no `cody.*` key resolves"),
+            format!(
+                "the top level of {settings_path} is not an object, so no `cody.*` key resolves"
+            ),
             settings_path,
         )];
     };
@@ -1093,7 +1102,9 @@ pub fn conditions_in_settings(text: &str, settings_path: &str) -> Vec<CodyFindin
             settings_path,
         ));
     }
-    if settings.get("cody.net.proxy.skipCertValidation").and_then(|value| value.as_bool())
+    if settings
+        .get("cody.net.proxy.skipCertValidation")
+        .and_then(|value| value.as_bool())
         == Some(true)
     {
         found.push(CodyFinding::new(
@@ -1192,7 +1203,9 @@ pub fn conditions_in_settings(text: &str, settings_path: &str) -> Vec<CodyFindin
             settings_path,
         ));
     }
-    if string_setting(settings, "cody.autocomplete.advanced.provider") == Some("experimental-ollama") {
+    if string_setting(settings, "cody.autocomplete.advanced.provider")
+        == Some("experimental-ollama")
+    {
         let local = settings
             .get("cody.autocomplete.experimental.ollamaOptions")
             .and_then(|options| options.get("url"))
@@ -1238,12 +1251,12 @@ pub fn conditions_in_settings(text: &str, settings_path: &str) -> Vec<CodyFindin
 
     // ---- the codebase name.
     if let Some(codebase) = settings.get("cody.codebase")
-        && (codebase.is_null()
-            || codebase.as_str().is_some_and(|text| text.trim().is_empty()))
+        && (codebase.is_null() || codebase.as_str().is_some_and(|text| text.trim().is_empty()))
     {
         found.push(CodyFinding::new(
             CodyCondition::CodebaseEmpty,
-            "`cody.codebase` is set but empty, so Cody has no repository name for the workspace".to_string(),
+            "`cody.codebase` is set but empty, so Cody has no repository name for the workspace"
+                .to_string(),
             settings_path,
         ));
     }
@@ -1426,10 +1439,9 @@ pub fn conditions_in_recorded(recorded: &Recorded, settings_path: &str) -> Vec<C
         } else {
             CodyCondition::QuotaExhausted
         };
-        let retry_after = recorded
-            .headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("retry-after") && !value.trim().is_empty());
+        let retry_after = recorded.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("retry-after") && !value.trim().is_empty()
+        });
         let detail = if condition == CodyCondition::PremiumModelFallback {
             let marker = "switching the model to ";
             let model = body.find(marker).map(|start| {
@@ -1503,7 +1515,9 @@ pub fn conditions_in_recorded(recorded: &Recorded, settings_path: &str) -> Vec<C
             .unwrap_or("network");
         found.push(CodyFinding::new(
             CodyCondition::NetworkUnreachable,
-            format!("the request failed at the transport layer with `{marker}` — DNS, TLS or the proxy"),
+            format!(
+                "the request failed at the transport layer with `{marker}` — DNS, TLS or the proxy"
+            ),
             settings_path,
         ));
     }
@@ -1696,8 +1710,15 @@ mod tests {
 
         let vscode = &adapter.artifacts[0];
         assert_eq!(vscode.id, "vscode-settings");
-        assert_eq!(vscode.shape, Shape::Jsonc, "the host editor's settings are JSONC");
-        assert!(vscode.gate_installed, "only touched when the editor is installed");
+        assert_eq!(
+            vscode.shape,
+            Shape::Jsonc,
+            "the host editor's settings are JSONC"
+        );
+        assert!(
+            vscode.gate_installed,
+            "only touched when the editor is installed"
+        );
         assert_eq!(
             vscode.mcp_entry_key,
             Some("cody.mcpServers"),
@@ -1708,11 +1729,26 @@ mod tests {
         // the corpus never recorded for Cody.
         assert!(vscode.backups.is_none(), "Cody documents no backup set");
         assert!(vscode.schema.is_none(), "Cody documents no version marker");
-        assert!(vscode.retention_days.is_none(), "no retention window is documented");
-        assert!(vscode.db_error_code.is_none(), "no data-inconsistency code exists");
-        assert!(vscode.credential_keys.is_empty(), "the credential store is not a file");
-        assert!(vscode.trust_classes.is_empty(), "no approval class is documented");
-        assert!(vscode.relocation_vars.is_empty(), "no relocation variable exists");
+        assert!(
+            vscode.retention_days.is_none(),
+            "no retention window is documented"
+        );
+        assert!(
+            vscode.db_error_code.is_none(),
+            "no data-inconsistency code exists"
+        );
+        assert!(
+            vscode.credential_keys.is_empty(),
+            "the credential store is not a file"
+        );
+        assert!(
+            vscode.trust_classes.is_empty(),
+            "no approval class is documented"
+        );
+        assert!(
+            vscode.relocation_vars.is_empty(),
+            "no relocation variable exists"
+        );
         assert!(vscode.env_rows.is_empty(), "no env surface is documented");
         assert!(vscode.lock_name.is_none(), "no lock is documented");
 
@@ -1748,8 +1784,12 @@ mod tests {
             "nothing Cody documents takes the host editor down with it"
         );
         assert!(
-            adapter.degrades_silently.contains(&FailureClass::ConfigCorrupt)
-                && adapter.degrades_silently.contains(&FailureClass::ProviderQuotaExhausted),
+            adapter
+                .degrades_silently
+                .contains(&FailureClass::ConfigCorrupt)
+                && adapter
+                    .degrades_silently
+                    .contains(&FailureClass::ProviderQuotaExhausted),
             "the two silent degraders: an inert settings key, and a plan limit \
              the extension reports only inside its chat panel"
         );
@@ -1818,7 +1858,8 @@ mod tests {
             .expect("a settings file has a directory")
             .to_path_buf();
         std::fs::create_dir_all(&parent).unwrap();
-        let broken = "{\n  \"cody.serverEndpoint\": \"https://sourcegraph.com\",\n  \"cody.mcpServers\": {";
+        let broken =
+            "{\n  \"cody.serverEndpoint\": \"https://sourcegraph.com\",\n  \"cody.mcpServers\": {";
         std::fs::write(&artifact.path, broken).unwrap();
 
         let logger = omega_logging::Logger::new(omega_logging::Level::Info, |_line: &str| {});
@@ -1829,7 +1870,10 @@ mod tests {
             crate::files::PASS_LOCK_WAIT,
             &logger,
         );
-        assert_eq!(outcome.skipped, 1, "still nothing for the runner to restore");
+        assert_eq!(
+            outcome.skipped, 1,
+            "still nothing for the runner to restore"
+        );
         assert_eq!(
             std::fs::read_to_string(&artifact.path).unwrap(),
             broken,
@@ -1963,7 +2007,11 @@ mod tests {
     fn a_malformed_endpoint_names_the_key_and_redacts_the_value() {
         let found = only("{\"cody.serverEndpoint\": \"example.com/base?access_token=secret\"}");
         assert_eq!(found.condition, CodyCondition::EndpointMalformed);
-        assert!(found.detail.contains("cody.serverEndpoint"), "{}", found.detail);
+        assert!(
+            found.detail.contains("cody.serverEndpoint"),
+            "{}",
+            found.detail
+        );
         assert!(
             !found.detail.contains("secret"),
             "the query string is dropped: {}",
@@ -1978,8 +2026,16 @@ mod tests {
     fn the_hidden_override_wins_and_is_reported_for_it() {
         let found = only("{\"override.serverEndpoint\": \"https://enterprise.example\"}");
         assert_eq!(found.condition, CodyCondition::EndpointShadowedByOverride);
-        assert!(found.detail.contains("override.serverEndpoint"), "{}", found.detail);
-        assert!(found.action.contains("override.serverEndpoint"), "{}", found.action);
+        assert!(
+            found.detail.contains("override.serverEndpoint"),
+            "{}",
+            found.detail
+        );
+        assert!(
+            found.action.contains("override.serverEndpoint"),
+            "{}",
+            found.action
+        );
     }
 
     /// A disabled certificate check is a finding even when nothing fails: it is
@@ -1988,7 +2044,11 @@ mod tests {
     fn a_disabled_certificate_check_is_reported_even_when_nothing_fails() {
         let found = only("{\"cody.net.proxy.skipCertValidation\": true}");
         assert_eq!(found.condition, CodyCondition::CertValidationDisabled);
-        assert!(found.action.contains("operator's security decision"), "{}", found.action);
+        assert!(
+            found.action.contains("operator's security decision"),
+            "{}",
+            found.action
+        );
     }
 
     /// The `off` switch no error reports anywhere.
@@ -1996,7 +2056,11 @@ mod tests {
     fn suggestions_off_is_a_finding_with_no_error_to_match() {
         let found = only("{\"cody.suggestions.mode\": \"off\"}");
         assert_eq!(found.condition, CodyCondition::SuggestionsOff);
-        assert!(found.detail.contains("proposes nothing"), "{}", found.detail);
+        assert!(
+            found.detail.contains("proposes nothing"),
+            "{}",
+            found.detail
+        );
     }
 
     /// A language map that matches nothing gates every completion off while the
@@ -2036,7 +2100,10 @@ mod tests {
         let found = only("{\"cody.customHeaders\": {\"Authorization\": \"\", \"X-Build\": \"7\"}}");
         assert_eq!(found.condition, CodyCondition::CustomHeaderEmpty);
         assert!(found.detail.contains("Authorization"), "{}", found.detail);
-        assert!(!found.detail.contains("X-Build"), "a healthy header is not a finding");
+        assert!(
+            !found.detail.contains("X-Build"),
+            "a healthy header is not a finding"
+        );
     }
 
     /// An MCP entry that is not an object is reported rather than skipped in
@@ -2045,7 +2112,10 @@ mod tests {
     fn an_mcp_entry_that_is_not_an_object_is_reported() {
         let found = only("{\"cody.mcpServers\": {\"omega\": \"nope\"}}");
         assert_eq!(found.condition, CodyCondition::McpEntryNotAnObject);
-        assert!(findings("{\"cody.mcpServers\": {\"omega\": {\"url\": \"https://mcp.example/sse\"}}}").is_empty());
+        assert!(
+            findings("{\"cody.mcpServers\": {\"omega\": {\"url\": \"https://mcp.example/sse\"}}}")
+                .is_empty()
+        );
     }
 
     /// A stdio command that is a path and does not exist is a finding; one that
@@ -2216,7 +2286,9 @@ mod tests {
             "the presence of the header is named: {}",
             found.detail
         );
-        assert!(only_recorded(&recorded(429, "-32000", "")).condition == CodyCondition::QuotaExhausted);
+        assert!(
+            only_recorded(&recorded(429, "-32000", "")).condition == CodyCondition::QuotaExhausted
+        );
     }
 
     /// The premium-model variant reports the limit *and* the silent model switch,
@@ -2312,10 +2384,18 @@ mod tests {
     /// rate limit.
     #[test]
     fn a_transport_failure_names_the_proxy_settings() {
-        let found = only_recorded(&recorded(0, "", "getaddrinfo ENOTFOUND sourcegraph.example"));
+        let found = only_recorded(&recorded(
+            0,
+            "",
+            "getaddrinfo ENOTFOUND sourcegraph.example",
+        ));
         assert_eq!(found.condition, CodyCondition::NetworkUnreachable);
         assert_eq!(found.class(), Some(FailureClass::ProviderEndpointDead));
-        assert!(found.action.contains("cody.net.proxy.endpoint"), "{}", found.action);
+        assert!(
+            found.action.contains("cody.net.proxy.endpoint"),
+            "{}",
+            found.action
+        );
 
         let overflow = only_recorded(&recorded(400, "", "token limit exceeded"));
         assert_eq!(overflow.condition, CodyCondition::ContextWindowOverflow);
@@ -2343,18 +2423,30 @@ mod tests {
 
         let protocol = only_recorded(&recorded(0, "-32700", ""));
         assert_eq!(protocol.condition, CodyCondition::ProtocolFrameError);
-        assert!(protocol.action.contains("drop the request"), "{}", protocol.action);
+        assert!(
+            protocol.action.contains("drop the request"),
+            "{}",
+            protocol.action
+        );
 
         let canceled = only_recorded(&recorded(0, "-32604", ""));
         assert_eq!(canceled.condition, CodyCondition::RequestAborted);
-        assert!(canceled.action.contains("Never retry"), "{}", canceled.action);
+        assert!(
+            canceled.action.contains("Never retry"),
+            "{}",
+            canceled.action
+        );
 
         let aborted = only_recorded(&recorded(0, "", "The user aborted a request"));
         assert_eq!(aborted.condition, CodyCondition::RequestAborted);
 
         let failed = only_recorded(&recorded(503, "", ""));
         assert_eq!(failed.condition, CodyCondition::RequestFailed);
-        assert!(failed.action.contains("429 is the plan quota"), "{}", failed.action);
+        assert!(
+            failed.action.contains("429 is the plan quota"),
+            "{}",
+            failed.action
+        );
 
         assert!(
             conditions_in_recorded(&recorded(200, "", ""), SETTINGS).is_empty(),
@@ -2433,7 +2525,11 @@ mod tests {
         let unique = names.len();
         names.dedup();
         assert_eq!(names.len(), unique, "no two conditions share a name");
-        assert_eq!(ALL_CONDITIONS.len(), 36, "the exhaustive set this client documents");
+        assert_eq!(
+            ALL_CONDITIONS.len(),
+            36,
+            "the exhaustive set this client documents"
+        );
 
         let unrouted: Vec<&str> = ALL_CONDITIONS
             .iter()
@@ -2472,7 +2568,10 @@ mod tests {
     fn a_finding_line_carries_the_whole_finding() {
         let found = only("{\"cody.suggestions.mode\": \"off\"}");
         let line = found.line();
-        assert!(line.starts_with("Sourcegraph Cody suggestions-off:"), "{line}");
+        assert!(
+            line.starts_with("Sourcegraph Cody suggestions-off:"),
+            "{line}"
+        );
         assert!(line.contains("Settings (JSON)"), "{line}");
     }
 }

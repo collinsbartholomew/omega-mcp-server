@@ -126,9 +126,8 @@ pub fn repair(
     // A declared empty reset is its own artifact-level recovery licence, but
     // never overrides an unresearched client or an irreversible artifact.
     let class_auto = registry_auto && !adapter.unresearched && !artifact.irreversible;
-    let licensed = registry_auto
-        && !adapter.never_auto(FailureClass::ConfigCorrupt)
-        && !artifact.irreversible;
+    let licensed =
+        registry_auto && !adapter.never_auto(FailureClass::ConfigCorrupt) && !artifact.irreversible;
     let auto = licensed
         && artifact
             .backups
@@ -278,7 +277,9 @@ pub fn repair(
                 },
                 Err(error) => {
                     rollback(&snapshot, &artifact.path, logger);
-                    outcome.failed.push(format!("resetting {}: {error}", artifact.path));
+                    outcome
+                        .failed
+                        .push(format!("resetting {}: {error}", artifact.path));
                 }
             }
         }
@@ -324,7 +325,8 @@ fn is_whole(bytes: &[u8], shape: Shape) -> bool {
         // registry cannot read - and the reason a writer for one of them
         // reports a status rather than writing (design section 2: the shape
         // decides the verb ceiling).
-        Shape::Yaml | Shape::ShellRc
+        Shape::Yaml
+        | Shape::ShellRc
         | Shape::Sqlite
         | Shape::IdeProperty
         | Shape::SecretStore
@@ -879,9 +881,18 @@ mod tests {
             if unlicensed {
                 adapter.self_heals.clear();
             }
-            let outcome = repair(&adapter, &artifact, false, std::time::Duration::from_secs(1), &quiet());
+            let outcome = repair(
+                &adapter,
+                &artifact,
+                false,
+                std::time::Duration::from_secs(1),
+                &quiet(),
+            );
             assert_eq!(outcome.repaired, 0);
-            assert_eq!(std::fs::read_to_string(&artifact.path).expect("read"), "{\"settings\":");
+            assert_eq!(
+                std::fs::read_to_string(&artifact.path).expect("read"),
+                "{\"settings\":"
+            );
         }
     }
 
@@ -897,9 +908,18 @@ mod tests {
         )
         .expect("write backup");
         let adapter = adapters::chatbox(dir.path().to_string_lossy().as_ref());
-        let outcome = repair(&adapter, &artifact, false, std::time::Duration::from_secs(1), &quiet());
+        let outcome = repair(
+            &adapter,
+            &artifact,
+            false,
+            std::time::Duration::from_secs(1),
+            &quiet(),
+        );
         assert_eq!(outcome.repaired, 0);
-        assert_eq!(std::fs::read_to_string(&artifact.path).expect("read"), "{\"settings\":");
+        assert_eq!(
+            std::fs::read_to_string(&artifact.path).expect("read"),
+            "{\"settings\":"
+        );
     }
 
     #[test]
@@ -911,9 +931,18 @@ mod tests {
         std::fs::write(&artifact.path, b"{\"settings\":").expect("write");
         let mut adapter = adapters::chatbox(dir.path().to_string_lossy().as_ref());
         adapter.self_heals.clear();
-        let outcome = repair(&adapter, &artifact, false, std::time::Duration::from_secs(1), &quiet());
+        let outcome = repair(
+            &adapter,
+            &artifact,
+            false,
+            std::time::Duration::from_secs(1),
+            &quiet(),
+        );
         assert_eq!(outcome.repaired, 1);
-        assert_eq!(std::fs::read_to_string(&artifact.path).expect("read"), "{}\n");
+        assert_eq!(
+            std::fs::read_to_string(&artifact.path).expect("read"),
+            "{}\n"
+        );
         assert!(outcome.findings[0].automatic);
     }
 

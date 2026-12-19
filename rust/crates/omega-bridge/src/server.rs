@@ -16,15 +16,16 @@ use crate::gemini::{anthropic_error, responses_error};
 use crate::http::{self, Request, Response};
 use crate::sanitize::sanitize_tool_call_arguments;
 use crate::upstream::{
-    self, LimitScope, UpstreamBody, UpstreamResponse, copy_client_headers, relayable_body,
+    self, LimitScope, UpstreamAgents, UpstreamBody, UpstreamResponse, copy_client_headers,
+    relayable_body,
 };
 use crate::verdict::{
-    self, Clearer, FamilyStatusRule, Observation, ProviderRecord, Provenance, RecordKind,
+    self, Clearer, FamilyStatusRule, Observation, Provenance, ProviderRecord, RecordKind,
     StreamOutcome, StreamTap, Verdict, body_shape, truncated_answer,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -646,12 +647,12 @@ fn credential_headers(account: &Account, base: Vec<(String, String)>) -> Vec<(St
 /// warm_one warms one account: the connection-first GET, bounded by the
 /// budget, whose answer is drained so the connection is pooled for the real
 /// turn that follows it.
-fn warm_one(account: &Account, budget: Duration) -> WarmupOutcome {
+fn warm_one(account: &Account, budget: Duration, agent: &ureq::Agent) -> WarmupOutcome {
     let started = Instant::now();
     let url = format!("{}/models", account.base_url.trim_end_matches('/'));
     let mut headers = credential_headers(account, Vec::new());
     headers.push(("Accept".to_string(), "application/json".to_string()));
-    match upstream::warm_probe(&url, &headers, budget) {
+    match upstream::warm_probe(agent, &url, &headers, budget) {
         Ok(status) => {
             eprintln!(
                 "bridge warmup: account {} reached its provider (HTTP {status}) in {:?}",
@@ -764,6 +765,17 @@ pub struct Server {
     /// the caps cannot live on the family row; this is the channel that
     /// already carries per-key behaviour the way `extra_headers` does.
     payload_policies: RwLock<HashMap<String, PayloadPolicy>>,
+    /// The upstream connection pools this server owns. `stop` shuts them
+    /// down, so an upstream call in flight aborts instead of running out the
+    /// whole provider timeout while the daemon is trying to exit.
+    upstream: UpstreamAgents,
+    /// Every client connection being served right now, by id, so `stop` can
+    /// shut the sockets down and a blocked read or write returns at once
+    /// instead of at the next poll.
+    active_streams: Mutex<HashMap<u64, Arc<TcpStream>>>,
+    /// Id source for [`Server::active_streams`]; never exposed, only used to
+    /// pair a registration with its removal.
+    next_stream_id: AtomicU64,
 }
 
 /// Drops the in-flight count when one connection finishes, however it
@@ -952,6 +964,9 @@ impl Server {
             // (rust/docs/providers/ANTHROPIC/status-codes.md).
             max_request_body: AtomicU64::new(http::MAX_PROVIDER_REQUEST_BODY),
             payload_policies: RwLock::new(HashMap::new()),
+            upstream: UpstreamAgents::new(),
+            active_streams: Mutex::new(HashMap::new()),
+            next_stream_id: AtomicU64::new(1),
         };
         server.load_blocked();
         server
@@ -1002,8 +1017,7 @@ impl Server {
     /// The same cap, written. An operator whose provider documents a smaller
     /// endpoint limit (Cerebras' 10 MiB per request) lowers it here.
     pub fn set_max_request_body(&self, bytes: u64) {
-        self.max_request_body
-            .store(bytes.max(1), Ordering::Relaxed);
+        self.max_request_body.store(bytes.max(1), Ordering::Relaxed);
     }
 
     /// Everything the rotation learned, oldest first: benches, hard blocks,
@@ -1357,45 +1371,50 @@ impl Server {
             // because this crate carries no async runtime and no dependency that
             // would supply one.
             for wave in pending.chunks(CATALOG_FETCH_CONCURRENCY) {
-            let mut wave_handles: Vec<CatalogFetch> = Vec::with_capacity(wave.len());
-            for (offset, account) in wave.iter().enumerate() {
-                let index = base + offset;
-                let account = account.clone();
-                // The thread's private copy: building the credential headers
-                // borrows the whole account, so the outer one stays available
-                // to the logging below when the OS refuses the thread.
-                let fetched = account.clone();
-                let timeout = models_timeout;
-                let spawned = std::thread::Builder::new()
-                    .name(format!("omega-bridge-catalog-{}", account.id))
-                    .spawn(move || {
-                        let url = format!("{}/models", fetched.base_url.trim_end_matches('/'));
-                        let mut headers = credential_headers(&fetched, Vec::new());
-                        headers.push(("Accept".to_string(), "application/json".to_string()));
-                        let bytes = match upstream::get(&url, &headers, timeout) {
-                            Ok(bytes) => bytes,
-                            Err(err) => return Err(err),
-                        };
-                        let value = match parse_json_value(&bytes) {
-                            Some(value) => value,
-                            None => return Err("model list was not valid JSON".to_string()),
-                        };
-                        Ok(parse_model_list(&value))
-                    });
-                match spawned {
-                    Ok(handle) => wave_handles.push((index, handle)),
-                    // A thread the OS refused to start costs that account this
-                    // refresh, and only that: the previous model list stands and
-                    // every other account is unaffected.
-                    Err(err) => {
-                        eprintln!(
-                            "bridge catalog fetch thread failed to start: provider={} error={}",
-                            account.id, err
-                        );
-                        slots[index] = Err(format!("catalog fetch thread failed to start: {err}"));
+                if self.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut wave_handles: Vec<CatalogFetch> = Vec::with_capacity(wave.len());
+                for (offset, account) in wave.iter().enumerate() {
+                    let index = base + offset;
+                    let account = account.clone();
+                    // The thread's private copy: building the credential headers
+                    // borrows the whole account, so the outer one stays available
+                    // to the logging below when the OS refuses the thread.
+                    let fetched = account.clone();
+                    let timeout = models_timeout;
+                    let agent = self.upstream.buffered();
+                    let spawned = std::thread::Builder::new()
+                        .name(format!("omega-bridge-catalog-{}", account.id))
+                        .spawn(move || {
+                            let url = format!("{}/models", fetched.base_url.trim_end_matches('/'));
+                            let mut headers = credential_headers(&fetched, Vec::new());
+                            headers.push(("Accept".to_string(), "application/json".to_string()));
+                            let bytes = match upstream::get(&agent, &url, &headers, timeout) {
+                                Ok(bytes) => bytes,
+                                Err(err) => return Err(err),
+                            };
+                            let value = match parse_json_value(&bytes) {
+                                Some(value) => value,
+                                None => return Err("model list was not valid JSON".to_string()),
+                            };
+                            Ok(parse_model_list(&value))
+                        });
+                    match spawned {
+                        Ok(handle) => wave_handles.push((index, handle)),
+                        // A thread the OS refused to start costs that account this
+                        // refresh, and only that: the previous model list stands and
+                        // every other account is unaffected.
+                        Err(err) => {
+                            eprintln!(
+                                "bridge catalog fetch thread failed to start: provider={} error={}",
+                                account.id, err
+                            );
+                            slots[index] =
+                                Err(format!("catalog fetch thread failed to start: {err}"));
+                        }
                     }
                 }
-            }
                 // Join the wave before starting the next, so at most
                 // CATALOG_FETCH_CONCURRENCY fetch threads are ever in flight.
                 for (index, handle) in wave_handles {
@@ -1570,6 +1589,43 @@ impl Server {
                 }
             }
         }
+        // Retain every family's previously served entries, whether the fetch
+        // succeeded or failed.
+        //
+        // Retention used to happen only on `Err`. That meant a fetch which
+        // SUCCEEDED and returned fewer models than before silently dropped the
+        // difference — and the catalog then oscillated: the seed served 149 models
+        // from the daemon's state, the first successful fetch replaced that with 53,
+        // and a client asking for one of the 96 was told `unknown model`. The
+        // operator's agents died on exactly that, over and over, with the model
+        // visibly present in the list seconds earlier.
+        //
+        // A model the daemon recorded as servable stays servable until something
+        // MEASURES otherwise, and the measurement is `excluded` — a model the probe
+        // proved answers nothing validly. A provider's listing changing between
+        // cycles is not that measurement; it is often a partial answer, a
+        // pagination difference, or one account's view rather than the family's.
+        //
+        // Retaining costs a request that may 404 on a model the provider dropped.
+        // Dropping costs a client a model it was configured to use, and tells it the
+        // model does not exist. The second is worse, and it is the failure the
+        // operator reported.
+        let fetched_families: HashSet<String> = pending
+            .iter()
+            .map(|account| account.family.clone())
+            .collect();
+        for entry in &previous_catalog {
+            // Only the families this refresh actually asked. An entry whose family
+            // has no configured account is not retained: nothing queried it, and
+            // keeping it would serve a model no account can reach.
+            if !fetched_families.contains(&entry.family) {
+                continue;
+            }
+            if !by_id.contains_key(&entry.id) {
+                by_id.insert(entry.id.clone(), entry.clone());
+                order.push(entry.id.clone());
+            }
+        }
         order.sort();
         let catalog: Vec<CatalogEntry> = order
             .iter()
@@ -1611,7 +1667,8 @@ impl Server {
                 .iter()
                 .map(|account| {
                     let account = account.clone();
-                    scope.spawn(move || warm_one(&account, budget))
+                    let agent = self.upstream.buffered();
+                    scope.spawn(move || warm_one(&account, budget, &agent))
                 })
                 .collect();
             handles
@@ -1731,6 +1788,17 @@ impl Server {
     /// and never speaks must not hold a worker, and a client that never reads
     /// must not hold a write.
     pub fn handle(&self, stream: &mut TcpStream) {
+        // Register the connection so a stop can shut the socket down and
+        // unblock this thread wherever it is: idle waiting, reading a body,
+        // relaying a stream or writing an answer.
+        let connection = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let registered = stream.try_clone().ok().map(Arc::new);
+        if let Some(socket) = &registered {
+            self.active_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(connection, Arc::clone(socket));
+        }
         // The whole life of the connection rather than its first request: this
         // is the loop that stops an operator's TLS handshake from being paid
         // again on every turn. The per-answer write deadline, and the streaming
@@ -1789,6 +1857,10 @@ impl Server {
                 http::ReadError::Io(_) => None,
             },
         );
+        self.active_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&connection);
     }
 
     /// route maps a request to its handler. Unknown paths and wrong methods
@@ -2510,9 +2582,8 @@ impl Server {
                         // seconds the queue waited.
                         let cooldown_until = queue_base + self.config.cooldown.as_secs();
                         for account_id in &gated_accounts {
-                            let account_state = {
-                                read_guard(&self.account_index).get(account_id).cloned()
-                            };
+                            let account_state =
+                                { read_guard(&self.account_index).get(account_id).cloned() };
                             if let Some(state) = account_state {
                                 // SET, not extend: the cooldown floor is the
                                 // whole pause, so a gate bench the queue let
@@ -2712,7 +2783,9 @@ impl Server {
             // would refuse is not benched for (the condition is the caller's to
             // clear) and the rotation tries the next account; if EVERY account
             // is over its cap the request is refused with the cap named.
-            if let Some(reason) = payload_cap_violation(&call.payload, &self.payload_policy(&account.account.id)) {
+            if let Some(reason) =
+                payload_cap_violation(&call.payload, &self.payload_policy(&account.account.id))
+            {
                 claims.pop();
                 cap_reason = Some(reason);
                 continue;
@@ -2731,6 +2804,7 @@ impl Server {
                 "application/json".to_string(),
             );
             let response = match upstream::post(
+                &self.upstream,
                 &url,
                 &body,
                 &request_headers,
@@ -2824,16 +2898,11 @@ impl Server {
                     "bridge rotation: {} answered HTTP 200 with no completion for {}; the pair stands down until {} and the rotation continues",
                     account.account.id,
                     call.model,
-                    clock_time(
-                        now_secs() + self.config.tunables.overload_bench.as_secs()
-                    )
+                    clock_time(now_secs() + self.config.tunables.overload_bench.as_secs())
                 );
                 last = Some(UpstreamResponse {
                     status: upstream::SILENT_UPSTREAM_STATUS,
-                    headers: vec![(
-                        "Content-Type".to_string(),
-                        "application/json".to_string(),
-                    )],
+                    headers: vec![("Content-Type".to_string(), "application/json".to_string())],
                     body: UpstreamBody::Buffered(upstream::silent_upstream_envelope(
                         upstream::SILENT_UPSTREAM_STATUS,
                     )),
@@ -3036,7 +3105,10 @@ impl Server {
                                 // The operator's stand-down for a busy queue, not a
                                 // module constant: the daemon's pause is what
                                 // Config::tunables::overload_bench says it is.
-                                upstream::short_stand_down(after, self.config.tunables.overload_bench)
+                                upstream::short_stand_down(
+                                    after,
+                                    self.config.tunables.overload_bench,
+                                )
                             } else if queueable_limit {
                                 upstream::throttle_gate(after, self.config.tunables.throttle_gate)
                             } else {
@@ -3046,12 +3118,8 @@ impl Server {
                             // account-wide limit still takes the account out of
                             // rotation while the request is answered elsewhere.
                             // What the scope changes is the ANSWER, not the bench.
-                            let benched_until = self.bench_scope(
-                                &account.account.id,
-                                &call.model,
-                                scope,
-                                bench,
-                            );
+                            let benched_until =
+                                self.bench_scope(&account.account.id, &call.model, scope, bench);
                             if queueable_limit {
                                 // The gate instant the bench itself wrote: the
                                 // queue waits for the SAME second the pair is
@@ -3195,7 +3263,57 @@ impl Server {
                 ));
                 continue;
             }
-            reasons.push(format!("{} is not eligible for {}", account.id, model));
+            // The account is not eligible, and the reason is now NAMED rather than
+            // left as the bare "is not eligible".
+            //
+            // The old message covered two completely different situations with one
+            // sentence and no cause: a bench that had just expired within this
+            // second, and a persisted account or model limit read from the daemon's
+            // own state. An operator seeing "nvidia1 is not eligible for X" could
+            // not tell a momentary gate from an exhausted key, and rule 43 exists
+            // precisely so the cause is named.
+            let persisted = self
+                .load_account_state(&account.id)
+                .map(|state| {
+                    let gated = account_gated(
+                        Some(&state),
+                        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now),
+                    );
+                    (gated, state.limit_kind.clone())
+                })
+                .unwrap_or((false, String::new()));
+            if persisted.0 {
+                reasons.push(format!(
+                    "{} is limited by the account's own state{}",
+                    account.id,
+                    if persisted.1.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", persisted.1)
+                    }
+                ));
+                continue;
+            }
+            let model_gated = self
+                .load_model_state(&account.id, &model)
+                .map(|state| {
+                    model_gated(
+                        &state,
+                        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(now),
+                    )
+                })
+                .unwrap_or(false);
+            if model_gated {
+                reasons.push(format!("{} is limited for this model", account.id));
+                continue;
+            }
+            // No bench and no persisted limit: the model is simply not on this
+            // account's tier-eligible set, which is a fact about the account's plan
+            // rather than a limit that lifts.
+            reasons.push(format!(
+                "{} does not serve {} on this account's tier",
+                account.id, model
+            ));
         }
         if accounts == 0 {
             reasons.push(format!("no accounts for the {family} family"));
@@ -3349,59 +3467,16 @@ impl Server {
         *slot
     }
 
-    /// Run serves until the listener closes or [`Server::stop`] is called.
-    /// Accept blocks for at most [`BridgeTunables::accept_poll`], so a stop request from
-    /// another thread is noticed within a second instead of waiting for the
-    /// next client forever: the Go bridge's context cancellation is this
-    /// flag plus the poll.
-    /// Binds with `SO_REUSEPORT` where the platform offers it.
-    ///
-    /// This is what removes the restart window rather than shortening it. A
-    /// plain `bind` closes the port the instant the old process begins to exit,
-    /// and until the new one reaches its own bind every client is refused — which
-    /// is what the operator's agents saw, and what killed four catalogue agents
-    /// mid-run. systemd's eight-second stop window makes it worse: a daemon inside
-    /// a cycle cannot finish in eight seconds, so it is killed with the listener
-    /// closed for the whole window.
-    ///
-    /// With `SO_REUSEPORT` a second process may bind the same address while the
-    /// first still holds it, and the kernel distributes connections between them.
-    /// A restart then overlaps instead of interrupting: the old bridge keeps
-    /// answering until it exits, and the new one is accepting before that happens.
-    /// There is no moment where nothing is listening.
-    ///
-    /// Falling back to a plain bind when the option is unavailable keeps the
-    /// behaviour every other platform already has, so this is an improvement where
-    /// the kernel supports it rather than a new requirement — and rule 54's
-    /// cross-platform demand is met by the fallback rather than by a `cfg` that
-    /// changes behaviour.
-    ///
     /// The listening socket systemd activated, when there is one and it is the
     /// address this bridge was configured to serve.
-    ///
-    /// Socket activation is what removes the restart window rather than
-    /// shortening it. A process that owns its port closes it when it stops, so
-    /// every client is refused from that instant until the next process binds —
-    /// and systemd gives this daemon eight seconds to leave a cycle that can take
-    /// minutes, so a restart landing mid-cycle is a real outage. When systemd owns
-    /// the socket instead, the descriptor outlives the service: connections queue
-    /// in the kernel while the new process starts and nothing is refused.
-    ///
-    /// **The address is checked, and a mismatch is not served.** The port is
-    /// runtime configuration and the `.socket` unit is written at install time, so
-    /// the two can disagree — an operator who changes `bridge.port` in settings
-    /// without reinstalling. Adopting a socket on the wrong address would put the
-    /// bridge on a port its clients are not pointing at while the configured port
-    /// went unserved, which is worse than the window this removes. So the
-    /// inherited descriptor is used only when it is already listening on the
-    /// configured address, and otherwise the bridge binds its own and the
-    /// mismatch is reported.
     #[cfg(unix)]
     fn inherited_listener(bind: &str, port: u16) -> Option<TcpListener> {
-        use std::os::fd::{FromRawFd, RawFd};
+        use std::os::fd::RawFd;
 
         const LISTEN_FDS_START: RawFd = 3;
-        let count: u32 = std::env::var("LISTEN_FDS").ok().and_then(|v| v.parse().ok())?;
+        let count: u32 = std::env::var("LISTEN_FDS")
+            .ok()
+            .and_then(|v| v.parse().ok())?;
         if count == 0 {
             return None;
         }
@@ -3413,18 +3488,60 @@ impl Server {
                 return None;
             }
         }
-        // SAFETY: systemd passed ownership of descriptor 3 to this process and
-        // nothing else holds it.
-        let listener = unsafe { TcpListener::from_raw_fd(LISTEN_FDS_START) };
+        Self::adopt_inherited_listener(LISTEN_FDS_START, bind, port)
+    }
+
+    /// Adopts systemd's listening descriptor as a **duplicate**, never by
+    /// taking ownership of the inherited number.
+    ///
+    /// The listener this bridge serves through is created and dropped inside
+    /// one daemon process; a settings reload stops and restarts it in place.
+    /// Taking ownership of descriptor 3 with `from_raw_fd` closed it when the
+    /// first bridge stopped, so the restart found `LISTEN_FDS=1` set but fd 3
+    /// gone, fell back to binding its own socket, and failed `EADDRINUSE`
+    /// because systemd still owned the port. The daemon kept running with no
+    /// bridge at all. Duplicating the descriptor keeps the inherited one open
+    /// for every later bridge start in the same process; closing our clone
+    /// never closes systemd's copy.
+    ///
+    /// The listening socket systemd activated, when there is one and it is the
+    /// address this bridge was configured to serve, is what removes the
+    /// restart window rather than shortening it: the port belongs to systemd
+    /// and stays listening while this service restarts.
+    ///
+    /// **The address is checked, and a mismatch is not served.** The port is
+    /// runtime configuration and the `.socket` unit is written at install time, so
+    /// the two can disagree — an operator who changes `bridge.port` in settings
+    /// without reinstalling. Adopting a socket on the wrong address would put the
+    /// bridge on a port its clients are not pointing at while the configured port
+    /// went unserved, which is worse than the window this removes. So the
+    /// inherited descriptor is used only when it is already listening on the
+    /// configured address, and otherwise the bridge binds its own and the
+    /// mismatch is reported.
+    #[cfg(unix)]
+    fn adopt_inherited_listener(
+        fd: std::os::fd::RawFd,
+        _bind: &str,
+        port: u16,
+    ) -> Option<TcpListener> {
+        use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd};
+
+        // SAFETY: `fd` is borrowed only to ask the OS for a duplicate; the
+        // original remains open and owned by the inherited descriptor table.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        let owned = borrowed.try_clone_to_owned().ok()?;
+        // SAFETY: `owned` is a fresh duplicate this listener now owns; the
+        // cloned descriptor is transferred without closing anything else.
+        let listener = unsafe { TcpListener::from_raw_fd(owned.into_raw_fd()) };
         // Does it serve the address this bridge was told to serve? `local_addr`
         // answers from the kernel, so this costs no request.
         let Ok(actual) = listener.local_addr() else {
             return None;
         };
-        let wanted_port = actual.port();
-        if wanted_port != port {
+        let actual_port = actual.port();
+        if actual_port != port {
             eprintln!(
-                "bridge: systemd activated port {wanted_port} but bridge.port is {port}; \
+                "bridge: systemd activated port {actual_port} but bridge.port is {port}; \
                  binding our own so the configured address is served — reinstall, or align \
                  omega-auto-services.socket with the settings"
             );
@@ -3434,9 +3551,7 @@ impl Server {
         // socket unit names it; a non-loopback activation would be a different
         // deployment and is not silently adopted.
         if !actual.ip().is_loopback() {
-            eprintln!(
-                "bridge: systemd activated a non-loopback address {actual}; binding our own"
-            );
+            eprintln!("bridge: systemd activated a non-loopback address {actual}; binding our own");
             return None;
         }
         Some(listener)
@@ -3447,70 +3562,11 @@ impl Server {
         None
     }
 
-    #[cfg(unix)]
-    fn bind_reusable(bind: &str, port: u16) -> std::io::Result<TcpListener> {
-        use std::os::fd::FromRawFd;
-
-        // `SO_REUSEPORT`, declared directly the way this codebase already declares
-        // `signal`: the crate carries no dependencies, and `std` does not yet
-        // expose the option on a stable surface.
-        //
-        // 15 is `SO_REUSEPORT` on Linux; the value is the same on the BSDs this
-        // tool also targets. `SOL_SOCKET` is 1 everywhere.
-        const SOL_SOCKET: i32 = 1;
-        const SO_REUSEPORT: i32 = 15;
-        unsafe extern "C" {
-            #[link_name = "setsockopt"]
-            fn setsockopt(
-                fd: i32,
-                level: i32,
-                name: i32,
-                value: *const std::ffi::c_void,
-                length: u32,
-            ) -> i32;
-        }
-
-        // Bind first, then set the option. The kernel honours `SO_REUSEPORT` for
-        // connections arriving AFTER it is set, and the window between our bind
-        // and our own setsockopt is one where nothing connects: the port is not
-        // yet in the accept queue.
-        let listener = TcpListener::bind((bind, port))?;
-        use std::os::fd::AsRawFd;
-        let fd = listener.as_raw_fd();
-        let on: i32 = 1;
-        // SAFETY: `fd` is this listener's descriptor, owned here; the option is
-        // one int and the length matches it.
-        let rc = unsafe {
-            setsockopt(
-                fd,
-                SOL_SOCKET,
-                SO_REUSEPORT,
-                                std::ptr::addr_of!(on).cast::<std::ffi::c_void>(),
-                std::mem::size_of::<i32>() as u32,
-            )
-        };
-        if rc != 0 {
-            // A kernel that refuses the option costs the overlap, not the bridge:
-            // fall back to the plain bind that every platform already has rather
-            // than failing to serve. Rule 54 is met by the fallback.
-            return Ok(listener);
-        }
-        // `from_raw_fd` would take ownership of a descriptor `listener` still
-        // owns, so the listener is handed over instead: `into_raw_fd` surrenders
-        // it without closing.
-        use std::os::fd::IntoRawFd;
-        let raw = listener.into_raw_fd();
-        // SAFETY: ownership of `raw` was just transferred from `listener`, which
-        // is now gone. The resulting `TcpListener` owns the descriptor.
-        Ok(unsafe { TcpListener::from_raw_fd(raw) })
-    }
-
-    #[cfg(not(unix))]
-    fn bind_reusable(bind: &str, port: u16) -> std::io::Result<TcpListener> {
-        let _ = port;
-        TcpListener::bind((bind, port))
-    }
-
+    /// Run serves until the listener closes or [`Server::stop`] is called.
+    /// Accept blocks for at most [`BridgeTunables::accept_poll`], so a stop request from
+    /// another thread is noticed within a second instead of waiting for the
+    /// next client forever: the Go bridge's context cancellation is this
+    /// flag plus the poll.
     pub fn run(&self) -> std::io::Result<()> {
         if self.config.auth_token.is_empty() && !self.config.allow_anonymous {
             return Err(std::io::Error::new(
@@ -3521,10 +3577,11 @@ impl Server {
         // The socket systemd activated when it is the configured address, and our
         // own bind otherwise. Serving the inherited descriptor is what makes a
         // restart invisible to a client: the port belongs to systemd, so stopping
-        // this service does not close it.
+        // this service does not close it. A duplicate daemon fails fast on the
+        // port because the listener does not set SO_REUSEPORT.
         let listener = match Self::inherited_listener(self.config.bind.as_str(), self.config.port) {
             Some(listener) => listener,
-            None => Self::bind_reusable(self.config.bind.as_str(), self.config.port)?,
+            None => TcpListener::bind((self.config.bind.as_str(), self.config.port))?,
         };
         listener.set_nonblocking(true)?;
         *write_guard(&self.started) = Some(Instant::now());
@@ -3628,15 +3685,33 @@ impl Server {
         Ok(())
     }
 
-    /// Stop tells the accept loop to return on its next poll. A connection
-    /// already being handled runs to completion; no in-flight request is
-    /// aborted. Go: the `ctx.Done()` side of `server.Run(ctx)`.
-    /// Stops the bridge. An in-flight rotation stops walking the moment this is
-    /// called, so a request being served across a limited family does not hold the
-    /// process for the length of that walk.
+    /// Stops the bridge: the accept loop returns on its next poll, every
+    /// connection it is serving is shut down, and the upstream pools are
+    /// torn down so a blocked request aborts instead of running out the
+    /// provider timeout. An in-flight rotation stops walking the moment this
+    /// is called, so a request being served across a limited family does not
+    /// hold the process for the length of that walk.
     pub fn stop(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.stopped.store(true, Ordering::SeqCst);
+        // Abort the upstream pools first: every in-flight `get`/`post` fails
+        // now instead of at the provider timeout, and a new one is refused.
+        self.upstream.shutdown();
+        // Then every client socket. A reader blocked on idle bytes wakes with
+        // an error, a writer blocked on a stalled client fails its write, and
+        // a streaming relay stops at its next read. Draining the registry is
+        // deliberate: a handle that ends after us simply finds nothing to
+        // remove.
+        let streams: Vec<Arc<TcpStream>> = {
+            let mut guard = self
+                .active_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().map(|(_, stream)| stream).collect()
+        };
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Clears the stop flags so the same server can serve again.
@@ -4555,7 +4630,7 @@ fn structural_payload_violation(payload: &JsonValue) -> Option<String> {
                     "an image_url data: URI for {media} is not base64-encoded"
                 ));
             }
-            if base64_decoded_len(data) .is_none() {
+            if base64_decoded_len(data).is_none() {
                 return Some(format!(
                     "an image_url data: URI for {media} carries base64 that does not decode"
                 ));
@@ -6435,16 +6510,8 @@ mod tests {
     #[test]
     fn a_throttled_request_is_queued_and_served_when_the_gate_opens() {
         let gated = scripted_upstream(vec![
-            (
-                429,
-                r#"{"error":{"message":"rate limited","code":429}}"#,
-                0,
-            ),
-            (
-                200,
-                r#"{"choices":[{"message":{"content":"pong"}}]}"#,
-                0,
-            ),
+            (429, r#"{"error":{"message":"rate limited","code":429}}"#, 0),
+            (200, r#"{"choices":[{"message":{"content":"pong"}}]}"#, 0),
         ]);
         let tunables = BridgeTunables {
             throttle_gate: Duration::from_millis(300),
@@ -6457,8 +6524,7 @@ mod tests {
         let started = Instant::now();
         let response = s.route(&post("/v1/chat/completions", &chat_body()));
         assert_eq!(
-            response.status,
-            200,
+            response.status, 200,
             "the queued request is served when the gate opens: {:?}",
             response
         );
@@ -6578,7 +6644,10 @@ mod tests {
             limit_queue_capacity: 8,
             ..BridgeTunables::default()
         };
-        let s = bridge_with_tunables(vec![account_at("anthropic1", "anthropic", capped.url())], tunables);
+        let s = bridge_with_tunables(
+            vec![account_at("anthropic1", "anthropic", capped.url())],
+            tunables,
+        );
         s.set_catalog(vec![CatalogEntry {
             seen_at: None,
             id: "anthropic/m".to_string(),
@@ -6712,18 +6781,10 @@ mod tests {
     /// already told it to wait.
     #[test]
     fn every_account_answering_a_limit_carries_the_widest_retry_after_to_the_client() {
-        let ten = counting_upstream_with_retry_after(
-            1,
-            429,
-            r#"{"error":{"message":"queue full"}}"#,
-            10,
-        );
-        let forty_five = counting_upstream_with_retry_after(
-            1,
-            429,
-            r#"{"error":{"message":"queue full"}}"#,
-            45,
-        );
+        let ten =
+            counting_upstream_with_retry_after(1, 429, r#"{"error":{"message":"queue full"}}"#, 10);
+        let forty_five =
+            counting_upstream_with_retry_after(1, 429, r#"{"error":{"message":"queue full"}}"#, 45);
         let s = bridge_with_accounts(vec![
             account_at("nvidia1", "nvidia", ten.url()),
             account_at("nvidia2", "nvidia", forty_five.url()),
@@ -6771,7 +6832,8 @@ mod tests {
         ]);
         let response = s.route(&post("/v1/chat/completions", &chat_body()));
         assert_eq!(
-            response.status, 200,
+            response.status,
+            200,
             "the rotation carried past the limit: {}",
             String::from_utf8_lossy(&response.body)
         );
@@ -6876,7 +6938,8 @@ mod tests {
             r#"{"model":"nvidia/m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#,
         ));
         assert_ne!(
-            response.status, 400,
+            response.status,
+            400,
             "an unestablished capability is not a refusal, so the request is relayed \
              and the provider answers either way: {}",
             String::from_utf8_lossy(&response.body)
@@ -6929,9 +6992,7 @@ mod tests {
         let long = "word ".repeat(400);
         let response = s3.route(&post(
             "/v1/chat/completions",
-            &format!(
-                r#"{{"model":"nvidia/m","messages":[{{"role":"user","content":"{long}"}}]}}"#
-            ),
+            &format!(r#"{{"model":"nvidia/m","messages":[{{"role":"user","content":"{long}"}}]}}"#),
         ));
         assert_eq!(response.status, 400);
         let body = String::from_utf8_lossy(&response.body).to_string();
@@ -7087,7 +7148,8 @@ mod tests {
         );
         let response = s.route(&post("/v1/chat/completions", three_images));
         assert_eq!(
-            response.status, 200,
+            response.status,
+            200,
             "{}",
             String::from_utf8_lossy(&response.body)
         );
@@ -7155,10 +7217,8 @@ mod tests {
         });
         let mut client = TcpStream::connect(address).expect("connect");
         let _ = client.write_all(
-            format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {over_old}\r\n\r\n"
-            )
-            .as_bytes(),
+            format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {over_old}\r\n\r\n")
+                .as_bytes(),
         );
         // The client closes without the body: the reader fails on the body, NOT
         // on the cap, which is the whole point — a request the provider would
@@ -7871,9 +7931,7 @@ mod tests {
         // Read through the same cache the fold uses, so the test exercises the
         // real parse path rather than a parallel one.
         let mut cache = crate::catalog::StateFileCache::default();
-        let provider = cache
-            .provider(&path)
-            .expect("the state file parses");
+        let provider = cache.provider(&path).expect("the state file parses");
         let model = provider
             .models
             .get("nvidia/dead")
@@ -8176,6 +8234,37 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_listener_is_adopted_more_than_once_without_closing_it() {
+        use std::os::fd::AsRawFd;
+
+        let original = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = original.local_addr().expect("address").port();
+        let fd = original.as_raw_fd();
+        let first = Server::adopt_inherited_listener(fd, "127.0.0.1", port)
+            .expect("first adoption duplicates the inherited descriptor");
+        // A settings reload stops the bridge and starts a new one in the same
+        // process: the first adopted listener is dropped while systemd's fd
+        // must remain untouched and adoptable again.
+        drop(first);
+        let second = Server::adopt_inherited_listener(fd, "127.0.0.1", port)
+            .expect("the inherited descriptor survives a stop and is adoptable again");
+        assert_eq!(
+            original.local_addr().expect("original still open").port(),
+            port
+        );
+        let _client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (_accepted, _) = original
+            .accept()
+            .expect("the original listener is still open and accepting");
+        drop(second);
+        assert!(
+            Server::adopt_inherited_listener(fd, "127.0.0.1", port.wrapping_add(1)).is_none(),
+            "an inherited socket on the wrong configured port is refused"
+        );
+    }
+
     #[test]
     fn stop_closes_the_listener_and_releases_the_port() {
         let probe = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -8223,6 +8312,107 @@ mod tests {
         let probe =
             TcpListener::bind(("127.0.0.1", port)).expect("the port should be released after stop");
         drop(probe);
+    }
+
+    /// The first index of `needle` in `haystack`, if any.
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    /// The Content-Length of a head, or 0 when it carries none.
+    fn content_length_of(head: &[u8]) -> usize {
+        let text = std::str::from_utf8(head).unwrap_or("");
+        for line in text.lines() {
+            let mut parts = line.splitn(2, ':');
+            if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    return value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        0
+    }
+
+    /// A stop shuts the connections it is serving down, so a client parked
+    /// on a keep-alive socket sees the socket close rather than a silent
+    /// stall — the difference between a client that retries and a client that
+    /// hangs forever.
+    #[test]
+    fn stop_shuts_down_open_connections() {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = probe.local_addr().expect("address").port();
+        drop(probe);
+
+        let mut config = server().config;
+        config.port = port;
+        config.allow_anonymous = true;
+        let s = Arc::new(Server::new(config));
+        let serve = Arc::clone(&s);
+        let handle = std::thread::spawn(move || {
+            let _ = serve.run();
+        });
+        let mut waited = 0;
+        while !s.started() && waited < 500 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(s.started(), "the bridge should have bound its listener");
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: bridge\r\nContent-Length: 0\r\n\r\n")
+            .expect("send");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        // Read the answer to the last byte of its body, so the only bytes
+        // left on the socket are the stop's own hang-up.
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (head_end, content_length) = loop {
+            let n = client.read(&mut chunk).expect("read the answer");
+            assert!(n > 0, "the connection closed before the answer arrived");
+            received.extend_from_slice(&chunk[..n]);
+            if let Some(at) = find_subslice(&received, b"\r\n\r\n") {
+                let length = content_length_of(&received[..at]);
+                break (at + 4, length);
+            }
+        };
+        while received.len() < head_end + content_length {
+            let n = client.read(&mut chunk).expect("read the body");
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert!(
+            received.len() >= head_end + content_length,
+            "the bridge answered healthz: {} bytes",
+            received.len()
+        );
+
+        s.stop();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut trailing = [0u8; 8];
+        let read = client.read(&mut trailing);
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the connection must be closed by the stop, not left parked"
+        );
+
+        let mut waited = 0;
+        while !handle.is_finished() && waited < 500 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(
+            handle.is_finished(),
+            "the accept loop must return after stop"
+        );
     }
 
     /// A request that waits on a stalled upstream must not hold the accept
@@ -8734,7 +8924,10 @@ mod tests {
         assert_eq!(response.status, 200);
         let body = String::from_utf8_lossy(&response.body).to_string();
         assert!(
-            body.contains(&format!(r#""{}":"some-other/deployment""#, UPSTREAM_MODEL_KEY)),
+            body.contains(&format!(
+                r#""{}":"some-other/deployment""#,
+                UPSTREAM_MODEL_KEY
+            )),
             "the substituted model must be named: {body}"
         );
         assert!(
@@ -8803,7 +8996,10 @@ mod tests {
         );
         let s = bridge_with_accounts(vec![account_at("one", "nvidia", malformed.url())]);
         let response = s.route(&post("/v1/chat/completions", &chat_body()));
-        assert_eq!(response.status, 400, "the provider's own refusal is relayed");
+        assert_eq!(
+            response.status, 400,
+            "the provider's own refusal is relayed"
+        );
         assert!(
             !s.account_cooling("one", "nvidia/m"),
             "the caller's error must not stand an account down"

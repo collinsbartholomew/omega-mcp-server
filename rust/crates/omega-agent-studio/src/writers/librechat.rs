@@ -139,7 +139,11 @@ fn render_entry(server: &ServerSpec, skipped: &mut Vec<Skipped>) -> Option<Strin
     if let Some(timeout) = server.timeout_seconds {
         // The client's own unit, converted explicitly: 60000 is one minute
         // (librechat.example.yaml).
-        push(&mut lines, "timeout", &(timeout.saturating_mul(1000)).to_string());
+        push(
+            &mut lines,
+            "timeout",
+            &(timeout.saturating_mul(1000)).to_string(),
+        );
     }
     for (key, value) in &server.extra {
         if !ESTABLISHED_KEYS.contains(&key.as_str()) {
@@ -171,7 +175,9 @@ fn quoted(value: &str) -> String {
         "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
     );
     let special = value.parse::<f64>().is_ok()
-        || value.starts_with(['*', '&', '!', '|', '>', '{', '[', '#', '\'', '"', '%', '@', '`'])
+        || value.starts_with([
+            '*', '&', '!', '|', '>', '{', '[', '#', '\'', '"', '%', '@', '`',
+        ])
         || value.contains(": ")
         || value.contains(" #")
         || value.ends_with(':');
@@ -294,10 +300,13 @@ pub fn write_relocated(
                 "the write targeted the CONFIG_PATH file {path} rather than a project root"
             ),
         });
-        return harness::write_patches(&d, &patches, &skipped, &Scope::User, logger).map(|o| vec![o]);
+        return harness::write_patches(&d, &patches, &skipped, &Scope::User, logger)
+            .map(|o| vec![o]);
     }
 
-    Ok(vec![harness::write_patches(&d, &patches, &skipped, scope, logger)?])
+    Ok(vec![harness::write_patches(
+        &d, &patches, &skipped, scope, logger,
+    )?])
 }
 
 #[cfg(test)]
@@ -347,19 +356,43 @@ mod tests {
         )
         .unwrap();
         let entry = testutil::entry(SLUG, "yaml", "", "mcpServers", "librechat.yaml");
-        let outcomes = project_write(&entry, root.to_str().unwrap(), &testutil::desired("/usr/bin/omega"));
-        assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Updated, "{}", outcomes[0].summary());
+        let outcomes = project_write(
+            &entry,
+            root.to_str().unwrap(),
+            &testutil::desired("/usr/bin/omega"),
+        );
+        assert_eq!(
+            outcomes[0].status,
+            crate::writers::WriteStatus::Updated,
+            "{}",
+            outcomes[0].summary()
+        );
         let written = fs::read_to_string(root.join("librechat.yaml")).unwrap();
         check(&written);
         // The operator's own document survives byte-for-byte.
         assert!(written.contains("version: 1.2.0"), "{written}");
         assert!(written.contains("cache: true"), "{written}");
-        assert!(written.contains("# the operator's own comment"), "{written}");
+        assert!(
+            written.contains("# the operator's own comment"),
+            "{written}"
+        );
 
         // Already-present.
-        let again = project_write(&entry, root.to_str().unwrap(), &testutil::desired("/usr/bin/omega"));
-        assert_eq!(again[0].status, crate::writers::WriteStatus::Unchanged, "{}", again[0].summary());
-        assert_eq!(fs::read_to_string(root.join("librechat.yaml")).unwrap(), written);
+        let again = project_write(
+            &entry,
+            root.to_str().unwrap(),
+            &testutil::desired("/usr/bin/omega"),
+        );
+        assert_eq!(
+            again[0].status,
+            crate::writers::WriteStatus::Unchanged,
+            "{}",
+            again[0].summary()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("librechat.yaml")).unwrap(),
+            written
+        );
     }
 
     #[test]
@@ -377,7 +410,11 @@ mod tests {
         .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("PROJECT-ROOT"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("PROJECT-ROOT"),
+            "{}",
+            refusal.reason
+        );
     }
 
     #[test]
@@ -388,9 +425,16 @@ mod tests {
         let broken = "version: 1.2.0\nmcpServers: [\n";
         fs::write(root.join("librechat.yaml"), broken).unwrap();
         let entry = testutil::entry(SLUG, "yaml", "", "mcpServers", "librechat.yaml");
-        let outcomes = project_write(&entry, root.to_str().unwrap(), &testutil::desired("/usr/bin/omega"));
+        let outcomes = project_write(
+            &entry,
+            root.to_str().unwrap(),
+            &testutil::desired("/usr/bin/omega"),
+        );
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
-        assert_eq!(fs::read_to_string(root.join("librechat.yaml")).unwrap(), broken);
+        assert_eq!(
+            fs::read_to_string(root.join("librechat.yaml")).unwrap(),
+            broken
+        );
     }
 
     #[test]

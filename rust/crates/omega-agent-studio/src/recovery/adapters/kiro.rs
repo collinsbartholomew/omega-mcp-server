@@ -1349,14 +1349,11 @@ mod tests {
             "the docs publish the config surface, so this is not a stub"
         );
         let ids: Vec<&str> = adapter.artifacts.iter().map(|a| a.id).collect();
-        for expected in [
-            "settings",
-            "mcp",
-            "credentials",
-            "sandbox",
-            "relocation",
-        ] {
-            assert!(ids.contains(&expected), "{expected} is a documented surface");
+        for expected in ["settings", "mcp", "credentials", "sandbox", "relocation"] {
+            assert!(
+                ids.contains(&expected),
+                "{expected} is a documented surface"
+            );
         }
     }
 
@@ -1366,11 +1363,12 @@ mod tests {
     #[test]
     fn every_path_resolves_under_the_kiro_home() {
         let separator = std::path::MAIN_SEPARATOR;
-        let expected = format!(
-            "{HOME}{s}.kiro{s}settings{s}cli.json",
-            s = separator
+        let expected = format!("{HOME}{s}.kiro{s}settings{s}cli.json", s = separator);
+        assert_eq!(
+            settings_path(HOME),
+            expected,
+            "the global CLI settings file"
         );
-        assert_eq!(settings_path(HOME), expected, "the global CLI settings file");
         assert_eq!(
             mcp_path(HOME),
             format!("{HOME}{s}.kiro{s}settings{s}mcp.json", s = separator)
@@ -1570,7 +1568,10 @@ mod tests {
     #[test]
     fn the_hard_blocks_are_the_ones_no_local_edit_clears() {
         let blocks = hard_blocks();
-        assert!(!blocks.is_empty(), "kiro documents conditions the tool cannot clear");
+        assert!(
+            !blocks.is_empty(),
+            "kiro documents conditions the tool cannot clear"
+        );
         for block in &blocks {
             assert!(block.hard_block, "{}", block.signal);
         }

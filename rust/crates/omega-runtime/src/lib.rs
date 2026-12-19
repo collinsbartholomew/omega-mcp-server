@@ -120,7 +120,11 @@ mod tests {
             256,
             "no state accumulates between calls — nothing is being set"
         );
-        assert_eq!(apply_memory_limit(""), 512, "empty falls back to the default");
+        assert_eq!(
+            apply_memory_limit(""),
+            512,
+            "empty falls back to the default"
+        );
         assert_eq!(apply_memory_limit("nonsense"), 512);
         assert_eq!(apply_memory_limit("0"), 512);
         assert_eq!(apply_memory_limit("-5"), 512);

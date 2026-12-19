@@ -117,8 +117,9 @@ fn yaml_scalar(value: &str) -> String {
         value.trim().to_ascii_lowercase().as_str(),
         "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
     );
-    let special = value.starts_with(['*', '&', '!', '|', '>', '{', '[', '#', '\'', '"', '%', '@', '`'])
-        || value.contains(": ")
+    let special = value.starts_with([
+        '*', '&', '!', '|', '>', '{', '[', '#', '\'', '"', '%', '@', '`',
+    ]) || value.contains(": ")
         || value.contains(" #")
         || value.ends_with(':');
     if looks_number || reserved || special {
@@ -209,7 +210,9 @@ pub fn write(
     patches.extend(rendered_sections.patches);
     skipped.extend(rendered_sections.skipped);
 
-    Ok(vec![harness::write_patches(&d, &patches, &skipped, scope, logger)?])
+    Ok(vec![harness::write_patches(
+        &d, &patches, &skipped, scope, logger,
+    )?])
 }
 
 /// The descriptor from the settings entry, unadjusted: the entry's path is
@@ -229,9 +232,15 @@ mod tests {
         assert!(bytes.contains("extensions:"), "{bytes}");
         assert!(bytes.contains("- name: omega"), "{bytes}");
         assert!(bytes.contains("type: stdio"), "{bytes}");
-        assert!(bytes.contains("cmd: "), "goose names the executable `cmd`: {bytes}");
+        assert!(
+            bytes.contains("cmd: "),
+            "goose names the executable `cmd`: {bytes}"
+        );
         assert!(!bytes.contains("command:"), "{bytes}");
-        assert!(!bytes.contains("env:"), "goose names the environment `envs`: {bytes}");
+        assert!(
+            !bytes.contains("env:"),
+            "goose names the environment `envs`: {bytes}"
+        );
         // Exactly one omega item: the sequence replaced, never duplicated.
         assert_eq!(bytes.matches("- name: omega").count(), 1, "{bytes}");
     }
@@ -260,26 +269,52 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let path = home.join("config.yaml");
         fs::write(&path, OPERATOR).unwrap();
-        let entry = testutil::entry(
-            SLUG, "yaml", &path.to_string_lossy(), "extensions", "",
-        );
+        let entry = testutil::entry(SLUG, "yaml", &path.to_string_lossy(), "extensions", "");
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
-        let outcome = harness::write(&d, &testutil::desired("/usr/bin/omega"), &Scope::User, &quiet()).unwrap();
-        assert_eq!(outcome.status, crate::writers::WriteStatus::Updated, "{}", outcome.summary());
+        let outcome = harness::write(
+            &d,
+            &testutil::desired("/usr/bin/omega"),
+            &Scope::User,
+            &quiet(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            crate::writers::WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
         let written = fs::read_to_string(&path).unwrap();
         check(&written);
         // The operator's own item, comment, provider and active provider all
         // survive byte-for-byte.
-        assert!(written.contains("# the operator's own comment"), "{written}");
+        assert!(
+            written.contains("# the operator's own comment"),
+            "{written}"
+        );
         assert!(written.contains("active_provider: openai"), "{written}");
         assert!(written.contains("cmd: keep-me"), "{written}");
         assert!(written.contains("- name: theirs"), "{written}");
 
         // A second install is the already-present state: still one omega item.
-        let again = harness::write(&d, &testutil::desired("/usr/bin/omega"), &Scope::User, &quiet()).unwrap();
-        assert_eq!(again.status, crate::writers::WriteStatus::Unchanged, "{}", again.summary());
+        let again = harness::write(
+            &d,
+            &testutil::desired("/usr/bin/omega"),
+            &Scope::User,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(
-            fs::read_to_string(&path).unwrap().matches("- name: omega").count(),
+            again.status,
+            crate::writers::WriteStatus::Unchanged,
+            "{}",
+            again.summary()
+        );
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .matches("- name: omega")
+                .count(),
             1
         );
     }
@@ -295,13 +330,26 @@ mod tests {
         let path = home.join("config.yaml");
         let corrupt = "extensions:\n  - name: omega\n   type: stdio\n  bad-indent: [\n";
         fs::write(&path, corrupt).unwrap();
-        let entry = testutil::entry(
-            SLUG, "yaml", &path.to_string_lossy(), "extensions", "",
-        );
+        let entry = testutil::entry(SLUG, "yaml", &path.to_string_lossy(), "extensions", "");
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
-        let outcome = harness::write(&d, &testutil::desired("/usr/bin/omega"), &Scope::User, &quiet()).unwrap();
-        assert_eq!(outcome.status, crate::writers::WriteStatus::Refused, "{}", outcome.summary());
-        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt, "the only copy was consumed");
+        let outcome = harness::write(
+            &d,
+            &testutil::desired("/usr/bin/omega"),
+            &Scope::User,
+            &quiet(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            crate::writers::WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "the only copy was consumed"
+        );
         assert!(
             !std::path::Path::new(&format!("{}.bak", path.display())).exists(),
             "a refused write leaves no backup: nothing was overwritten"
@@ -314,12 +362,24 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let entry = testutil::entry(
-            SLUG, "yaml", &home.join("config.yaml").to_string_lossy(), "extensions", "",
+            SLUG,
+            "yaml",
+            &home.join("config.yaml").to_string_lossy(),
+            "extensions",
+            "",
         );
         let mut want = testutil::desired("/usr/bin/omega");
         want.servers[0].transport = Transport::Sse;
         want.servers[0].url = Some("https://example.test/sse".to_string());
-        let outcomes = write(&entry, home.to_str().unwrap(), Platform::Linux, &Scope::User, &want, &quiet()).unwrap();
+        let outcomes = write(
+            &entry,
+            home.to_str().unwrap(),
+            Platform::Linux,
+            &Scope::User,
+            &want,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
         assert!(refusal.reason.contains("SSE"), "{}", refusal.reason);
@@ -332,17 +392,29 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let path = home.join("config.yaml");
-        let entry = testutil::entry(
-            SLUG, "yaml", &path.to_string_lossy(), "extensions", "",
-        );
+        let entry = testutil::entry(SLUG, "yaml", &path.to_string_lossy(), "extensions", "");
         let mut want = testutil::desired("/usr/bin/omega");
         want.servers[0].transport = Transport::StreamableHttp;
         want.servers[0].url = Some("https://example.test/mcp".to_string());
-        let outcomes = write(&entry, home.to_str().unwrap(), Platform::Linux, &Scope::User, &want, &quiet()).unwrap();
+        let outcomes = write(
+            &entry,
+            home.to_str().unwrap(),
+            Platform::Linux,
+            &Scope::User,
+            &want,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Created);
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.contains("type: streamable_http"), "{written}");
-        assert!(written.contains("uri: https://example.test/mcp"), "{written}");
-        assert!(!written.contains("url:"), "goose says uri, not url: {written}");
+        assert!(
+            written.contains("uri: https://example.test/mcp"),
+            "{written}"
+        );
+        assert!(
+            !written.contains("url:"),
+            "goose says uri, not url: {written}"
+        );
     }
 }

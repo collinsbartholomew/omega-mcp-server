@@ -102,12 +102,30 @@ pub fn librechat_plugin_manifest_path(project_root: &str) -> String {
 /// Classes with no documented LibreChat evidence or detector input, each with
 /// the reason it is not borrowed merely to fill the registry.
 pub const CLASSES_NOT_EXHIBITED: &[(FailureClass, &str)] = &[
-    (FailureClass::SchemaDrift, "legacy stt/tts keys reach strict-schema rejection; no version or migration marker is documented"),
-    (FailureClass::StateLoss, "session persistence and retention semantics are explicitly not established"),
-    (FailureClass::StaleBackup, "no client backup, quarantine, or rotation set is documented"),
-    (FailureClass::LockHeld, "limiter and queue state is process/Redis-held; no file lock is documented"),
-    (FailureClass::TrustApprovalLoss, "no trust fingerprint or approval-restoration store is documented"),
-    (FailureClass::EnvConfigInvalid, "environment tunables exist, but no malformed-value coercion is documented"),
+    (
+        FailureClass::SchemaDrift,
+        "legacy stt/tts keys reach strict-schema rejection; no version or migration marker is documented",
+    ),
+    (
+        FailureClass::StateLoss,
+        "session persistence and retention semantics are explicitly not established",
+    ),
+    (
+        FailureClass::StaleBackup,
+        "no client backup, quarantine, or rotation set is documented",
+    ),
+    (
+        FailureClass::LockHeld,
+        "limiter and queue state is process/Redis-held; no file lock is documented",
+    ),
+    (
+        FailureClass::TrustApprovalLoss,
+        "no trust fingerprint or approval-restoration store is documented",
+    ),
+    (
+        FailureClass::EnvConfigInvalid,
+        "environment tunables exist, but no malformed-value coercion is documented",
+    ),
 ];
 
 /// The operator's route out, with the destination named rather than a bare
@@ -115,22 +133,30 @@ pub const CLASSES_NOT_EXHIBITED: &[(FailureClass, &str)] = &[
 /// stay in the LibreChat deployment.
 pub fn operator_action(class: FailureClass) -> &'static str {
     match class {
-        FailureClass::ConfigCorrupt | FailureClass::PartialWrite =>
-            "Edit the reported key in <project-root>/librechat.yaml (or the CONFIG_PATH target), following https://www.librechat.ai/docs/configuration/librechat_yaml. No configuration change was made.",
-        FailureClass::SessionDbCorrupt =>
-            "Use the deployment database's own administration and backup/restore tooling; keep any repair user-toggled. No database state was read, written, rebuilt, or deleted.",
-        FailureClass::PluginMcpBroken =>
-            "Repair the named command or URL under mcpServers in <project-root>/librechat.yaml; do not delete the registration as a shortcut. No configuration change was made.",
-        FailureClass::PathRelocated =>
-            "Set CONFIG_PATH to the intended local file or reachable HTTP(S) URL and restart LibreChat deliberately; a remote fetch has a 10-second budget. No configuration change was made.",
-        FailureClass::CredentialInvalid =>
-            "Reissue the key in the upstream provider's account console, then update endpoints.custom[].apiKey in librechat.yaml. No credential was written.",
-        FailureClass::ProviderQuotaExhausted =>
-            "In the upstream provider's billing or plan console, enable billing, raise the spend limit, or wait for its documented reset. Do not rotate accounts automatically or attempt a client repair.",
-        FailureClass::ProviderEndpointDead =>
-            "Check the upstream provider's status and its API documentation, then correct endpoints.custom[].baseURL in librechat.yaml if the endpoint moved. No configuration change was made.",
-        _ =>
-            "Read the named LibreChat server error and use https://www.librechat.ai/docs/configuration/librechat_yaml or the relevant upstream provider's status documentation. No configuration change was made.",
+        FailureClass::ConfigCorrupt | FailureClass::PartialWrite => {
+            "Edit the reported key in <project-root>/librechat.yaml (or the CONFIG_PATH target), following https://www.librechat.ai/docs/configuration/librechat_yaml. No configuration change was made."
+        }
+        FailureClass::SessionDbCorrupt => {
+            "Use the deployment database's own administration and backup/restore tooling; keep any repair user-toggled. No database state was read, written, rebuilt, or deleted."
+        }
+        FailureClass::PluginMcpBroken => {
+            "Repair the named command or URL under mcpServers in <project-root>/librechat.yaml; do not delete the registration as a shortcut. No configuration change was made."
+        }
+        FailureClass::PathRelocated => {
+            "Set CONFIG_PATH to the intended local file or reachable HTTP(S) URL and restart LibreChat deliberately; a remote fetch has a 10-second budget. No configuration change was made."
+        }
+        FailureClass::CredentialInvalid => {
+            "Reissue the key in the upstream provider's account console, then update endpoints.custom[].apiKey in librechat.yaml. No credential was written."
+        }
+        FailureClass::ProviderQuotaExhausted => {
+            "In the upstream provider's billing or plan console, enable billing, raise the spend limit, or wait for its documented reset. Do not rotate accounts automatically or attempt a client repair."
+        }
+        FailureClass::ProviderEndpointDead => {
+            "Check the upstream provider's status and its API documentation, then correct endpoints.custom[].baseURL in librechat.yaml if the endpoint moved. No configuration change was made."
+        }
+        _ => {
+            "Read the named LibreChat server error and use https://www.librechat.ai/docs/configuration/librechat_yaml or the relevant upstream provider's status documentation. No configuration change was made."
+        }
     }
 }
 
@@ -167,7 +193,9 @@ mod tests {
         );
         assert_eq!(
             librechat_plugin_manifest_path("/nonexistent-home"),
-            format!("/nonexistent-home{separator}app{separator}clients{separator}tools{separator}manifest.json")
+            format!(
+                "/nonexistent-home{separator}app{separator}clients{separator}tools{separator}manifest.json"
+            )
         );
         assert!(librechat_config_path("").is_empty());
         assert!(librechat_plugin_manifest_path("").is_empty());
@@ -253,8 +281,10 @@ mod tests {
 
     #[test]
     fn the_adapter_is_registered() {
-        assert!(crate::recovery::adapters::all("/nonexistent-home")
-            .iter()
-            .any(|adapter| adapter.slug == "librechat"));
+        assert!(
+            crate::recovery::adapters::all("/nonexistent-home")
+                .iter()
+                .any(|adapter| adapter.slug == "librechat")
+        );
     }
 }

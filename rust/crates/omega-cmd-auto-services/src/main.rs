@@ -118,7 +118,11 @@ fn main() {
     // The bridge binds before the daemon lock and the client-config writes,
     // mirroring Go's start order in `internal/autosvc/bridgecmd.go`; build it
     // while `cfg` is still borrowed, before `Service::new` consumes it.
-    let bridge = bridge_runtime(&cfg);
+    // Built unconditionally: the daemon's `surface.bridge` is what a settings
+    // reload rebuilds the bridge from, so a bridge that is disabled at
+    // startup but enabled by an edit still starts. The `bridge.enabled` gate
+    // is applied where the bridge is started, not here.
+    let bridge = Some(bridge_runtime(&cfg));
 
     let service = match Service::new(cfg, logger) {
         Ok(service) => service,
@@ -170,6 +174,12 @@ impl BridgeRuntime for BridgeServer {
     fn stop(&self) {
         self.0.stop();
     }
+    /// Builds a fresh server from the reloaded configuration. The daemon
+    /// stopped the previous one before this runs, so reusing it would hand
+    /// the freshly reloaded policy a bridge that is already stopped.
+    fn rebuild(&self, cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
+        Some(bridge_runtime(cfg))
+    }
 }
 
 /// The bridge account for one discovered provider.
@@ -200,14 +210,10 @@ fn bridge_account(provider: &Provider) -> omega_bridge::Account {
 /// `Cooldown` and the nine runtime tunables the operator set in
 /// `settings.bridge` (`bridge_tunables`).
 ///
-/// Returns `None` when the bridge is disabled in settings
-/// (`cfg.bridge_enabled`, from `settings.bridge.enabled`); the daemon then
-/// runs without a bridge, exactly as Go's `startBridge` returns a no-op
-/// cancel for a disabled bridge.
-fn bridge_runtime(cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
-    if !cfg.bridge_enabled {
-        return None;
-    }
+/// The runtime is built regardless of `cfg.bridge_enabled`: that flag is
+/// enforced where a bridge is started, not here, so a daemon whose settings
+/// reload enables the bridge can start it from the runtime it already holds.
+fn bridge_runtime(cfg: &Config) -> Arc<dyn BridgeRuntime> {
     let accounts: Vec<omega_bridge::Account> = cfg
         .providers
         .iter()
@@ -231,7 +237,7 @@ fn bridge_runtime(cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
         // bridge has always used, because the settings defaults carry them.
         tunables: bridge_tunables(cfg),
     };
-    Some(Arc::new(BridgeServer(omega_bridge::Server::new(config))))
+    Arc::new(BridgeServer(omega_bridge::Server::new(config)))
 }
 
 /// The bridge's runtime tunables as the daemon's config carries them: the
@@ -393,7 +399,8 @@ mod tests {
                 .map(|(_, value)| value.to_string())
                 .unwrap_or_default()
         };
-        let cfg = omega_agent_studio::config::load_config(&lookup).expect("the operator's file loads");
+        let cfg =
+            omega_agent_studio::config::load_config(&lookup).expect("the operator's file loads");
 
         let agentrouter = cfg
             .providers

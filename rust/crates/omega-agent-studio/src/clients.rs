@@ -455,7 +455,7 @@ pub(crate) struct RcModelEntry {
 }
 
 /// Parses every "model add '<provider>/<id>' [flags]" line from an allowlist.
-fn parse_rc_entries(path: &str, provider_id: &str) -> Result<Vec<RcModelEntry>, String> {
+pub(crate) fn parse_rc_entries(path: &str, provider_id: &str) -> Result<Vec<RcModelEntry>, String> {
     // A missing allowlist is a normal state for a provider the operator has
     // not registered yet; callers skip that provider. Report the same
     // sentinel Go's `errors.Is(err, os.ErrNotExist)` path produced rather
@@ -585,12 +585,23 @@ fn apply_rc_flags(entry: &mut RcModelEntry, tokens: &[String]) -> Result<(), Str
         }
         match flag.as_str() {
             "--name" => {
-                if i + 1 < tokens.len() && !tokens[i + 1].starts_with("--") {
-                    entry.name = tokens[i + 1].clone();
-                    i += 2;
-                    continue;
+                // The name is free text and older writers emitted it unquoted,
+                // so a model called `DeepSeek V4 Flash (Free)` reaches this
+                // parser as four tokens. Consume everything up to the next
+                // flag instead of erroring on the second word: a rc file the
+                // tool itself wrote must always be readable again.
+                let mut parts: Vec<&str> = Vec::new();
+                let mut j = i + 1;
+                while j < tokens.len() && !tokens[j].starts_with("--") {
+                    parts.push(tokens[j].as_str());
+                    j += 1;
                 }
-                return Err(format!("flag {} requires a value", flag));
+                if parts.is_empty() {
+                    return Err(format!("flag {} requires a value", flag));
+                }
+                entry.name = parts.join(" ");
+                i = j;
+                continue;
             }
             "--context-window" => {
                 if i + 1 < tokens.len() && !tokens[i + 1].starts_with("--") {
@@ -1619,7 +1630,7 @@ fn write_crushrc_bridge(
 /// has no inventory row at all (hermes, antigravity, deepai-code) surface that
 /// through [`writer_gaps`].
 use crate::writers::{
-    ConfigFormat, Descriptor, Desired, Platform, Refusal, RefusalCode, ServerSpec, SectionSpec,
+    ConfigFormat, Descriptor, Desired, Platform, Refusal, RefusalCode, SectionSpec, ServerSpec,
     Transport, WriteStatus, write_client,
 };
 
@@ -1770,10 +1781,7 @@ impl FamilyRow {
                 );
             }
             AuthShape::Header if !self.api_key_header.is_empty() => {
-                headers.insert(
-                    self.api_key_header.clone(),
-                    self.credential_reference(),
-                );
+                headers.insert(self.api_key_header.clone(), self.credential_reference());
             }
             _ => {}
         }
@@ -1845,7 +1853,10 @@ enum McpChannel {
     /// One of this file's own writers owns the file, and the descriptor cannot
     /// express what that writer does. `writer` names it and `why` says what
     /// the descriptor is missing.
-    OwnWriter { writer: &'static str, why: &'static str },
+    OwnWriter {
+        writer: &'static str,
+        why: &'static str,
+    },
     /// No file channel: the operator action, with the dialog or command named.
     OperatorAction { action: &'static str },
 }
@@ -1862,7 +1873,10 @@ enum ProviderChannel {
     },
     /// One of this file's own writers owns the channel and the descriptor
     /// cannot express it.
-    OwnWriter { writer: &'static str, why: &'static str },
+    OwnWriter {
+        writer: &'static str,
+        why: &'static str,
+    },
     /// No file channel through which a merge can add one entry at a time.
     /// `action` is what the operator does instead, worded as the research
     /// words it.
@@ -2286,10 +2300,7 @@ fn client_descriptor(
     platform: Platform,
 ) -> Descriptor {
     let mut descriptor = Descriptor::resolve(entry, home, platform);
-    if let Some((_, format)) = WRITER_FORMATS
-        .iter()
-        .find(|(slug, _)| *slug == entry.slug)
-    {
+    if let Some((_, format)) = WRITER_FORMATS.iter().find(|(slug, _)| *slug == entry.slug) {
         descriptor = descriptor.with_format(format.clone());
     }
     descriptor
@@ -2446,25 +2457,35 @@ fn route_for(cfg: &Config, slug: &'static str, home: &str) -> WriterRoute {
 
 /// [`route_for`] against the running user's home, which is what a writer calls.
 fn route(cfg: &Config, slug: &'static str) -> WriterRoute {
-    route_for(cfg, slug, &daemon_home())
+    route_for(cfg, slug, &daemon_home_for(cfg))
 }
 
 /// The running user's home, through the settings crate's resolver (it reads
 /// `HOME`, `USERPROFILE` and the account database in that order, never a
 /// hardcoded assumption about one machine). An empty answer is a refusal
 /// downstream, not a path.
-/// The operator's home directory, resolved the way a system unit needs it.
 ///
-/// Public because the recovery module must agree with the writers about where the
-/// home is. Recovery used to resolve `HOME` then `USERPROFILE` and stop, while the
-/// writers went through `omega_settings::home::resolve_home`, which adds the
-/// operator's passwd entry — the step that exists precisely because a system unit
-/// runs with an almost empty environment and so has no `HOME`. The two halves of
-/// one binary disagreed, and `repair` reported "nothing to repair" on every client
-/// under a systemd-run daemon while the writers wrote to correct paths.
+/// Public because the recovery module must agree with the writers about where
+/// the home is. Recovery used to resolve `HOME` then `USERPROFILE` and stop,
+/// while the writers went through `omega_settings::home::resolve_home`, which
+/// adds the operator's passwd entry — the step that exists precisely because a
+/// system unit runs with an almost empty environment and so has no `HOME`. The
+/// two halves of one binary disagreed, and `repair` reported "nothing to
+/// repair" on every client under a systemd-run daemon while the writers wrote
+/// to correct paths.
 pub fn daemon_home() -> String {
     let lookup = crate::env::default_lookup();
     omega_settings::home::resolve_home(&lookup).unwrap_or_default()
+}
+
+/// The home the writers resolve against: the one the configuration was
+/// loaded with (`Config::home`), falling back to the environment resolver for
+/// configs built without a lookup (a bare `Config::default()`).
+fn daemon_home_for(cfg: &Config) -> String {
+    if !cfg.home.trim().is_empty() {
+        return cfg.home.clone();
+    }
+    daemon_home()
 }
 
 /// What the inventory does and does not carry for each of this file's eight
@@ -2475,7 +2496,7 @@ pub fn daemon_home() -> String {
 /// its operator-configured path, and says so here, because writing to a path
 /// nobody verified is a write into a file that is not read.
 pub fn writer_gaps(cfg: &Config) -> Vec<String> {
-    let home = daemon_home();
+    let home = daemon_home_for(cfg);
     let inventory = Inventory::resolve(&home);
     let mut gaps = Vec::new();
     for slug in WRITER_SLUGS {
@@ -2630,10 +2651,9 @@ impl InventoryReport {
         for client in &self.clients {
             for channel in [&client.mcp, &client.providers] {
                 match channel {
-                    ChannelOutcome::OperatorAction(action) => lines.push(format!(
-                        "{} ({}): {}",
-                        client.client, client.slug, action
-                    )),
+                    ChannelOutcome::OperatorAction(action) => {
+                        lines.push(format!("{} ({}): {}", client.client, client.slug, action))
+                    }
                     ChannelOutcome::LeftToOperator(action) => {
                         lines.push(format!("{} ({}): {}", client.client, client.slug, action))
                     }
@@ -2684,10 +2704,7 @@ fn provider_section(
             // basic or absent carries neither — the report names why.
             let mut map = serde_json::Map::new();
             for row in rows {
-                map.insert(
-                    row.id(),
-                    serde_json::Value::Object(id_map_provider(row)),
-                );
+                map.insert(row.id(), serde_json::Value::Object(id_map_provider(row)));
             }
             if let Some(custom) = custom {
                 let mut options = serde_json::Map::new();
@@ -3007,8 +3024,9 @@ pub fn write_inventory_for(
             // GUI-held client hides it.
             let mcp = channel_for(&slug)
                 .map_or(ChannelOutcome::Skipped, |row| mcp_dialog_or_skip(&row.mcp));
-            let providers = channel_for(&slug)
-                .map_or(ChannelOutcome::Skipped, |row| providers_dialog_or_skip(&row.providers));
+            let providers = channel_for(&slug).map_or(ChannelOutcome::Skipped, |row| {
+                providers_dialog_or_skip(&row.providers)
+            });
             report.clients.push(ClientWrite {
                 slug,
                 client: name,
@@ -3047,20 +3065,22 @@ pub fn write_inventory_for(
         // --- The provider channel -------------------------------------------
         let mut sections: Vec<SectionSpec> = Vec::new();
         let providers = match channel_for(&slug).map(|row| row.providers) {
-            Some(ProviderChannel::Section { key, shape }) => match section_present(&descriptor, key) {
-                Ok(false) => {
-                    sections.push(SectionSpec {
-                        key: key.to_string(),
-                        value: provider_section(shape, &rows, custom.provider.as_ref()),
-                    });
-                    ChannelOutcome::Written
+            Some(ProviderChannel::Section { key, shape }) => {
+                match section_present(&descriptor, key) {
+                    Ok(false) => {
+                        sections.push(SectionSpec {
+                            key: key.to_string(),
+                            value: provider_section(shape, &rows, custom.provider.as_ref()),
+                        });
+                        ChannelOutcome::Written
+                    }
+                    Ok(true) => ChannelOutcome::LeftToOperator(format!(
+                        "{} already carries its own {key:?} section; the section writer names its entry after the section, so a merge inside an existing one is refused rather than nested — add the family entries there by hand",
+                        descriptor.path
+                    )),
+                    Err(error) => ChannelOutcome::LeftToOperator(error),
                 }
-                Ok(true) => ChannelOutcome::LeftToOperator(format!(
-                    "{} already carries its own {key:?} section; the section writer names its entry after the section, so a merge inside an existing one is refused rather than nested — add the family entries there by hand",
-                    descriptor.path
-                )),
-                Err(error) => ChannelOutcome::LeftToOperator(error),
-            },
+            }
             Some(ProviderChannel::Section { .. }) => ChannelOutcome::Skipped,
             Some(channel) => providers_dialog_or_skip(&channel),
             None => ChannelOutcome::OperatorAction(format!(
@@ -3100,7 +3120,18 @@ pub fn write_inventory_for(
 ///
 /// The error of resolving the home directory or of a write itself.
 pub fn write_inventory(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), String> {
-    let home = daemon_home();
+    let home = daemon_home_for(cfg);
+    if home.trim().is_empty() {
+        // Without a home there is nowhere to write; skipping beats pointing
+        // the writers at "/" or at a directory the config was never built
+        // against. The daemon logs this instead of failing the whole client
+        // config pass over one missing directory.
+        logger.warn(
+            "client inventory skipped: no home directory could be resolved",
+            &[],
+        );
+        return Ok(());
+    }
     let report = write_inventory_for(cfg, &home, &CustomEntries::default(), logger)?;
     let written = report.written().len();
     let refused = report.refused().len();
@@ -4090,14 +4121,9 @@ fn read_deep_ai_merge_source(path: &str, limit: u64) -> Result<Vec<u8>, String> 
         // `metadata::len` and `limit` are both byte counts in `u64`; the
         // comparison stays in the type the cap is declared in so a cap wider
         // than `usize` on a 32-bit host cannot wrap into "under the limit".
-        Ok(info) if info.len() > limit => Err(format!(
-            "{} exceeds {} bytes",
-            path,
-            limit
-        )),
+        Ok(info) if info.len() > limit => Err(format!("{} exceeds {} bytes", path, limit)),
         Ok(_) => {
-            crate::files::read_limited(path, limit)
-                .map_err(|error| format!("read {path}: {error}"))
+            crate::files::read_limited(path, limit).map_err(|error| format!("read {path}: {error}"))
         }
     }
 }
@@ -4800,7 +4826,9 @@ fn write_goose_bridge(
 fn write_goose(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), String> {
     let target = &cfg.clients.goose;
     let route = route(cfg, "goose");
-    if !target.enabled || !route.enabled() || !client_installed(&target.dir, target.only_if_installed)
+    if !target.enabled
+        || !route.enabled()
+        || !client_installed(&target.dir, target.only_if_installed)
     {
         return Ok(());
     }
@@ -4809,10 +4837,7 @@ fn write_goose(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), Strin
     }
     // The resolved config file this writer derives from `target.dir`.
     let config_yaml = goose_config_path(&target.dir);
-    if route.resolved()
-        && route.source() == PathSource::Inventory
-        && route.path() != config_yaml
-    {
+    if route.resolved() && route.source() == PathSource::Inventory && route.path() != config_yaml {
         logger.warn(
             "goose config path diverges from the inventory",
             &[
@@ -5750,8 +5775,13 @@ mod tests {
 
     /// Runs one inventory pass and returns its report.
     fn inventory_pass(cfg: &Config, home: &InventoryHome) -> InventoryReport {
-        write_inventory_for(cfg, &home.home(), &CustomEntries::default(), &quiet_logger())
-            .expect("an inventory pass must not fail")
+        write_inventory_for(
+            cfg,
+            &home.home(),
+            &CustomEntries::default(),
+            &quiet_logger(),
+        )
+        .expect("an inventory pass must not fail")
     }
 
     /// The three clients whose provider entry is a section a file can carry.
@@ -5953,10 +5983,9 @@ mod tests {
             .ok()
             .and_then(|path| path.to_str().map(str::to_string))
             .unwrap_or_else(|| TOKEN_COMMAND_SELF.to_string());
-        let document = serde_json::from_slice::<serde_json::Value>(&strip_json_comments(
-            written.as_bytes(),
-        ))
-        .expect("the merged file parses");
+        let document =
+            serde_json::from_slice::<serde_json::Value>(&strip_json_comments(written.as_bytes()))
+                .expect("the merged file parses");
         assert_eq!(
             document["mcpServers"]["omega"]["command"], expected_command,
             "the registration is this executable:\n{written}"
@@ -6073,8 +6102,7 @@ mod tests {
         let report = inventory_pass(&cfg, &home);
 
         // Kilo Code's key is `mcp`, and its schema requires an explicit `type`.
-        let text = fs::read_to_string(home.path(".config/kilo/kilo.jsonc"))
-            .expect("kilo's file");
+        let text = fs::read_to_string(home.path(".config/kilo/kilo.jsonc")).expect("kilo's file");
         let stripped = strip_json_comments(text.as_bytes());
         let doc: serde_json::Value = serde_json::from_slice(&stripped).expect("kilo's file parses");
         assert_eq!(
@@ -6106,7 +6134,10 @@ mod tests {
                 ChannelOutcome::OperatorAction(action) => action.clone(),
                 other => panic!("{slug} must report an operator action, got {other:?}"),
             };
-            assert!(action.contains(dialog), "{slug} must name its dialog: {action}");
+            assert!(
+                action.contains(dialog),
+                "{slug} must name its dialog: {action}"
+            );
         }
     }
 
@@ -6116,7 +6147,11 @@ mod tests {
     fn the_channel_table_covers_every_client_the_inventory_ships() {
         let home = InventoryHome::new();
         let inventory = Inventory::resolve(&home.home());
-        assert_eq!(inventory.clients.len(), 42, "the inventory ships 42 clients");
+        assert_eq!(
+            inventory.clients.len(),
+            42,
+            "the inventory ships 42 clients"
+        );
         for entry in &inventory.clients {
             assert!(
                 channel_for(&entry.slug).is_some(),
@@ -6126,10 +6161,7 @@ mod tests {
         }
         for row in CLIENT_CHANNELS {
             assert!(
-                inventory
-                    .clients
-                    .iter()
-                    .any(|entry| entry.slug == row.slug),
+                inventory.clients.iter().any(|entry| entry.slug == row.slug),
                 "CLIENT_CHANNELS carries a row for {}, which the inventory does not",
                 row.slug
             );

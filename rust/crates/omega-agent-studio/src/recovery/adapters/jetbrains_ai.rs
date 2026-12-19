@@ -339,7 +339,11 @@ mod tests {
         for artifact in &adapter.artifacts {
             // A shape the runner cannot parse is a shape it never writes: the
             // verb ceiling is the report.
-            assert!(!super::super::shape_is_parseable(artifact.shape), "{}", artifact.id);
+            assert!(
+                !super::super::shape_is_parseable(artifact.shape),
+                "{}",
+                artifact.id
+            );
             assert!(artifact.gate_installed, "{}", artifact.id);
         }
         assert_eq!(
@@ -417,7 +421,10 @@ mod tests {
             options_xml_issue(b"<application>\n  <component>\n</application>"),
             Some(OptionsXmlIssue::Unbalanced)
         );
-        assert_eq!(options_xml_issue(&[0xff, 0xfe]), Some(OptionsXmlIssue::NotUtf8));
+        assert_eq!(
+            options_xml_issue(&[0xff, 0xfe]),
+            Some(OptionsXmlIssue::NotUtf8)
+        );
         assert_eq!(
             options_xml_issue(
                 b"<!-- a note -->\n<application>\n  <component name=\"ai\">\n  <![CDATA[ <raw> ]]>\n  </component>\n</application>\n"
@@ -432,7 +439,10 @@ mod tests {
     #[test]
     fn the_documented_limits_and_predicates_hold() {
         assert_eq!(IMAGE_LIMIT_BYTES, 20 * 1024 * 1024);
-        assert!(!image_exceeds_limit(IMAGE_LIMIT_BYTES), "the ceiling itself passes");
+        assert!(
+            !image_exceeds_limit(IMAGE_LIMIT_BYTES),
+            "the ceiling itself passes"
+        );
         assert!(image_exceeds_limit(IMAGE_LIMIT_BYTES + 1));
         assert_eq!(
             byok_endpoint_issue("https://api.hyperbolic.xyz/v1"),
@@ -440,9 +450,13 @@ mod tests {
             "the dead endpoint is named with the registry's own words"
         );
         assert_eq!(byok_endpoint_issue("https://api.openai.com/v1"), None);
-        assert!(byok_endpoint_issue("api.openai.com").is_some(), "no scheme is named");
         assert!(
-            QUOTA_OPTIONS.contains("Configure AI Assistant to use models from third-party providers"),
+            byok_endpoint_issue("api.openai.com").is_some(),
+            "no scheme is named"
+        );
+        assert!(
+            QUOTA_OPTIONS
+                .contains("Configure AI Assistant to use models from third-party providers"),
             "the fifth documented option is quoted, not paraphrased"
         );
     }

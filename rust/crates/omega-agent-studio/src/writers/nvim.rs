@@ -63,14 +63,8 @@ fn markers(client: &str) -> (String, String) {
 
 /// One server's spec as the commented Lua table the operator pastes.
 fn lua_spec_lines(server: &ServerSpec) -> Vec<String> {
-    let mut lines = vec![format!(
-        "--   {} = {{",
-        lua_ident(&server.name)
-    )];
-    lines.push(format!(
-        "--     command = {},",
-        lua_string(&server.command)
-    ));
+    let mut lines = vec![format!("--   {} = {{", lua_ident(&server.name))];
+    lines.push(format!("--     command = {},", lua_string(&server.command)));
     if !server.args.is_empty() {
         let args: Vec<String> = server.args.iter().map(|a| lua_string(a)).collect();
         lines.push(format!("--     args = {{ {} }},", args.join(", ")));
@@ -78,7 +72,11 @@ fn lua_spec_lines(server: &ServerSpec) -> Vec<String> {
     if !server.env.is_empty() {
         lines.push("--     env = {".to_string());
         for (key, value) in &server.env {
-            lines.push(format!("--       {} = {},", lua_ident(key), lua_string(value)));
+            lines.push(format!(
+                "--       {} = {},",
+                lua_ident(key),
+                lua_string(value)
+            ));
         }
         lines.push("--     },".to_string());
     }
@@ -89,10 +87,11 @@ fn lua_spec_lines(server: &ServerSpec) -> Vec<String> {
 /// A Lua identifier, or a quoted string when the name is not one.
 fn lua_ident(name: &str) -> String {
     if !name.is_empty()
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         name.to_string()
     } else {
@@ -137,7 +136,11 @@ pub fn write(
                  ~/.config/nvim/init.lua; pass the operator's config file to \
                  write_avante/write_codecompanion",
                 d.name,
-                if d.slug == SLUG_CODECOMPANION { "codecompanion" } else { "avante" }
+                if d.slug == SLUG_CODECOMPANION {
+                    "codecompanion"
+                } else {
+                    "avante"
+                }
             ),
         },
     )])
@@ -213,13 +216,15 @@ fn write_for(
             })
             .collect(),
         fresh: String::new(),
-        block: Some(crate::writers::merge::DelimitedBlock {
-            begin,
-            end,
-            text,
-        }),
+        block: Some(crate::writers::merge::DelimitedBlock { begin, end, text }),
     };
-    Ok(vec![harness::write_patches(&d, &[patch], &[], &Scope::User, logger)?])
+    Ok(vec![harness::write_patches(
+        &d,
+        &[patch],
+        &[],
+        &Scope::User,
+        logger,
+    )?])
 }
 
 /// Appends (or replaces in place) the managed block in the operator's avante.nvim
@@ -287,9 +292,17 @@ mod tests {
                 &quiet(),
             )
             .unwrap();
-            assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused, "{slug}");
+            assert_eq!(
+                outcomes[0].status,
+                crate::writers::WriteStatus::Refused,
+                "{slug}"
+            );
             let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
-            assert!(refusal.reason.contains("no Lua config path"), "{slug}: {}", refusal.reason);
+            assert!(
+                refusal.reason.contains("no Lua config path"),
+                "{slug}: {}",
+                refusal.reason
+            );
             assert!(!dir.path().join(".config").exists());
         }
     }
@@ -300,7 +313,8 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let lua = home.join("init.lua");
-        let original = "require(\"avante\").setup({\n  providers = {}\n})\n-- the operator's own line\n";
+        let original =
+            "require(\"avante\").setup({\n  providers = {}\n})\n-- the operator's own line\n";
         fs::write(&lua, original).unwrap();
         let entry = testutil::entry(SLUG_AVANTE, "lua", "", "", "");
 
@@ -313,15 +327,26 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(first[0].status, crate::writers::WriteStatus::Updated, "{}", first[0].summary());
+        assert_eq!(
+            first[0].status,
+            crate::writers::WriteStatus::Updated,
+            "{}",
+            first[0].summary()
+        );
         let written = fs::read_to_string(&lua).unwrap();
         // Every original line survives, byte-for-byte, above the block.
         assert!(written.starts_with(original), "{written}");
         assert!(written.contains("-- OMEGA:BEGIN avante.nvim"), "{written}");
         assert!(written.contains("-- OMEGA:END avante.nvim"), "{written}");
         // The exact spec to paste, with the omega bridge registration.
-        assert!(written.contains("--     command = \"/usr/bin/omega-auto-services\","), "{written}");
-        assert!(written.contains("--     args = { \"bridge\", \"mcp\" },"), "{written}");
+        assert!(
+            written.contains("--     command = \"/usr/bin/omega-auto-services\","),
+            "{written}"
+        );
+        assert!(
+            written.contains("--     args = { \"bridge\", \"mcp\" },"),
+            "{written}"
+        );
         // The block is inert: no non-comment line inside the markers.
         let block: Vec<&str> = written
             .split("-- OMEGA:BEGIN avante.nvim")
@@ -333,7 +358,9 @@ mod tests {
             .lines()
             .collect();
         assert!(
-            block.iter().all(|l| l.trim().is_empty() || l.trim_start().starts_with("--")),
+            block
+                .iter()
+                .all(|l| l.trim().is_empty() || l.trim_start().starts_with("--")),
             "a non-comment line inside the managed block: {block:?}"
         );
         // The backup holds exactly what was on disk.
@@ -353,7 +380,12 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(second[0].status, crate::writers::WriteStatus::Unchanged, "{}", second[0].summary());
+        assert_eq!(
+            second[0].status,
+            crate::writers::WriteStatus::Unchanged,
+            "{}",
+            second[0].summary()
+        );
         assert_eq!(fs::read_to_string(&lua).unwrap(), written);
     }
 
@@ -391,7 +423,13 @@ mod tests {
         let written = fs::read_to_string(&lua).unwrap();
         // Both clients' blocks coexist; neither rewrites the other's region.
         assert!(written.contains("-- OMEGA:BEGIN avante.nvim"), "{written}");
-        assert!(written.contains("-- OMEGA:BEGIN codecompanion.nvim"), "{written}");
-        assert!(written.contains("require(\"codecompanion\").setup{}"), "{written}");
+        assert!(
+            written.contains("-- OMEGA:BEGIN codecompanion.nvim"),
+            "{written}"
+        );
+        assert!(
+            written.contains("require(\"codecompanion\").setup{}"),
+            "{written}"
+        );
     }
 }

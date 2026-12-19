@@ -1263,7 +1263,11 @@ mod tests {
             .find(|artifact| artifact.id == "codex-config")
             .expect("the codex config");
         assert_eq!(config.path, expected(".codex/config.toml"));
-        assert_eq!(config.shape, Shape::Toml, "the shape the client's own file is");
+        assert_eq!(
+            config.shape,
+            Shape::Toml,
+            "the shape the client's own file is"
+        );
         let history = adapter
             .artifacts
             .iter()
@@ -1509,8 +1513,9 @@ mod tests {
     /// rather than a nearest-neighbour guess.
     #[test]
     fn the_clients_own_words_recognise_a_condition() {
-        let websocket = condition_for_message("An error occurred while connecting to the websocket.")
-            .expect("the published string");
+        let websocket =
+            condition_for_message("An error occurred while connecting to the websocket.")
+                .expect("the published string");
         assert_eq!(websocket.vocabulary, Vocabulary::Runtime);
         assert!(
             websocket.action.contains("Upgrade: websocket"),
@@ -1561,7 +1566,9 @@ mod tests {
             let carried = adapter.self_heals.contains(class)
                 || adapter.degrades_silently.contains(class)
                 || adapter.fatal.contains(class)
-                || CONDITIONS.iter().any(|condition| condition.class == Some(*class));
+                || CONDITIONS
+                    .iter()
+                    .any(|condition| condition.class == Some(*class));
             let named = NOT_COVERED
                 .iter()
                 .any(|note| note.class == *class && !note.reason.trim().is_empty());
@@ -1597,10 +1604,19 @@ mod tests {
             "{quota}"
         );
         assert!(quota.contains("Settings → Usage"), "{quota}");
-        assert!(quota.contains("No configuration change was made and none would help"), "{quota}");
+        assert!(
+            quota.contains("No configuration change was made and none would help"),
+            "{quota}"
+        );
         let credential = operator_action(FailureClass::CredentialInvalid);
-        assert!(credential.contains("AWS_BEARER_TOKEN_BEDROCK"), "{credential}");
-        assert!(credential.contains("No configuration change was made."), "{credential}");
+        assert!(
+            credential.contains("AWS_BEARER_TOKEN_BEDROCK"),
+            "{credential}"
+        );
+        assert!(
+            credential.contains("No configuration change was made."),
+            "{credential}"
+        );
         let relocated = operator_action(FailureClass::PathRelocated);
         assert!(relocated.contains("CODEX_HOME"), "{relocated}");
         let dead = operator_action(FailureClass::ProviderEndpointDead);
@@ -1631,7 +1647,10 @@ mod tests {
         let gap = mcp_channel_gap();
         assert!(gap.contains("not documented"), "{gap}");
         assert!(gap.contains("mcp.json"), "{gap}");
-        assert!(gap.contains("[mcp_servers.<name>]"), "the route out that exists: {gap}");
+        assert!(
+            gap.contains("[mcp_servers.<name>]"),
+            "the route out that exists: {gap}"
+        );
         assert!(!gap.contains("/home"), "no invented absolute path: {gap}");
         let adapter = chatgpt_desktop(HOME);
         for artifact in &adapter.artifacts {
@@ -1675,9 +1694,7 @@ mod tests {
             "the chain's own keys, and nothing else"
         );
         assert!(
-            !credentials
-                .credential_keys
-                .contains(&"OPENAI_API_KEY"),
+            !credentials.credential_keys.contains(&"OPENAI_API_KEY"),
             "a stale OPENAI_API_KEY is explicitly not consulted for this configuration"
         );
     }
@@ -1702,6 +1719,10 @@ mod tests {
             .into_iter()
             .next()
             .expect("the relocation row");
-        assert!(row.action.contains("state migration"), "{action}", action = row.action);
+        assert!(
+            row.action.contains("state migration"),
+            "{action}",
+            action = row.action
+        );
     }
 }

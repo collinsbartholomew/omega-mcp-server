@@ -303,7 +303,10 @@ fn render_server(descriptor: &Descriptor, shape: &Shape, server: &ServerSpec) ->
         // `insert`, not `value["type"] = …`: serde_json's IndexMut panics when
         // the key is absent, and the guard above makes absent the only case
         // this branch ever sees.
-        value.insert("type".to_string(), Value::String(server.transport.wire().to_string()));
+        value.insert(
+            "type".to_string(),
+            Value::String(server.transport.wire().to_string()),
+        );
     }
     match shape.container {
         // `server_value` builds a Map; `pretty` renders a Value. Wrapping here
@@ -327,7 +330,11 @@ fn render_server(descriptor: &Descriptor, shape: &Shape, server: &ServerSpec) ->
         Container::Sequence => {
             // A sequence item carries its name as a field, so the item is a
             // mapping whose first line is already marked as a list entry.
-            let mut lines: Vec<String> = vec![format!("- {}: {}", yaml_key_text("name"), yaml_scalar(&Value::String(server.name.clone())))];
+            let mut lines: Vec<String> = vec![format!(
+                "- {}: {}",
+                yaml_key_text("name"),
+                yaml_scalar(&Value::String(server.name.clone()))
+            )];
             let pad = "  ";
             for (key, field) in value.iter() {
                 if key == "name" {
@@ -350,14 +357,22 @@ fn render_server(descriptor: &Descriptor, shape: &Shape, server: &ServerSpec) ->
                             lines.push(format!("{pad}  - {}", yaml_scalar(item)));
                         }
                     }
-                    other => lines.push(format!("{pad}{}: {}", yaml_key_text(key), yaml_scalar(other))),
+                    other => lines.push(format!(
+                        "{pad}{}: {}",
+                        yaml_key_text(key),
+                        yaml_scalar(other)
+                    )),
                 }
             }
             lines.join("\n")
         }
         Container::TomlTables => {
             let mut body = String::new();
-            body.push_str(&format!("[{}.{}]\n", descriptor.mcp_key.trim(), server.name));
+            body.push_str(&format!(
+                "[{}.{}]\n",
+                descriptor.mcp_key.trim(),
+                server.name
+            ));
             for (key, field) in &value {
                 push_toml_entry(&mut body, key, field);
             }
@@ -372,7 +387,10 @@ fn server_value(shape: &Shape, server: &ServerSpec) -> serde_json::Map<String, V
     match server.transport {
         Transport::Stdio => {
             if !server.command.is_empty() {
-                value.insert(shape.command_field.to_string(), Value::String(server.command.clone()));
+                value.insert(
+                    shape.command_field.to_string(),
+                    Value::String(server.command.clone()),
+                );
             }
             if !server.args.is_empty() {
                 value.insert(
@@ -417,13 +435,27 @@ fn server_value(shape: &Shape, server: &ServerSpec) -> serde_json::Map<String, V
     if !server.disabled_tools.is_empty() {
         value.insert(
             "disabled_tools".to_string(),
-            Value::Array(server.disabled_tools.iter().cloned().map(Value::String).collect()),
+            Value::Array(
+                server
+                    .disabled_tools
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
         );
     }
     if !server.enabled_tools.is_empty() {
         value.insert(
             "enabled_tools".to_string(),
-            Value::Array(server.enabled_tools.iter().cloned().map(Value::String).collect()),
+            Value::Array(
+                server
+                    .enabled_tools
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
         );
     }
     if let Some(timeout) = server.timeout_seconds {
@@ -744,7 +776,9 @@ fn looks_like_yaml_scalar(text: &str) -> bool {
         text.trim().to_ascii_lowercase().as_str(),
         "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
     ) || text.parse::<f64>().is_ok()
-        || text.starts_with(['*', '&', '!', '|', '>', '{', '[', '#', '\'', '"', '%', '@', '`'])
+        || text.starts_with([
+            '*', '&', '!', '|', '>', '{', '[', '#', '\'', '"', '%', '@', '`',
+        ])
         || text.contains(": ")
         || text.contains(" #")
         || text.ends_with(':')
@@ -802,8 +836,14 @@ mod tests {
             shape_for("context_servers").map(|s| s.container),
             Some(Container::Object)
         );
-        assert_eq!(shape_for("extensions").map(|s| s.container), Some(Container::Sequence));
-        assert_eq!(shape_for("mcp_servers").map(|s| s.container), Some(Container::TomlTables));
+        assert_eq!(
+            shape_for("extensions").map(|s| s.container),
+            Some(Container::Sequence)
+        );
+        assert_eq!(
+            shape_for("mcp_servers").map(|s| s.container),
+            Some(Container::TomlTables)
+        );
         assert_eq!(shape_for("mcp").map(|s| s.requires_type), Some(true));
         assert!(shape_for("").is_none(), "no key means no file-shaped store");
         assert!(shape_for("something-new").is_none());
@@ -812,26 +852,39 @@ mod tests {
     #[test]
     fn a_registration_lands_under_the_descriptors_own_key() {
         for key in ["mcpServers", "context_servers", "mcp"] {
-            let rendered = render(&descriptor(key, ConfigFormat::Json), &Desired {
-                servers: vec![stdio("omega")],
-                ..Default::default()
-            });
+            let rendered = render(
+                &descriptor(key, ConfigFormat::Json),
+                &Desired {
+                    servers: vec![stdio("omega")],
+                    ..Default::default()
+                },
+            );
             let patch = &rendered.patches[0];
             assert_eq!(patch.key, key, "the section is the descriptor's own key");
-            assert!(patch.entries[0].text.starts_with("\"omega\""), "{}", patch.entries[0].text);
+            assert!(
+                patch.entries[0].text.starts_with("\"omega\""),
+                "{}",
+                patch.entries[0].text
+            );
         }
     }
 
     #[test]
     fn the_mcp_key_is_the_only_thing_that_differs_between_those_three() {
-        let a = render(&descriptor("mcpServers", ConfigFormat::Json), &Desired {
-            servers: vec![stdio("omega")],
-            ..Default::default()
-        });
-        let b = render(&descriptor("context_servers", ConfigFormat::Json), &Desired {
-            servers: vec![stdio("omega")],
-            ..Default::default()
-        });
+        let a = render(
+            &descriptor("mcpServers", ConfigFormat::Json),
+            &Desired {
+                servers: vec![stdio("omega")],
+                ..Default::default()
+            },
+        );
+        let b = render(
+            &descriptor("context_servers", ConfigFormat::Json),
+            &Desired {
+                servers: vec![stdio("omega")],
+                ..Default::default()
+            },
+        );
         // Zed's only difference is the key, so the entry body is identical.
         assert_eq!(a.patches[0].entries[0].text, b.patches[0].entries[0].text);
         assert_eq!(
@@ -843,16 +896,26 @@ mod tests {
 
     #[test]
     fn a_key_that_requires_a_type_gets_one_and_a_key_that_does_not_stays_clean() {
-        let crush = render(&descriptor("mcp", ConfigFormat::Json), &Desired {
-            servers: vec![stdio("omega")],
-            ..Default::default()
-        });
-        assert!(crush.patches[0].entries[0].text.contains("\"type\": \"stdio\""));
+        let crush = render(
+            &descriptor("mcp", ConfigFormat::Json),
+            &Desired {
+                servers: vec![stdio("omega")],
+                ..Default::default()
+            },
+        );
+        assert!(
+            crush.patches[0].entries[0]
+                .text
+                .contains("\"type\": \"stdio\"")
+        );
 
-        let shared = render(&descriptor("mcpServers", ConfigFormat::Json), &Desired {
-            servers: vec![stdio("omega")],
-            ..Default::default()
-        });
+        let shared = render(
+            &descriptor("mcpServers", ConfigFormat::Json),
+            &Desired {
+                servers: vec![stdio("omega")],
+                ..Default::default()
+            },
+        );
         assert!(!shared.patches[0].entries[0].text.contains("\"type\""));
     }
 
@@ -869,8 +932,14 @@ mod tests {
         assert!(text.starts_with("extensions:\n"), "{text}");
         assert!(text.contains("  - name: omega"), "{text}");
         assert!(text.contains("  type: stdio"), "{text}");
-        assert!(text.contains("  cmd: "), "goose names the executable `cmd`: {text}");
-        assert!(text.contains("  envs:"), "goose names the environment `envs`: {text}");
+        assert!(
+            text.contains("  cmd: "),
+            "goose names the executable `cmd`: {text}"
+        );
+        assert!(
+            text.contains("  envs:"),
+            "goose names the environment `envs`: {text}"
+        );
         assert!(!text.contains("command:"), "{text}");
         assert!(!text.contains(": envs2"), "{text}");
     }
@@ -898,21 +967,31 @@ mod tests {
         let mut server = stdio("remote");
         server.transport = Transport::Sse;
         server.url = Some("https://example.test/mcp".to_string());
-        let rendered = render(&d, &Desired {
-            servers: vec![server],
-            ..Default::default()
-        });
+        let rendered = render(
+            &d,
+            &Desired {
+                servers: vec![server],
+                ..Default::default()
+            },
+        );
         assert!(rendered.patches.is_empty());
         assert_eq!(rendered.skipped.len(), 1);
-        assert!(rendered.skipped[0].reason.contains("sse"), "{:?}", rendered.skipped[0]);
+        assert!(
+            rendered.skipped[0].reason.contains("sse"),
+            "{:?}",
+            rendered.skipped[0]
+        );
     }
 
     #[test]
     fn a_key_no_writer_knows_is_reported_rather_than_guessed() {
-        let rendered = render(&descriptor("someNewKey", ConfigFormat::Json), &Desired {
-            servers: vec![stdio("omega")],
-            ..Default::default()
-        });
+        let rendered = render(
+            &descriptor("someNewKey", ConfigFormat::Json),
+            &Desired {
+                servers: vec![stdio("omega")],
+                ..Default::default()
+            },
+        );
         assert!(rendered.patches.is_empty());
         assert!(rendered.skipped[0].reason.contains("someNewKey"));
     }
@@ -933,7 +1012,11 @@ mod tests {
 
         let json = render(&descriptor("$x", ConfigFormat::Json), &desired);
         assert_eq!(json.patches[0].key, "$providers");
-        assert!(json.patches[0].entries[0].text.starts_with("\"$providers\": {"));
+        assert!(
+            json.patches[0].entries[0]
+                .text
+                .starts_with("\"$providers\": {")
+        );
 
         let yaml = render(&descriptor("$x", ConfigFormat::Yaml), &desired);
         assert!(yaml.patches[0].fresh.starts_with("$providers:\n"));
@@ -941,7 +1024,11 @@ mod tests {
 
         let toml = render(&descriptor("x", ConfigFormat::Toml), &desired);
         assert!(toml.patches[0].fresh.starts_with("[$providers]\n"));
-        assert!(toml.patches[0].fresh.contains(".providers]"), "{}", toml.patches[0].fresh);
+        assert!(
+            toml.patches[0].fresh.contains(".providers]"),
+            "{}",
+            toml.patches[0].fresh
+        );
 
         // A scalar is not a TOML table, so it is reported instead of written.
         let scalar = Desired {
@@ -973,7 +1060,10 @@ mod tests {
     fn yaml_scalars_that_would_be_misread_are_quoted() {
         assert_eq!(yaml_scalar(&Value::String("true".to_string())), "\"true\"");
         assert_eq!(yaml_scalar(&Value::String("1234".to_string())), "\"1234\"");
-        assert_eq!(yaml_scalar(&Value::String("https://example.test".to_string())), "https://example.test");
+        assert_eq!(
+            yaml_scalar(&Value::String("https://example.test".to_string())),
+            "https://example.test"
+        );
         assert_eq!(yaml_scalar(&Value::Bool(true)), "true");
         assert_eq!(yaml_key_text("mcpServers"), "mcpServers");
         assert_eq!(yaml_key_text("a key"), "\"a key\"");

@@ -131,7 +131,10 @@ impl SectionPatch {
     /// Whether this patch names anything at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.key.is_empty() && self.block.is_none() && self.owned.is_empty() && self.entries.is_empty()
+        self.key.is_empty()
+            && self.block.is_none()
+            && self.owned.is_empty()
+            && self.entries.is_empty()
     }
 }
 
@@ -205,7 +208,8 @@ fn carried_over(before: &str, after: &str) -> usize {
     }
     let mut suffix = 0;
     while suffix < max - prefix
-        && before.as_bytes()[before.len() - 1 - suffix] == after.as_bytes()[after.len() - 1 - suffix]
+        && before.as_bytes()[before.len() - 1 - suffix]
+            == after.as_bytes()[after.len() - 1 - suffix]
     {
         suffix += 1;
     }
@@ -462,7 +466,7 @@ impl<'a> Scanner<'a> {
                     return Err(format!(
                         "unexpected byte {other:?} inside an object at byte {}",
                         self.i
-                    ))
+                    ));
                 }
             }
         }
@@ -501,10 +505,7 @@ impl<'a> Scanner<'a> {
                     members.push(JsonMember {
                         name,
                         key_start,
-                        value: Span {
-                            start,
-                            end: self.i,
-                        },
+                        value: Span { start, end: self.i },
                         pre: Span { start: 0, end: 0 },
                         post: Span { start: 0, end: 0 },
                     });
@@ -513,7 +514,7 @@ impl<'a> Scanner<'a> {
                     return Err(format!(
                         "unexpected byte {other:?} inside an object at byte {}",
                         self.i
-                    ))
+                    ));
                 }
             }
         }
@@ -772,7 +773,10 @@ fn merge_json(
         let member_indent = measured_member_indent(
             existing,
             &section_object.members,
-            &format!("{}  ", indent_of(existing, root.members[section_index].key_start)),
+            &format!(
+                "{}  ",
+                indent_of(existing, root.members[section_index].key_start)
+            ),
         );
 
         let controlled: BTreeSet<String> = patch.controlled().into_iter().collect();
@@ -886,7 +890,10 @@ fn append_missing(
         let entry_indent = measured_member_indent(
             staged,
             &section_object.members,
-            &format!("{}  ", indent_of(staged, root.members[section_index].key_start)),
+            &format!(
+                "{}  ",
+                indent_of(staged, root.members[section_index].key_start)
+            ),
         );
         // One insertion carrying every missing entry, in order. Two insertions
         // at the same offset would land in reverse order.
@@ -1106,15 +1113,18 @@ fn yaml_child_indent(lines: &[String], start: usize, end: usize) -> usize {
 }
 
 /// Merges into a YAML document.
-fn merge_yaml(format: &ConfigFormat, existing: &str, patches: &[SectionPatch]) -> Result<Applied, String> {
+fn merge_yaml(
+    format: &ConfigFormat,
+    existing: &str,
+    patches: &[SectionPatch],
+) -> Result<Applied, String> {
     let fresh = existing.trim().is_empty();
 
     // Parse before editing: serde_yaml speaks the clients' own grammar, so a
     // file it rejects is refused rather than rewritten.
     if !fresh {
-        let parsed: serde_yaml::Value = serde_yaml::from_str(existing).map_err(|e| {
-            format!("the existing {} file does not parse: {e}", format.as_str())
-        })?;
+        let parsed: serde_yaml::Value = serde_yaml::from_str(existing)
+            .map_err(|e| format!("the existing {} file does not parse: {e}", format.as_str()))?;
         if !parsed.is_mapping() && !parsed.is_null() {
             return Err(format!(
                 "the existing {} file is not a mapping at its top level, so the tool has no section to merge into; the file was not touched",
@@ -1254,7 +1264,11 @@ fn yaml_section(lines: &[String], key: &str) -> Option<(usize, usize)> {
     while i < lines.len() {
         let line = &lines[i];
         let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('%') || trimmed.starts_with("---") {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('%')
+            || trimmed.starts_with("---")
+        {
             i += 1;
             continue;
         }
@@ -1296,7 +1310,11 @@ fn yaml_section(lines: &[String], key: &str) -> Option<(usize, usize)> {
 ///
 /// `None` when the body is not a mapping at all — a sequence, which
 /// [`yaml_seq_children`] handles, or a scalar, which the caller leaves alone.
-fn yaml_children(lines: &[String], start: usize, end: usize) -> Option<Vec<(usize, usize, String)>> {
+fn yaml_children(
+    lines: &[String],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(usize, usize, String)>> {
     let mut children: Vec<(usize, usize, String)> = Vec::new();
     let mut pending: Option<usize> = None;
     let mut i = start + 1;
@@ -1365,10 +1383,16 @@ fn yaml_seq_children(lines: &[String], start: usize, end: usize) -> Vec<(usize, 
         // `args` entries — and opening an item on it would truncate the item
         // it belongs to, which is what made the second write splice its tail
         // back beside itself.
-        let is_item = trimmed.starts_with('-')
-            && dash_indent.is_none_or(|ind| line_indent(line) == ind);
+        let is_item =
+            trimmed.starts_with('-') && dash_indent.is_none_or(|ind| line_indent(line) == ind);
         if is_item {
-            close_seq_item(&mut items, lines, item_start.take(), std::mem::take(&mut name), i);
+            close_seq_item(
+                &mut items,
+                lines,
+                item_start.take(),
+                std::mem::take(&mut name),
+                i,
+            );
             dash_indent = Some(line_indent(line));
             item_start = Some(i);
             name = yaml_field(trimmed.trim_start_matches('-').trim_start(), "name")
@@ -1721,7 +1745,13 @@ fn merge_shell_rc(existing: &str, patches: &[SectionPatch]) -> Result<Applied, S
     let managed: Vec<String> = patch.entries.iter().map(|e| e.name.clone()).collect();
 
     if existing.trim().is_empty() {
-        return Ok(Applied::new(existing, format!("{}\n", block.text.trim_end()), Vec::new(), managed, Vec::new()));
+        return Ok(Applied::new(
+            existing,
+            format!("{}\n", block.text.trim_end()),
+            Vec::new(),
+            managed,
+            Vec::new(),
+        ));
     }
 
     let begin = block.begin.trim();
@@ -1738,7 +1768,13 @@ fn merge_shell_rc(existing: &str, patches: &[SectionPatch]) -> Result<Applied, S
             // instead of stacking a blank line on every run.
             let tail = &existing[stop + end.len()..];
             text.push_str(tail.strip_prefix('\n').unwrap_or(tail));
-            Ok(Applied::new(existing, text, Vec::new(), managed, Vec::new()))
+            Ok(Applied::new(
+                existing,
+                text,
+                Vec::new(),
+                managed,
+                Vec::new(),
+            ))
         }
         _ => {
             let mut text = existing.to_string();
@@ -1747,7 +1783,13 @@ fn merge_shell_rc(existing: &str, patches: &[SectionPatch]) -> Result<Applied, S
             }
             text.push('\n');
             text.push_str(&replacement);
-            Ok(Applied::new(existing, text, Vec::new(), managed, Vec::new()))
+            Ok(Applied::new(
+                existing,
+                text,
+                Vec::new(),
+                managed,
+                Vec::new(),
+            ))
         }
     }
 }
@@ -1808,13 +1850,25 @@ mod tests {
         assert!(applied.changed);
         assert!(applied.text.contains("// the operator's own comment"));
         assert!(applied.text.contains("\"theme\": \"dark\""));
-        assert!(applied.text.contains("\"mine\": { \"url\": \"https://example.test/v1\" }"));
-        assert!(applied.text.contains("\"theirs\": { \"command\": \"keep\" }"));
+        assert!(
+            applied
+                .text
+                .contains("\"mine\": { \"url\": \"https://example.test/v1\" }")
+        );
+        assert!(
+            applied
+                .text
+                .contains("\"theirs\": { \"command\": \"keep\" }")
+        );
         assert!(applied.preserved.contains(&"theme".to_string()));
         assert!(applied.preserved.contains(&"providers".to_string()));
 
-        let parsed: serde_json::Value = serde_json::from_str(&strip_json_comments(&applied.text)).unwrap();
-        assert_eq!(parsed["providers"]["mine"]["url"], "https://example.test/v1");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&applied.text)).unwrap();
+        assert_eq!(
+            parsed["providers"]["mine"]["url"],
+            "https://example.test/v1"
+        );
         assert_eq!(parsed["mcpServers"]["theirs"]["command"], "keep");
         assert_eq!(parsed["mcpServers"]["omega"]["command"], "omega-auto");
     }
@@ -1858,7 +1912,10 @@ mod tests {
         .unwrap_err();
         assert!(!err.is_empty());
         // The merge produced nothing, so the caller cannot have overwritten it.
-        assert_eq!(broken, "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n}\n");
+        assert_eq!(
+            broken,
+            "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n}\n"
+        );
     }
 
     #[test]
@@ -1869,11 +1926,19 @@ mod tests {
         let err = merge(
             ConfigFormat::Json,
             Some(original),
-            &[patch("mcpServers", vec![], vec![json_pair("omega", "null")], "")],
+            &[patch(
+                "mcpServers",
+                vec![],
+                vec![json_pair("omega", "null")],
+                "",
+            )],
         )
         .unwrap_err();
         assert!(err.contains("expected an object"), "{err}");
-        assert_eq!(original, "{\n  \"mcpServers\": \"the operator wrote a string here\"\n}\n");
+        assert_eq!(
+            original,
+            "{\n  \"mcpServers\": \"the operator wrote a string here\"\n}\n"
+        );
     }
 
     #[test]
@@ -1891,8 +1956,14 @@ mod tests {
         )
         .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&first.text).unwrap();
-        assert_eq!(parsed["mcpServers"]["omega"]["command"], "new", "same-name-wins");
-        assert_eq!(parsed["mcpServers"]["theirs"]["command"], "keep", "not owned, not touched");
+        assert_eq!(
+            parsed["mcpServers"]["omega"]["command"], "new",
+            "same-name-wins"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["theirs"]["command"], "keep",
+            "not owned, not touched"
+        );
     }
 
     #[test]
@@ -1933,7 +2004,11 @@ mod tests {
             &[make(first.managed.clone())],
         )
         .unwrap();
-        assert!(!second.changed, "the second write must be a no-op:\n{}", second.text);
+        assert!(
+            !second.changed,
+            "the second write must be a no-op:\n{}",
+            second.text
+        );
         assert_eq!(first.text, second.text);
     }
 
@@ -1955,14 +2030,27 @@ mod tests {
         )
         .unwrap();
         assert!(applied.changed);
-        assert!(applied.text.starts_with("# operator header\nmodel: gpt-6\n"));
+        assert!(
+            applied
+                .text
+                .starts_with("# operator header\nmodel: gpt-6\n")
+        );
         assert!(applied.text.contains("url: https://example.test"));
         assert!(applied.text.contains("command: keep"));
         assert!(applied.text.contains("command: omega-auto"));
         let parsed: serde_yaml::Value = serde_yaml::from_str(&applied.text).unwrap();
-        assert_eq!(parsed["providers"]["mine"]["url"].as_str(), Some("https://example.test"));
-        assert_eq!(parsed["mcpServers"]["theirs"]["command"].as_str(), Some("keep"));
-        assert_eq!(parsed["mcpServers"]["omega"]["command"].as_str(), Some("omega-auto"));
+        assert_eq!(
+            parsed["providers"]["mine"]["url"].as_str(),
+            Some("https://example.test")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["theirs"]["command"].as_str(),
+            Some("keep")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["omega"]["command"].as_str(),
+            Some("omega-auto")
+        );
     }
 
     #[test]
@@ -1979,13 +2067,30 @@ mod tests {
                 "mcpServers:\n  omega:\n    command: omega-auto",
             )
         };
-        let first = merge(ConfigFormat::Yaml, Some(original), &[make(vec!["omega".to_string()])]).unwrap();
+        let first = merge(
+            ConfigFormat::Yaml,
+            Some(original),
+            &[make(vec!["omega".to_string()])],
+        )
+        .unwrap();
         assert!(first.changed);
         let parsed: serde_yaml::Value = serde_yaml::from_str(&first.text).unwrap();
         assert_eq!(parsed["model"].as_str(), Some("gpt-6"));
-        assert_eq!(parsed["mcpServers"]["omega"]["command"].as_str(), Some("omega-auto"));
-        let second = merge(ConfigFormat::Yaml, Some(&first.text), &[make(first.managed.clone())]).unwrap();
-        assert!(!second.changed, "second YAML write must be a no-op:\n{}", second.text);
+        assert_eq!(
+            parsed["mcpServers"]["omega"]["command"].as_str(),
+            Some("omega-auto")
+        );
+        let second = merge(
+            ConfigFormat::Yaml,
+            Some(&first.text),
+            &[make(first.managed.clone())],
+        )
+        .unwrap();
+        assert!(
+            !second.changed,
+            "second YAML write must be a no-op:\n{}",
+            second.text
+        );
     }
 
     #[test]
@@ -2031,12 +2136,7 @@ mod tests {
         let applied = merge(
             ConfigFormat::Toml,
             Some(original),
-            &[patch(
-                "mcp_servers",
-                vec!["stale".to_string()],
-                vec![],
-                "",
-            )],
+            &[patch("mcp_servers", vec!["stale".to_string()], vec![], "")],
         )
         .unwrap();
         assert_eq!(applied.removed, vec!["stale".to_string()]);
@@ -2070,13 +2170,19 @@ mod tests {
     #[test]
     fn a_toml_file_that_ends_inside_a_multiline_string_is_refused() {
         let broken = "note = \"\"\"\nstill going\n";
-        let err = merge(ConfigFormat::Toml, Some(broken), &[patch("mcp_servers", vec![], vec![], "")]).unwrap_err();
+        let err = merge(
+            ConfigFormat::Toml,
+            Some(broken),
+            &[patch("mcp_servers", vec![], vec![], "")],
+        )
+        .unwrap_err();
         assert!(err.contains("multi-line string"), "{err}");
     }
 
     #[test]
     fn a_shell_rc_block_is_replaced_and_everything_else_is_kept() {
-        let block = || SectionPatch {
+        let block = || {
+            SectionPatch {
             key: String::new(),
             owned: vec!["omega".to_string()],
             entries: Vec::new(),
@@ -2086,6 +2192,7 @@ mod tests {
                 end: "# <<< omega managed <<<".to_string(),
                 text: "# >>> omega managed (do not edit) >>>\nsource /new/path.sh\n# <<< omega managed <<<".to_string(),
             }),
+        }
         };
         let original = "#!/usr/bin/env bash\nexport PATH=/usr/bin\n# >>> omega managed (do not edit) >>>\nsource /old/path.sh\n# <<< omega managed <<<\nalias ll='ls -la'\n";
         let applied = merge(ConfigFormat::ShellRc, Some(original), &[block()]).unwrap();
@@ -2095,7 +2202,11 @@ mod tests {
         assert!(applied.text.contains("source /new/path.sh"));
         assert!(!applied.text.contains("/old/path.sh"));
         let again = merge(ConfigFormat::ShellRc, Some(&applied.text), &[block()]).unwrap();
-        assert!(!again.changed, "second shell write must be a no-op:\n{}", again.text);
+        assert!(
+            !again.changed,
+            "second shell write must be a no-op:\n{}",
+            again.text
+        );
     }
 
     #[test]
@@ -2112,7 +2223,8 @@ mod tests {
                 block: Some(DelimitedBlock {
                     begin: "# >>> omega managed >>>".to_string(),
                     end: "# <<< omega managed <<<".to_string(),
-                    text: "# >>> omega managed >>>\nsource /new.sh\n# <<< omega managed <<<".to_string(),
+                    text: "# >>> omega managed >>>\nsource /new.sh\n# <<< omega managed <<<"
+                        .to_string(),
                 }),
             }],
         )
@@ -2152,7 +2264,11 @@ mod tests {
         )
         .unwrap();
         assert!(applied.changed);
-        assert!(applied.text.starts_with("active_provider: mine\n"), "{}", applied.text);
+        assert!(
+            applied.text.starts_with("active_provider: mine\n"),
+            "{}",
+            applied.text
+        );
         let parsed: serde_yaml::Value = serde_yaml::from_str(&applied.text).unwrap();
         let items = parsed["extensions"].as_sequence().expect("a sequence");
         assert_eq!(items.len(), 2, "{}", applied.text);

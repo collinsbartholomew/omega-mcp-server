@@ -81,7 +81,11 @@ mod tests {
     fn an_untrusted_project_write_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let entry = crate::writers::harness::testutil::entry(
-            SLUG, "json", "~/.junie/mcp/mcp.json", "mcpServers", ".junie/mcp/mcp.json",
+            SLUG,
+            "json",
+            "~/.junie/mcp/mcp.json",
+            "mcpServers",
+            ".junie/mcp/mcp.json",
         );
         let d = descriptor(&entry, "/home/op", Platform::Linux);
         let outcome = crate::writers::harness::write(

@@ -96,7 +96,8 @@ fn entry_value(server: &ServerSpec, skipped: &mut Vec<Skipped>) -> Option<serde_
             if server.command.trim().is_empty() {
                 skipped.push(Skipped {
                     what: format!("MCP server {:?} for amp", server.name),
-                    reason: "amp's stdio arm requires `command`; the registration was not written".to_string(),
+                    reason: "amp's stdio arm requires `command`; the registration was not written"
+                        .to_string(),
                 });
                 return None;
             }
@@ -117,7 +118,8 @@ fn entry_value(server: &ServerSpec, skipped: &mut Vec<Skipped>) -> Option<serde_
             let Some(url) = server.url.as_ref().filter(|u| !u.trim().is_empty()) else {
                 skipped.push(Skipped {
                     what: format!("MCP server {:?} for amp", server.name),
-                    reason: "amp's remote arm requires `url`; the registration was not written".to_string(),
+                    reason: "amp's remote arm requires `url`; the registration was not written"
+                        .to_string(),
                 });
                 return None;
             };
@@ -126,7 +128,10 @@ fn entry_value(server: &ServerSpec, skipped: &mut Vec<Skipped>) -> Option<serde_
                 value.insert("headers".to_string(), serde_json::json!(server.headers));
             }
             // amp's own transport vocabulary: http | sse | http-first.
-            value.insert("transport".to_string(), serde_json::json!(server.transport.wire()));
+            value.insert(
+                "transport".to_string(),
+                serde_json::json!(server.transport.wire()),
+            );
         }
     }
     // `additionalProperties: false`: the fields amp does not name are
@@ -241,7 +246,7 @@ pub fn write(
                     code: RefusalCode::UnresolvablePath,
                     reason: format!("{path} could not be read, so it will not be replaced: {err}"),
                 },
-            )])
+            )]);
         }
     };
 
@@ -255,7 +260,7 @@ pub fn write(
                         code: RefusalCode::UnsupportedFormat,
                         reason: format!("{path}: the existing file does not parse: {err}"),
                     },
-                )])
+                )]);
             }
         };
         // A bare nested `amp` member is the shape this module wrote before
@@ -292,7 +297,7 @@ pub fn write(
                              overwritten (the antigravity guard pattern, cw:2035-2080)"
                         ),
                     },
-                )])
+                )]);
             }
         }
     }
@@ -305,9 +310,8 @@ pub fn write(
     //    byte-for-byte.
     let mut pairs: Vec<(String, String)> = Vec::with_capacity(entries.len());
     for (name, value) in &entries {
-        let rendered = serde_json::to_string(value).map_err(|e| {
-            format!("amp's registration for {name:?} could not be serialized: {e}")
-        })?;
+        let rendered = serde_json::to_string(value)
+            .map_err(|e| format!("amp's registration for {name:?} could not be serialized: {e}"))?;
         pairs.push((name.clone(), rendered));
     }
     let fresh = if pairs.is_empty() {
@@ -339,7 +343,13 @@ pub fn write(
             &[Attr::string("path", path.clone())],
         );
     }
-    Ok(vec![harness::write_patches(&d, &[patch], &skipped, scope, logger)?])
+    Ok(vec![harness::write_patches(
+        &d,
+        &[patch],
+        &skipped,
+        scope,
+        logger,
+    )?])
 }
 
 #[cfg(test)]
@@ -353,8 +363,7 @@ mod tests {
         // matches only `amp.`-prefixed keys (beh:amp:48), so a nested `amp`
         // object would be rejected by the client.
         assert!(bytes.contains("\"amp.mcpServers\""), "{bytes}");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&strip_comments(bytes)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&strip_comments(bytes)).unwrap();
         assert!(parsed.get("amp").is_none(), "no nested amp object: {bytes}");
         assert_eq!(
             parsed["amp.mcpServers"]["omega"]["command"],
@@ -390,7 +399,11 @@ mod tests {
         )
         .unwrap();
         let entry = testutil::entry(
-            SLUG, "jsonc", &path.to_string_lossy(), "mcpServers", ".amp/settings.json",
+            SLUG,
+            "jsonc",
+            &path.to_string_lossy(),
+            "mcpServers",
+            ".amp/settings.json",
         );
         let outcome = write(
             &entry,
@@ -401,20 +414,34 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(outcome[0].status, crate::writers::WriteStatus::Updated, "{}", outcome[0].summary());
+        assert_eq!(
+            outcome[0].status,
+            crate::writers::WriteStatus::Updated,
+            "{}",
+            outcome[0].summary()
+        );
         let written = fs::read_to_string(&path).unwrap();
         // Every byte outside the member survives, including the comment and
         // the user-or-managed-only `amp.*` siblings, which are top-level
         // dotted keys in the schema's own shape.
-        assert!(written.contains("// the operator's own comment"), "{written}");
+        assert!(
+            written.contains("// the operator's own comment"),
+            "{written}"
+        );
         assert!(written.contains("\"theme\": \"dark\""), "{written}");
-        assert!(written.contains("\"amp.url\": \"https://amp.example.test\""), "{written}");
+        assert!(
+            written.contains("\"amp.url\": \"https://amp.example.test\""),
+            "{written}"
+        );
         assert!(written.contains("\"amp.mcpPermissions\": []"), "{written}");
         let parsed: serde_json::Value = serde_json::from_str(&strip_comments(&written)).unwrap();
         // The operator's own server survives by value.
         assert_eq!(parsed["amp.mcpServers"]["theirs"]["command"], "keep-me");
         assert_eq!(parsed["amp.mcpServers"]["theirs"]["env"]["MINE"], "1");
-        assert_eq!(parsed["amp.mcpServers"]["omega"]["command"], "/usr/bin/omega-auto-services");
+        assert_eq!(
+            parsed["amp.mcpServers"]["omega"]["command"],
+            "/usr/bin/omega-auto-services"
+        );
 
         // Already-present: the compact member is byte-stable, so the second
         // write changes nothing.
@@ -427,7 +454,12 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(again[0].status, crate::writers::WriteStatus::Unchanged, "{}", again[0].summary());
+        assert_eq!(
+            again[0].status,
+            crate::writers::WriteStatus::Unchanged,
+            "{}",
+            again[0].summary()
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), written);
     }
 
@@ -438,7 +470,11 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let path = home.join("settings.json");
         let entry = testutil::entry(
-            SLUG, "jsonc", &path.to_string_lossy(), "mcpServers", ".amp/settings.json",
+            SLUG,
+            "jsonc",
+            &path.to_string_lossy(),
+            "mcpServers",
+            ".amp/settings.json",
         );
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
         let mut want = testutil::desired("/usr/bin/omega-auto-services");
@@ -447,10 +483,19 @@ mod tests {
         want.servers[0]
             .disabled_tools
             .push("dangerous_tool".to_string());
-        let outcomes = write(&entry, home.to_str().unwrap(), Platform::Linux, &Scope::User, &want, &quiet()).unwrap();
+        let outcomes = write(
+            &entry,
+            home.to_str().unwrap(),
+            Platform::Linux,
+            &Scope::User,
+            &want,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Created);
         assert_eq!(outcomes[0].skipped.len(), 3, "{:?}", outcomes[0].skipped);
-        let parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let omega = &parsed["amp.mcpServers"]["omega"];
         assert!(omega.get("disabled").is_none(), "{omega}");
         assert!(omega.get("timeout").is_none(), "{omega}");
@@ -466,7 +511,11 @@ mod tests {
         let path = home.join("settings.json");
         fs::write(&path, "{\n  \"amp.mcpServers\": \"not-an-object\"\n}\n").unwrap();
         let entry = testutil::entry(
-            SLUG, "jsonc", &path.to_string_lossy(), "mcpServers", ".amp/settings.json",
+            SLUG,
+            "jsonc",
+            &path.to_string_lossy(),
+            "mcpServers",
+            ".amp/settings.json",
         );
         let outcome = write(
             &entry,
@@ -479,7 +528,11 @@ mod tests {
         .unwrap();
         assert_eq!(outcome[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcome[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("not an object"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("not an object"),
+            "{}",
+            refusal.reason
+        );
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "{\n  \"amp.mcpServers\": \"not-an-object\"\n}\n",
@@ -502,10 +555,15 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let path = home.join("settings.json");
-        let nested = "{\n  \"amp\": { \"mcpServers\": { \"theirs\": { \"command\": \"keep-me\" } } }\n}\n";
+        let nested =
+            "{\n  \"amp\": { \"mcpServers\": { \"theirs\": { \"command\": \"keep-me\" } } }\n}\n";
         fs::write(&path, nested).unwrap();
         let entry = testutil::entry(
-            SLUG, "jsonc", &path.to_string_lossy(), "mcpServers", ".amp/settings.json",
+            SLUG,
+            "jsonc",
+            &path.to_string_lossy(),
+            "mcpServers",
+            ".amp/settings.json",
         );
         let outcome = write(
             &entry,
@@ -518,7 +576,11 @@ mod tests {
         .unwrap();
         assert_eq!(outcome[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcome[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("`amp` member"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("`amp` member"),
+            "{}",
+            refusal.reason
+        );
         assert!(refusal.reason.contains("flatten"), "{}", refusal.reason);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),

@@ -85,13 +85,9 @@ pub fn discover_providers(
             // family. The operator who exported a key for a family the
             // research deferred still hears which one and why.
             let exported = (1..=max_accounts).any(|n| {
-                !lookup(&format!(
-                    "{}_AGENT_{}",
-                    family.prefix.to_uppercase(),
-                    n
-                ))
-                .trim()
-                .is_empty()
+                !lookup(&format!("{}_AGENT_{}", family.prefix.to_uppercase(), n))
+                    .trim()
+                    .is_empty()
             });
             if exported {
                 warnings.push(format!(

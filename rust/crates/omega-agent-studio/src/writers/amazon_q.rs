@@ -114,7 +114,11 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let path = home.join("mcp.json");
         let entry = crate::writers::harness::testutil::entry(
-            SLUG, "json", &path.to_string_lossy(), "mcpServers", ".amazonq/mcp.json",
+            SLUG,
+            "json",
+            &path.to_string_lossy(),
+            "mcpServers",
+            ".amazonq/mcp.json",
         );
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
         let mut want = crate::writers::harness::testutil::desired("/usr/bin/omega");
@@ -132,7 +136,8 @@ mod tests {
         assert_eq!(outcome.status, crate::writers::WriteStatus::Created);
         assert_eq!(outcome.skipped.len(), 1, "{:?}", outcome.skipped);
         assert!(outcome.skipped[0].reason.contains("milliseconds"));
-        let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(
             parsed["mcpServers"]["omega"].get("timeout").is_none(),
             "a seconds value must not land in a millisecond field: {parsed}"

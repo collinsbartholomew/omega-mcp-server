@@ -215,7 +215,11 @@ mod tests {
         )
         .unwrap();
         let entry = testutil::entry(
-            SLUG, "toml", &path.to_string_lossy(), "mcp_servers", ".codex/config.toml",
+            SLUG,
+            "toml",
+            &path.to_string_lossy(),
+            "mcp_servers",
+            ".codex/config.toml",
         );
         let d = descriptor_relocated(&entry, home.to_str().unwrap(), Platform::Linux, None);
         let want = testutil::desired("/usr/bin/omega-auto-services");
@@ -228,8 +232,14 @@ mod tests {
         // ...every other table, key and the operator's ordering survive.
         assert!(!written.contains("outdated"), "{written}");
         assert!(written.contains("model = \"gpt-6\""), "{written}");
-        assert!(written.contains("[model_providers.myprovider]"), "{written}");
-        assert!(written.contains("base_url = \"https://example.test/v1\""), "{written}");
+        assert!(
+            written.contains("[model_providers.myprovider]"),
+            "{written}"
+        );
+        assert!(
+            written.contains("base_url = \"https://example.test/v1\""),
+            "{written}"
+        );
         assert!(written.contains("[mcp_servers.theirs]"), "{written}");
         assert!(written.contains("[tui]"), "{written}");
         assert!(written.contains("notifications = true"), "{written}");
@@ -239,7 +249,11 @@ mod tests {
     fn codex_home_relocates_the_whole_directory() {
         let dir = tempfile::tempdir().unwrap();
         let entry = testutil::entry(
-            SLUG, "toml", "~/.codex/config.toml", "mcp_servers", ".codex/config.toml",
+            SLUG,
+            "toml",
+            "~/.codex/config.toml",
+            "mcp_servers",
+            ".codex/config.toml",
         );
         let d = descriptor_relocated(
             &entry,
@@ -249,7 +263,10 @@ mod tests {
         );
         assert_eq!(
             d.path,
-            format!("{}/config.toml", dir.path().to_string_lossy().trim_end_matches('/'))
+            format!(
+                "{}/config.toml",
+                dir.path().to_string_lossy().trim_end_matches('/')
+            )
         );
     }
 
@@ -259,9 +276,7 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let path = home.join("config.toml");
-        let entry = testutil::entry(
-            SLUG, "toml", &path.to_string_lossy(), "mcp_servers", "",
-        );
+        let entry = testutil::entry(SLUG, "toml", &path.to_string_lossy(), "mcp_servers", "");
         let mut want = testutil::desired("/usr/bin/omega");
         want.servers[0].extra.push((
             "bearer_token".to_string(),
@@ -279,7 +294,11 @@ mod tests {
         .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("bearer_token"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("bearer_token"),
+            "{}",
+            refusal.reason
+        );
         assert!(!path.exists(), "the refused write landed on disk");
     }
 
@@ -287,7 +306,11 @@ mod tests {
     fn a_provider_key_at_project_scope_is_refused_by_the_denylist() {
         let dir = tempfile::tempdir().unwrap();
         let entry = testutil::entry(
-            SLUG, "toml", "~/.codex/config.toml", "mcp_servers", ".codex/config.toml",
+            SLUG,
+            "toml",
+            "~/.codex/config.toml",
+            "mcp_servers",
+            ".codex/config.toml",
         );
         let d = descriptor_relocated(&entry, "/home/op", Platform::Linux, None);
         let want = Desired {

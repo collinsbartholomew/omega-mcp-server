@@ -2601,6 +2601,11 @@ pub fn run_media_fix_on_db(
         }
     }
     if cfg.sanitize_controls {
+        // The control-byte sweep shares the sweep's deadline; an abort that
+        // fired during the media pass must not start a second long pass.
+        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+            return Ok(fixed);
+        }
         fixed += sanitize_session_controls(store, cfg.control_rows_per_sweep(), logger, db_path);
     }
     Ok(fixed)

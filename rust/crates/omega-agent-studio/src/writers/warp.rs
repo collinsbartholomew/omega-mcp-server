@@ -137,7 +137,10 @@ mod tests {
         assert_eq!(outcomes[1].status, crate::writers::WriteStatus::Created);
         check(&fs::read_to_string(&outcomes[0].path).unwrap());
         check(&fs::read_to_string(&outcomes[1].path).unwrap());
-        assert_ne!(outcomes[0].path, outcomes[1].path, "the trees are independent");
+        assert_ne!(
+            outcomes[0].path, outcomes[1].path,
+            "the trees are independent"
+        );
         assert!(
             outcomes[1].path.ends_with(".warp_cli/.mcp.json"),
             "{}",
@@ -176,7 +179,10 @@ mod tests {
         let written = fs::read_to_string(&outcomes[0].path).unwrap();
         check(&written);
         assert!(written.contains("\"theme\": \"dark\""), "{written}");
-        assert!(written.contains("\"theirs\": { \"command\": \"keep-me\" }"), "{written}");
+        assert!(
+            written.contains("\"theirs\": { \"command\": \"keep-me\" }"),
+            "{written}"
+        );
         assert_eq!(
             fs::read_to_string(format!("{}.bak", outcomes[0].path)).unwrap(),
             format!(

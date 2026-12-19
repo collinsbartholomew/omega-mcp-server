@@ -152,11 +152,7 @@ pub fn target_for(home: &str, file_name: &str) -> Target {
 /// This client's descriptor, resolved from its inventory entry and retargeted
 /// onto the JSON channel.
 #[must_use]
-pub fn descriptor_for(
-    inventory: &[SoftwareTarget],
-    home: &str,
-    platform: Platform,
-) -> Descriptor {
+pub fn descriptor_for(inventory: &[SoftwareTarget], home: &str, platform: Platform) -> Descriptor {
     descriptor_named(inventory, home, platform, DEFAULT_FILE_NAME)
 }
 
@@ -194,7 +190,14 @@ pub fn install(
     settings_path: Option<&str>,
     logger: &Logger,
 ) -> Result<WriteOutcome, String> {
-    install_named(inventory, home, platform, DEFAULT_FILE_NAME, settings_path, logger)
+    install_named(
+        inventory,
+        home,
+        platform,
+        DEFAULT_FILE_NAME,
+        settings_path,
+        logger,
+    )
 }
 
 /// Installs the `omega` entry into a named per-server file.
@@ -288,11 +291,11 @@ pub fn install_bare(
         descriptor.path.clone()
     };
     logger.warn(
-    "continue bare single-server file refused: the loader cannot register it",
-    &[
-        omega_logging::Attr::string("path", path.clone()),
-        omega_logging::Attr::string("shape", Channel::BareSingleServerFile.as_str()),
-    ],
+        "continue bare single-server file refused: the loader cannot register it",
+        &[
+            omega_logging::Attr::string("path", path.clone()),
+            omega_logging::Attr::string("shape", Channel::BareSingleServerFile.as_str()),
+        ],
     );
     Ok(WriteOutcome {
         slug: descriptor.slug.clone(),
@@ -377,9 +380,17 @@ mod tests {
         let target = target_for(&home, DEFAULT_FILE_NAME);
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Created, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Created,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(outcome.slice_status(), "created");
-        assert!(std::path::Path::new(&target.dir).is_dir(), "the directory was made");
+        assert!(
+            std::path::Path::new(&target.dir).is_dir(),
+            "the directory was made"
+        );
 
         let written = std::fs::read_to_string(&target.path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
@@ -395,17 +406,31 @@ mod tests {
         let home = dir.path().to_string_lossy().to_string();
         let target = target_for(&home, "omega.json");
 
-        let outcome =
-            install_named(&[entry()], &home, Platform::Linux, "omega.json", None, &quiet())
-                .unwrap();
+        let outcome = install_named(
+            &[entry()],
+            &home,
+            Platform::Linux,
+            "omega.json",
+            None,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(outcome.slice_status(), "created");
-        assert_eq!(target.path, format!("{home}/.continue/mcpServers/omega.json"));
+        assert_eq!(
+            target.path,
+            format!("{home}/.continue/mcpServers/omega.json")
+        );
 
         let written = std::fs::read_to_string(&target.path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
         // The name comes from the map key, which is what the loader reads.
         assert!(parsed["mcpServers"].get("omega").is_some(), "{written}");
-        assert_eq!(parsed["mcpServers"].as_object().map_or(0, serde_json::Map::len), 1);
+        assert_eq!(
+            parsed["mcpServers"]
+                .as_object()
+                .map_or(0, serde_json::Map::len),
+            1
+        );
     }
 
     #[test]
@@ -414,7 +439,12 @@ mod tests {
         let home = dir.path().to_string_lossy().to_string();
 
         let outcome = install_bare(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         let refusal = outcome.refused.expect("a refusal names why");
         assert_eq!(refusal.code, RefusalCode::NotFileInstallable);
         assert!(
@@ -422,7 +452,11 @@ mod tests {
             "{}",
             refusal.reason
         );
-        assert!(refusal.reason.contains("loadJsonMcpConfigs.ts"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("loadJsonMcpConfigs.ts"),
+            "{}",
+            refusal.reason
+        );
         // And nothing was written: a write that registers nothing is the defect.
         assert!(!std::path::Path::new(&format!("{home}/.continue")).exists());
         assert!(!Channel::BareSingleServerFile.registers());
@@ -439,21 +473,29 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Updated, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
 
         let written = std::fs::read_to_string(&path).unwrap();
         // The comment survives, because the loader parses with comment-json.
         assert!(written.contains("// the operator's own note"), "{written}");
-        let parsed: serde_json::Value = serde_json::from_str(
-            written.replace("// the operator's own note", "").as_str(),
-        )
-        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(written.replace("// the operator's own note", "").as_str())
+                .unwrap();
         assert_eq!(parsed["models"][0]["title"], "mine");
         assert_eq!(parsed["tabAutocompleteModel"]["title"], "ac");
         assert_eq!(parsed["mcpServers"]["theirs"]["command"], "keep-me");
         assert_eq!(parsed["mcpServers"]["omega"]["args"][0], "bridge");
         assert!(outcome.preserved.contains(&"models".to_string()));
-        assert!(outcome.preserved.contains(&"tabAutocompleteModel".to_string()));
+        assert!(
+            outcome
+                .preserved
+                .contains(&"tabAutocompleteModel".to_string())
+        );
     }
 
     #[test]
@@ -466,7 +508,12 @@ mod tests {
         std::fs::write(&path, broken).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         let refusal = outcome.refused.expect("a refusal names why");
         assert!(refusal.reason.contains(&path), "{}", refusal.reason);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
@@ -506,7 +553,12 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(untrusted.status, WriteStatus::Refused, "{}", untrusted.summary());
+        assert_eq!(
+            untrusted.status,
+            WriteStatus::Refused,
+            "{}",
+            untrusted.summary()
+        );
         assert_eq!(
             untrusted.refused.map(|r| r.code),
             Some(RefusalCode::UntrustedProject)
@@ -522,7 +574,12 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(trusted.status, WriteStatus::Created, "{}", trusted.summary());
+        assert_eq!(
+            trusted.status,
+            WriteStatus::Created,
+            "{}",
+            trusted.summary()
+        );
         assert!(root.join(".continue/mcpServers/mcp.json").exists());
         assert!(!std::path::Path::new(&format!("{home}/.continue")).exists());
     }
@@ -535,7 +592,10 @@ mod tests {
         assert!(d.path.is_empty());
         let outcome = install_descriptor(&d, None, &quiet()).unwrap();
         assert_eq!(outcome.slice_status(), "refused");
-        assert_eq!(outcome.refused.map(|r| r.code), Some(RefusalCode::NotInInventory));
+        assert_eq!(
+            outcome.refused.map(|r| r.code),
+            Some(RefusalCode::NotInInventory)
+        );
         assert!(!std::path::Path::new(&format!("{home}/.continue")).exists());
     }
 
@@ -549,7 +609,10 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            original
+        );
     }
 
     #[test]

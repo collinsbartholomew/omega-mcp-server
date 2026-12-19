@@ -81,11 +81,7 @@ pub const QUARANTINE_STEM: &str = ".claude.json.corrupted";
 /// refuses with an empty path: no researched path means no write, not a guess
 /// (`WRITABLE-SURFACE.md` §"What the writers take from this", item 1).
 #[must_use]
-pub fn descriptor_for(
-    inventory: &[SoftwareTarget],
-    home: &str,
-    platform: Platform,
-) -> Descriptor {
+pub fn descriptor_for(inventory: &[SoftwareTarget], home: &str, platform: Platform) -> Descriptor {
     let mut descriptor = Descriptor::lookup(inventory, SLUG, home, platform);
     retarget_to_state_file(&mut descriptor, home);
     descriptor
@@ -289,19 +285,29 @@ mod tests {
         let path = format!("{home}/.claude.json");
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Created, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Created,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(outcome.slice_status(), "created");
 
         let written = std::fs::read_to_string(&path).unwrap();
         // The whole point: no `//`, no trailing comma, and it parses.
-        assert!(!written.contains("//"), "a comment in strict JSON: {written}");
+        assert!(
+            !written.contains("//"),
+            "a comment in strict JSON: {written}"
+        );
         let parsed: serde_json::Value =
             serde_json::from_str(&written).expect("must parse as strict JSON");
         assert_eq!(parsed["mcpServers"]["omega"]["args"][0], "bridge");
         assert_eq!(parsed["mcpServers"]["omega"]["args"][1], "mcp");
-        assert!(parsed["mcpServers"]["omega"]["command"]
-            .as_str()
-            .is_some_and(|c| !c.is_empty()));
+        assert!(
+            parsed["mcpServers"]["omega"]["command"]
+                .as_str()
+                .is_some_and(|c| !c.is_empty())
+        );
     }
 
     #[test]
@@ -313,12 +319,19 @@ mod tests {
         std::fs::write(&path, broken).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(outcome.slice_status(), "refused");
         let refusal = outcome.refused.expect("a refusal names why");
         assert!(refusal.reason.contains(&path), "{}", refusal.reason);
         assert!(
-            refusal.reason.contains("~/.claude/backups/.claude.json.corrupted.<timestamp>"),
+            refusal
+                .reason
+                .contains("~/.claude/backups/.claude.json.corrupted.<timestamp>"),
             "the refusal names where the client quarantines: {}",
             refusal.reason
         );
@@ -342,7 +355,12 @@ mod tests {
         std::fs::write(&path, broken).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Refused, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Refused,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 
@@ -355,7 +373,12 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let outcome = install(&[entry()], &home, Platform::Linux, None, &quiet()).unwrap();
-        assert_eq!(outcome.status, WriteStatus::Updated, "{}", outcome.summary());
+        assert_eq!(
+            outcome.status,
+            WriteStatus::Updated,
+            "{}",
+            outcome.summary()
+        );
         assert_eq!(outcome.slice_status(), "merged");
 
         let written = std::fs::read_to_string(&path).unwrap();
@@ -403,7 +426,10 @@ mod tests {
         let home = dir.path().to_string_lossy().to_string();
 
         let d = Descriptor::lookup(&[entry()], "brand-new-editor", &home, Platform::Linux);
-        assert!(d.path.is_empty(), "a refusal must not carry a path to guess at");
+        assert!(
+            d.path.is_empty(),
+            "a refusal must not carry a path to guess at"
+        );
         let outcome = install_descriptor(&d, None, &quiet()).unwrap();
         assert_eq!(outcome.slice_status(), "refused");
         assert_eq!(

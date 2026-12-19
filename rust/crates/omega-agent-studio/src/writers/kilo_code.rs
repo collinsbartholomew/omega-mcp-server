@@ -217,7 +217,9 @@ pub fn write(
     skipped.extend(rendered_sections.skipped);
 
     // `write_patches` carries `skipped` into every outcome it returns.
-    Ok(vec![harness::write_patches(&d, &patches, &skipped, scope, logger)?])
+    Ok(vec![harness::write_patches(
+        &d, &patches, &skipped, scope, logger,
+    )?])
 }
 
 #[cfg(test)]
@@ -298,7 +300,10 @@ mod tests {
         // With kilo.jsonc present too, the first candidate wins.
         fs::write(cfg.join("kilo.jsonc"), "{}\n").unwrap();
         let d2 = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
-        assert_eq!(d2.path, cfg.join("kilo.jsonc").to_string_lossy().to_string());
+        assert_eq!(
+            d2.path,
+            cfg.join("kilo.jsonc").to_string_lossy().to_string()
+        );
     }
 
     #[test]
@@ -316,9 +321,7 @@ mod tests {
             "{\n  // the operator's own comment\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"provider\": {\n    \"mine\": { \"name\": \"Mine\" }\n  }\n}\n",
         )
         .unwrap();
-        let entry = testutil::entry(
-            SLUG, "jsonc", &path.to_string_lossy(), "mcp", "kilo.jsonc",
-        );
+        let entry = testutil::entry(SLUG, "jsonc", &path.to_string_lossy(), "mcp", "kilo.jsonc");
         let outcomes = write(
             &entry,
             home.to_str().unwrap(),
@@ -332,9 +335,15 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         // The JSONC comment, the auto-injected $schema and the operator's
         // provider block all survive; the tool's entry lands beside them.
-        assert!(written.contains("// the operator's own comment"), "{written}");
+        assert!(
+            written.contains("// the operator's own comment"),
+            "{written}"
+        );
         assert!(written.contains("$schema"), "{written}");
-        assert!(written.contains("\"mine\": { \"name\": \"Mine\" }"), "{written}");
+        assert!(
+            written.contains("\"mine\": { \"name\": \"Mine\" }"),
+            "{written}"
+        );
         check_at(&written, OWN_COMMAND);
 
         // Already-present WITH the client-inserted $schema in place: the
@@ -348,7 +357,12 @@ mod tests {
             &quiet(),
         )
         .unwrap();
-        assert_eq!(again[0].status, crate::writers::WriteStatus::Unchanged, "{}", again[0].summary());
+        assert_eq!(
+            again[0].status,
+            crate::writers::WriteStatus::Unchanged,
+            "{}",
+            again[0].summary()
+        );
     }
 
     #[test]
@@ -357,16 +371,33 @@ mod tests {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).unwrap();
         let entry = testutil::entry(
-            SLUG, "jsonc", &home.join("kilo.jsonc").to_string_lossy(), "mcp", "kilo.jsonc",
+            SLUG,
+            "jsonc",
+            &home.join("kilo.jsonc").to_string_lossy(),
+            "mcp",
+            "kilo.jsonc",
         );
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
         let mut want = testutil::desired("/usr/bin/omega");
         want.servers[0].transport = Transport::Sse;
         want.servers[0].url = Some("https://example.test/sse".to_string());
-        let outcomes = write(&entry, home.to_str().unwrap(), Platform::Linux, &Scope::User, &want, &quiet()).unwrap();
+        let outcomes = write(
+            &entry,
+            home.to_str().unwrap(),
+            Platform::Linux,
+            &Scope::User,
+            &want,
+            &quiet(),
+        )
+        .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         assert!(
-            outcomes[0].refused.as_ref().expect("a refusal names why").reason.contains("SSE"),
+            outcomes[0]
+                .refused
+                .as_ref()
+                .expect("a refusal names why")
+                .reason
+                .contains("SSE"),
             "{:?}",
             outcomes[0].refused
         );

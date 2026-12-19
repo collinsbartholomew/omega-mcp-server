@@ -123,6 +123,25 @@ pub trait DaemonService: Send + Sync + 'static {
     ///
     /// Go: `service.now()` (injectable so tests can pin the cycle timer).
     fn now(&self) -> Instant;
+    /// Aborts in-flight upstream work when the daemon is stopping, so a
+    /// SIGTERM does not wait out a provider timeout. Go's context passed into
+    /// every service method cancels the HTTP client the same way. The default
+    /// is a no-op for fakes.
+    fn abort(&self) {}
+    /// Builds a replacement service for reloaded settings. Returning
+    /// `Ok(None)` keeps the current service (the test fakes' behaviour);
+    /// production [`crate::service::Service`] returns a fresh one so a reload
+    /// actually reaches probing, mirroring Go's `NewService` swap.
+    fn rebuild(
+        &self,
+        _cfg: &Config,
+        _logger: &Logger,
+    ) -> Result<Option<Arc<dyn DaemonService>>, String> {
+        Ok(None)
+    }
+    /// Lets a test see which concrete service came back from a rebuild.
+    /// Every implementor returns `self`.
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 /// Where the client configs are written.
@@ -248,6 +267,36 @@ pub trait BridgeRuntime: Send + Sync + 'static {
     /// after every start because the reload watcher's first poll always reports a
     /// change.
     fn restart(&self);
+    /// Builds a fresh runtime from the reloaded configuration.
+    ///
+    /// The production runtime returns one built from `cfg`, because the
+    /// runtime the daemon started with has been stopped by this point and
+    /// cannot be reused; a runtime that cannot rebuild (the test fakes)
+    /// returns `None` and the daemon falls back to reusing it.
+    fn rebuild(&self, _cfg: &Config) -> Option<Arc<dyn BridgeRuntime>> {
+        None
+    }
+}
+
+/// How long a stop path waits for one worker thread before detaching it, so a
+/// stop stays inside systemd's eight-second SIGTERM window even if a thread is
+/// stuck in an OS call cancellation cannot reach. The process exits when the
+/// main thread returns, so a detached worker cannot outlive the process.
+pub(crate) const JOIN_BUDGET: Duration = Duration::from_secs(2);
+
+/// Joins `handle` while it finishes inside `budget`, otherwise detaches it.
+/// Returns whether the thread finished and was joined.
+pub(crate) fn join_with_budget(handle: JoinHandle<()>, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            drop(handle);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+    true
 }
 
 /// The bridge behind a `run` command.
@@ -265,12 +314,16 @@ pub struct StartedBridge {
     /// probing and stopped discovering providers while its bridge kept
     /// serving the stale catalog.
     runtime: Option<Arc<dyn BridgeRuntime>>,
+    /// The catalog fetch thread, kept so `stop` can join it instead of
+    /// detaching it to keep fetching after the bridge is gone. It is stopped
+    /// by the runtime's own stop aborting the server's upstream pool.
+    fetch: Option<JoinHandle<()>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl StartedBridge {
-    /// Stops the bridge and waits for its thread, the way Go's cancel function
-    /// followed by a goroutine exit does.
+    /// Stops the bridge and waits (bounded) for its threads, the way Go's
+    /// cancel function followed by a goroutine exit does.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         // The flag stops the thread only before it serves; once inside the
@@ -280,8 +333,11 @@ impl StartedBridge {
         if let Some(runtime) = &self.runtime {
             runtime.stop();
         }
+        if let Some(fetch) = self.fetch.take() {
+            join_with_budget(fetch, Duration::from_secs(1));
+        }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            join_with_budget(handle, JOIN_BUDGET);
         }
     }
 }
@@ -300,6 +356,7 @@ pub fn start_bridge(
         return StartedBridge {
             running: Arc::new(AtomicBool::new(true)),
             runtime: None,
+            fetch: None,
             handle: None,
         };
     }
@@ -311,107 +368,199 @@ pub fn start_bridge(
         return StartedBridge {
             running: Arc::new(AtomicBool::new(true)),
             runtime: None,
+            fetch: None,
             handle: None,
         };
     };
     let running = Arc::new(AtomicBool::new(true));
-    let flag = Arc::clone(&running);
     let runtime = Arc::clone(&runtime);
     // The guard keeps a handle on the runtime so `stop` can reach the serve
     // loop; the clone above belongs to the thread.
     let guard_runtime = Arc::clone(&runtime);
     let cfg = cfg.clone();
     let logger = Arc::clone(logger);
+
+    // The listener binds FIRST and the catalog is fetched alongside it,
+    // not before it.
+    //
+    // The old order built the catalog and then bound. That read as
+    // tidiness — a client asking immediately gets a populated catalog
+    // rather than an empty one — and it cost far more than it bought.
+    // The fetch asks the provider for every account's model list, so it
+    // is slow, and on a config reload the sequence is: stop the old
+    // bridge (which closes the listener), start a new one (which does not
+    // bind until the fetch finishes). Anything that made the fetch fail
+    // or take minutes left the process running, systemd reporting a
+    // healthy unit, and every client on a refused connection.
+    //
+    // That is exactly what the operator saw, and it is what the thread
+    // ceiling turned into: the fetch spawns a thread per account, the
+    // unit carries TasksMax=64, and past the ceiling the OS refuses.
+    // Binding first means a client that asks during the fetch gets the
+    // catalog already on disk from the last cycle, which is a real answer
+    // rather than a closed port. Rule 36 asks for instant startup and
+    // rule 11 asks the bridge to answer rather than fail silently; this
+    // ordering is the one that does both.
+    let fetch = {
+        let fetch_flag = Arc::clone(&running);
+        let fetch_runtime = Arc::clone(&runtime);
+        let bind_logger = Arc::clone(&logger);
+        let bind_cfg = cfg.clone();
+        std::thread::Builder::new()
+            .name("omega-bridge-catalog".to_string())
+            .spawn(move || {
+                if !fetch_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Serve what the last cycle learned BEFORE asking anyone.
+                // The daemon writes its probe results to disk and exits; the
+                // next start reads them back.
+                fetch_runtime.seed_catalog_from_state();
+                match fetch_runtime.refresh_catalog() {
+                    Ok(()) => bind_logger.info(
+                        "bridge catalog refreshed",
+                        &[num("port", bind_cfg.bridge_port)],
+                    ),
+                    Err(error) => bind_logger.warn(
+                        "bridge catalog refresh failed; serving the catalog on disk",
+                        &[Attr::string("error", error)],
+                    ),
+                }
+            })
+            .ok()
+    };
+    let serve_flag = Arc::clone(&running);
+    let serve_cfg = cfg.clone();
+    let serve_logger = Arc::clone(&logger);
     let handle = std::thread::Builder::new()
         .name("omega-bridge".to_string())
         .spawn(move || {
-            // A runtime that was stopped cannot serve again, and this path reuses
-            // one: `surfaces.bridge.clone()` clones the `Arc`, so a config reload
-            // hands the SAME server to a new thread.
-            //
-            // The reload arm calls `old.stop()` first, which sets the flags that
-            // the accept loop reads. Without clearing them here the new thread
-            // bound the listener, found the loop's condition already false, dropped
-            // the listener and returned `Ok` — logging "bridge started" on its way
-            // out. The daemon then ran with no bridge for the rest of its life.
-            //
-            // That fired about 250 ms after every start, because the reload
-            // watcher's first poll always reports a change: its stamp starts empty.
+            // A runtime that was stopped cannot serve again when the reload
+            // path falls back to reusing one (`surfaces.bridge.clone()` clones
+            // the `Arc`). Clear the stop flags so a reused runtime serves
+            // instead of binding and returning immediately.
             runtime.restart();
-            // The listener binds FIRST and the catalog is fetched alongside it,
-            // not before it.
-            //
-            // The old order built the catalog and then bound. That read as
-            // tidiness — a client asking immediately gets a populated catalog
-            // rather than an empty one — and it cost far more than it bought.
-            // The fetch asks the provider for every account's model list, so it
-            // is slow, and on a config reload the sequence is: stop the old
-            // bridge (which closes the listener), start a new one (which does not
-            // bind until the fetch finishes). Anything that made the fetch fail
-            // or take minutes left the process running, systemd reporting a
-            // healthy unit, and every client on a refused connection.
-            //
-            // That is exactly what the operator saw, and it is what the thread
-            // ceiling turned into: the fetch spawns a thread per account, the
-            // unit carries TasksMax=64, and past the ceiling the OS refuses.
-            // Binding first means a client that asks during the fetch gets the
-            // catalog already on disk from the last cycle, which is a real answer
-            // rather than a closed port. Rule 36 asks for instant startup and
-            // rule 11 asks the bridge to answer rather than fail silently; this
-            // ordering is the one that does both.
-            let bind_logger = Arc::clone(&logger);
-            let bind_cfg = cfg.clone();
-            let refresh_runtime = Arc::clone(&runtime);
-            let fetch_flag = Arc::clone(&flag);
-            let fetch = std::thread::Builder::new()
-                .name("omega-bridge-catalog".to_string())
-                .spawn(move || {
-                    if !fetch_flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    // Serve what the last cycle learned BEFORE asking anyone.
-                    //
-                    // The daemon writes its probe results to disk and exits; the
-                    // next start reads them back. Without this step the bridge
-                    // bound with an empty catalog and a client asking for a model
-                    // it had been configured with was told `unknown model` until
-                    // the fetch landed — pointed at a bridge that did not know the
-                    // model, for as long as 32 accounts took to answer.
-                    refresh_runtime.seed_catalog_from_state();
-                    match refresh_runtime.refresh_catalog() {
-                        Ok(()) => bind_logger.info(
-                            "bridge catalog refreshed",
-                            &[num("port", bind_cfg.bridge_port)],
-                        ),
-                        Err(error) => bind_logger.warn(
-                            "bridge catalog refresh failed; serving the catalog on disk",
-                            &[Attr::string("error", error)],
-                        ),
-                    }
-                })
-                .ok();
-            logger.info(
+            serve_logger.info(
                 "bridge started",
                 &[
-                    Attr::string("bind", cfg.bridge_bind.clone()),
-                    num("port", cfg.bridge_port),
+                    Attr::string("bind", serve_cfg.bridge_bind.clone()),
+                    num("port", serve_cfg.bridge_port),
                 ],
             );
-            if !flag.load(Ordering::SeqCst) {
+            if !serve_flag.load(Ordering::SeqCst) {
                 return;
             }
             if let Err(error) = runtime.serve() {
-                logger.error("bridge stopped", &[Attr::string("error", error)]);
+                serve_logger.error("bridge stopped", &[Attr::string("error", error)]);
             }
-            // `stop` drops the flag, so a fetch still in flight is told to stop
-            // rather than being left fetching into a bridge that is going away.
-            drop(fetch);
         })
         .ok();
     StartedBridge {
         running,
         runtime: Some(guard_runtime),
+        fetch,
         handle,
+    }
+}
+
+/// Watches the daemon's shutdown flag and aborts the current service's
+/// in-flight upstream work the moment it is set. The main loop only observes
+/// shutdown between passes, and a pass can be blocked inside one HTTP call for
+/// the provider timeout; this thread closes that gap so SIGTERM completes
+/// inside the unit's stop window. It also follows a service replaced by a
+/// settings reload.
+struct ShutdownWatcher {
+    stop: Option<Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+    service: Arc<Mutex<Arc<dyn DaemonService>>>,
+}
+
+impl ShutdownWatcher {
+    fn spawn(service: Arc<dyn DaemonService>, shutdown: &'static AtomicBool) -> Self {
+        let current = Arc::new(Mutex::new(service));
+        let observer = Arc::clone(&current);
+        let (stop_tx, stop_rx) = channel::<()>();
+        let handle = std::thread::Builder::new()
+            .name("omega-shutdown-watch".to_string())
+            .spawn(move || {
+                loop {
+                    if shutdown.load(Ordering::SeqCst) {
+                        let service = observer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        service.abort();
+                        return;
+                    }
+                    match stop_rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            })
+            .ok();
+        ShutdownWatcher {
+            stop: Some(stop_tx),
+            handle,
+            service: current,
+        }
+    }
+
+    fn replace(&self, service: Arc<dyn DaemonService>) {
+        *self
+            .service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = service;
+    }
+
+    fn current(&self) -> Arc<dyn DaemonService> {
+        self.service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn finish(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            join_with_budget(handle, Duration::from_millis(500));
+        }
+    }
+}
+
+/// The threads and guards one daemon run owns, stopped on every return path
+/// (shutdown, reload-channel disconnect, or a panic) rather than only the
+/// happy path. Before this guard the daemon returned its bridge and media
+/// thread without stopping them: the bridge kept listening after the loop
+/// exited, and the detached media sweep could still write sessions after the
+/// stop request.
+struct DaemonResources {
+    bridge: Option<StartedBridge>,
+    media_thread: Option<JoinHandle<()>>,
+    watcher: ShutdownWatcher,
+    shutdown: &'static AtomicBool,
+}
+
+impl DaemonResources {
+    fn set_service(&self, service: Arc<dyn DaemonService>) {
+        self.watcher.replace(service);
+    }
+}
+
+impl Drop for DaemonResources {
+    fn drop(&mut self) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            self.watcher.current().abort();
+        }
+        if let Some(mut bridge) = self.bridge.take() {
+            bridge.stop();
+        }
+        if let Some(handle) = self.media_thread.take() {
+            join_with_budget(handle, Duration::from_secs(1));
+        }
+        self.watcher.finish();
     }
 }
 
@@ -434,20 +583,33 @@ pub fn start_bridge(
 /// The daemon deliberately does not hold the lock while idle so the periodic
 /// `once` sync can take it; each pass takes it for its own duration and
 /// releases it before the loop blocks again.
-fn daemon_pass(cfg: &Config, logger: &Logger, what: &str, body: &mut dyn FnMut()) {
-    let mut lock = match files::acquire_lock_wait(&cfg.lock_file, files::PASS_LOCK_WAIT) {
-        Ok(lock) => lock,
-        Err(error) => {
-            logger.warn(
-                "skipping pass: could not acquire the daemon lock",
-                &[
-                    Attr::string("pass", what),
-                    Attr::string("error", error.to_string()),
-                ],
-            );
-            return;
-        }
-    };
+fn daemon_pass(
+    cfg: &Config,
+    logger: &Logger,
+    what: &str,
+    shutdown: &AtomicBool,
+    body: &mut dyn FnMut(),
+) {
+    let mut lock =
+        match files::acquire_lock_wait_cancellable(&cfg.lock_file, files::PASS_LOCK_WAIT, shutdown)
+        {
+            Ok(lock) => lock,
+            Err(files::LockError::Cancelled) => return,
+            Err(error) => {
+                logger.warn(
+                    "skipping pass: could not acquire the daemon lock",
+                    &[
+                        Attr::string("pass", what),
+                        Attr::string("error", error.to_string()),
+                    ],
+                );
+                return;
+            }
+        };
+    if shutdown.load(Ordering::SeqCst) {
+        let _ = lock.unlock();
+        return;
+    }
     body();
     let _ = lock.unlock();
 }
@@ -467,8 +629,9 @@ fn run_media_fix_pass(
     logger: &Logger,
     service: &dyn DaemonService,
     sweep_slot: &Mutex<bool>,
+    shutdown: &AtomicBool,
 ) {
-    if !cfg.media_fix.enabled {
+    if !cfg.media_fix.enabled || shutdown.load(Ordering::SeqCst) {
         return;
     }
     {
@@ -481,19 +644,34 @@ fn run_media_fix_pass(
         }
         *slot = false;
     }
-    let sweep_lock = match files::acquire_lock_wait(&cfg.lock_file, files::PASS_LOCK_WAIT) {
-        Ok(lock) => lock,
-        Err(error) => {
-            logger.warn(
-                "skipping the session sweep: could not acquire the daemon lock",
-                &[Attr::string("error", error.to_string())],
-            );
-            *sweep_slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
-            return;
-        }
-    };
+    let sweep_lock =
+        match files::acquire_lock_wait_cancellable(&cfg.lock_file, files::PASS_LOCK_WAIT, shutdown)
+        {
+            Ok(lock) => lock,
+            Err(files::LockError::Cancelled) => {
+                *sweep_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                return;
+            }
+            Err(error) => {
+                logger.warn(
+                    "skipping the session sweep: could not acquire the daemon lock",
+                    &[Attr::string("error", error.to_string())],
+                );
+                *sweep_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                return;
+            }
+        };
+    if shutdown.load(Ordering::SeqCst) {
+        drop(sweep_lock);
+        *sweep_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        return;
+    }
     // Go: `sweepCtx, stopSweep := context.WithTimeout(ctx, cfg.MediaFix.Interval)`.
     let deadline = Instant::now() + cfg.media_fix.interval;
     let fixed = service.run_media_fix_before(&cfg.media_fix, deadline);
@@ -922,9 +1100,9 @@ pub fn main(args: &[String], surfaces: DaemonSurfaces) -> i32 {
         // in-process beside the cycle work; this is the surface for an operator
         // who wants the bridge alone, or to debug it without the daemon.
         //
-        // The catalog is built before the listener binds, exactly as the
-        // daemon does: local state reads only, so no provider traffic extends
-        // the window the port is unavailable.
+        // The catalog refresh is deliberately off the bind path: the bind
+        // happens in `serve`, local state is served while the fetch lands, and
+        // nothing waits on a provider to make the port available.
         if !cfg.bridge_enabled {
             logger.warn("bridge is disabled in settings; nothing to serve", &[]);
             return 1;
@@ -943,28 +1121,50 @@ pub fn main(args: &[String], surfaces: DaemonSurfaces) -> i32 {
             );
             return 1;
         };
-        match runtime.refresh_catalog() {
-            Ok(()) => logger.info(
-                "bridge started",
-                &[
-                    Attr::string("bind", cfg.bridge_bind.clone()),
-                    num("port", cfg.bridge_port),
-                ],
-            ),
-            // A catalog refresh that could not reach the provider leaves the
-            // persisted roster served: the bridge answers with the models it
-            // already knows rather than refusing to start.
-            Err(error) => {
-                logger.warn(
-                    "bridge catalog refresh failed; serving the persisted roster",
-                    &[Attr::string("error", error)],
-                );
-            }
-        }
         install_signal_handlers();
+        // SIGTERM/SIGINT set the flag; this watcher is what actually stops the
+        // accept loop, exactly the role `run` gives its bridge guard. Without
+        // it the standalone bridge would sit in `serve` forever.
+        {
+            let stop_runtime = Arc::clone(&runtime);
+            let _ = std::thread::Builder::new()
+                .name("omega-bridge-stop".to_string())
+                .spawn(move || {
+                    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    stop_runtime.stop();
+                });
+        }
+        let bind = format!("{}:{}", cfg.bridge_bind, cfg.bridge_port);
+        {
+            let refresh_runtime = Arc::clone(&runtime);
+            let refresh_logger = Arc::clone(&logger);
+            let _ = std::thread::Builder::new()
+                .name("omega-bridge-catalog".to_string())
+                .spawn(move || {
+                    // A catalog refresh that could not reach the provider leaves the
+                    // persisted roster served: the bridge answers with the models it
+                    // already knows rather than refusing to serve.
+                    match refresh_runtime.refresh_catalog() {
+                        Ok(()) => refresh_logger
+                            .info("bridge catalog refreshed", &[Attr::string("bind", bind)]),
+                        Err(error) => refresh_logger.warn(
+                            "bridge catalog refresh failed; serving the persisted roster",
+                            &[Attr::string("error", error)],
+                        ),
+                    }
+                });
+        }
+        logger.info(
+            "bridge started",
+            &[
+                Attr::string("bind", cfg.bridge_bind.clone()),
+                num("port", cfg.bridge_port),
+            ],
+        );
         // The bridge serves on this thread: a second one would only add a
-        // handoff, and the accept loop returns as soon as the listener closes
-        // on SIGTERM/SIGINT.
+        // handoff, and the accept loop returns as soon as it is stopped.
         if let Err(error) = runtime.serve() {
             logger.error("bridge stopped", &[Attr::string("error", error)]);
             return 1;
@@ -1018,7 +1218,7 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
     // Go: `ctx, stop := signal.NotifyContext(...)`. The static flag is what
     // the idle loop polls in place of Go's `ctx.Done()` case.
     install_signal_handlers();
-    let shutdown: &AtomicBool = &SHUTDOWN_REQUESTED;
+    let shutdown: &'static AtomicBool = &SHUTDOWN_REQUESTED;
 
     // AGENTS.md rule 36: the bridge binds before the cycle lock, so a restart
     // that lands while the periodic sync holds the lock is already serving
@@ -1044,9 +1244,20 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
     // sync and a restarting daemon queue behind it rather than being turned
     // away. Only a genuinely stuck holder outlives the wait, and ONCE_LOCK_WAIT
     // is the same five minutes Go's context allows.
-    let acquired = files::acquire_lock_wait(&cfg.lock_file, files::ONCE_LOCK_WAIT);
+    let acquired =
+        files::acquire_lock_wait_cancellable(&cfg.lock_file, files::ONCE_LOCK_WAIT, shutdown);
     let mut lock = match acquired {
         Ok(taken) => Some(taken),
+        Err(files::LockError::Cancelled) => {
+            logger.info("shutdown requested while waiting for the daemon lock", &[]);
+            if let Some(mut bridge) = bridge.take() {
+                bridge.stop();
+            }
+            if let Some(mut mcp) = mcp.take() {
+                mcp.stop();
+            }
+            return 0;
+        }
         Err(error) => {
             logger.error(
                 "acquire lock",
@@ -1055,9 +1266,31 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
                     Attr::string("error", error.to_string()),
                 ],
             );
+            // The bridge and MCP surface were started before the wait; an
+            // early return here used to leave both running behind a process
+            // that was about to exit.
+            if let Some(mut bridge) = bridge.take() {
+                bridge.stop();
+            }
+            if let Some(mut mcp) = mcp.take() {
+                mcp.stop();
+            }
             return 1;
         }
     };
+    if shutdown.load(Ordering::SeqCst) {
+        if let Some(lock) = lock.as_mut() {
+            let _ = lock.unlock();
+        }
+        drop(lock);
+        if let Some(mut bridge) = bridge.take() {
+            bridge.stop();
+        }
+        if let Some(mut mcp) = mcp.take() {
+            mcp.stop();
+        }
+        return 0;
+    }
 
     let writers = &surfaces.writers;
     if let Err(error) = writers.write_all(&cfg, &logger) {
@@ -1080,7 +1313,9 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
             logger.info("probing disabled; nothing to do", &[]);
             return 0;
         }
+        let mut watcher = ShutdownWatcher::spawn(surfaces.service.clone(), shutdown);
         let report = surfaces.service.run_cycle();
+        watcher.finish();
         if shutdown.load(Ordering::SeqCst) {
             logger.error("interrupted before completing the cycle", &[]);
             return 1;
@@ -1117,9 +1352,6 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
 
     log_startup(&cfg, &logger);
     let exit = run_daemon(&cfg, &logger, shutdown, surfaces, bridge.take());
-    if let Some(mut bridge) = bridge {
-        bridge.stop();
-    }
     if let Some(mut mcp) = mcp {
         mcp.stop();
     }
@@ -1150,12 +1382,12 @@ fn run_command(mode: &str, cfg: Config, logger: Arc<Logger>, surfaces: DaemonSur
 fn run_daemon(
     cfg: &Config,
     logger: &Arc<Logger>,
-    shutdown: &AtomicBool,
+    shutdown: &'static AtomicBool,
     surfaces: DaemonSurfaces,
-    mut bridge: Option<StartedBridge>,
+    bridge: Option<StartedBridge>,
 ) -> i32 {
     let mut current = cfg.clone();
-    let service = surfaces.service.clone();
+    let mut service: Arc<dyn DaemonService> = surfaces.service.clone();
     let writers = &surfaces.writers;
     let mut last_providers = current.provider_signature();
 
@@ -1195,18 +1427,35 @@ fn run_daemon(
     // The reload stamp lives with the watcher, not in a shared static: each
     // watcher sees its own first change, and no shared lock can be poisoned
     // underneath the loop.
-    let mut settings_stamp: Option<String> = None;
+    //
+    // Primed from the settings file the daemon loaded at startup. An unprimed
+    // stamp makes the first poll after the startup cycle look like a change:
+    // the startup cycle can take minutes, and when it finished the loop saw
+    // the same file as new, rebuilt the service and restarted the bridge in
+    // place. Only a real (mtime, size) change after launch triggers a reload.
+    let mut settings_stamp: Option<String> = if reload_watcher {
+        settings_file_stamp(&current.settings_path)
+    } else {
+        None
+    };
 
+    // Everything the loop owns that can outlive a single pass lives in one
+    // guard, so the return paths and a drop on unwind all stop the bridge,
+    // the detached media sweep and the abort watcher the same way.
+    let mut resources = DaemonResources {
+        bridge,
+        media_thread: None,
+        watcher: ShutdownWatcher::spawn(service.clone(), shutdown),
+        shutdown,
+    };
     let sweep_slot = Arc::new(Mutex::new(true));
-    let mut media_thread: Option<JoinHandle<()>> = None;
-
-    if current.media_fix.enabled {
+    if current.media_fix.enabled && !shutdown.load(Ordering::SeqCst) {
         // Go: `go runMediaFix(cfg, service)` once on startup, to catch any
         // existing problematic sessions.
-        let service = Arc::clone(&service);
+        let spawning = Arc::clone(&service);
         let cfg = current.clone();
         let slot = Arc::clone(&sweep_slot);
-        media_thread = spawn_media_fix(cfg, service, slot, logger);
+        resources.media_thread = spawn_media_fix(cfg, spawning, slot, logger, shutdown);
     }
 
     loop {
@@ -1253,34 +1502,65 @@ fn run_daemon(
                 // Go rebuilds the config inside the pass and swaps it in on
                 // success; the clone keeps the running configuration intact
                 // while the new one is validated.
+                if shutdown.load(Ordering::SeqCst) {
+                    // A reload that lands while the daemon is stopping is not
+                    // applied: the daemon is on its way out and a half-applied
+                    // configuration is worse than either the old one or none.
+                    continue;
+                }
                 let mut updated = current.clone();
+                let mut replacement: Option<Arc<dyn DaemonService>> = None;
                 let mut accepted = false;
-                daemon_pass(&current, logger.as_ref(), "settings reload", &mut || {
-                    accepted = apply_reloaded_settings(
-                        &mut updated,
-                        &next,
-                        logger,
-                        &mut refresh_at,
-                        &mut cycle_at,
-                        &mut media_at,
-                        &mut limit_at,
-                        &mut update_at,
-                        &mut refresh_due,
-                        &mut cycle_due,
-                        &mut limit_due,
-                        &mut update_due,
-                        writers,
-                    );
-                });
-                if accepted {
+                daemon_pass(
+                    &current,
+                    logger.as_ref(),
+                    "settings reload",
+                    shutdown,
+                    &mut || {
+                        accepted = apply_reloaded_settings(
+                            &mut updated,
+                            &next,
+                            logger,
+                            &mut refresh_at,
+                            &mut cycle_at,
+                            &mut media_at,
+                            &mut limit_at,
+                            &mut update_at,
+                            &mut refresh_due,
+                            &mut cycle_due,
+                            &mut limit_due,
+                            &mut update_due,
+                            writers,
+                            service.as_ref(),
+                            shutdown,
+                            &mut replacement,
+                        );
+                    },
+                );
+                if accepted && !shutdown.load(Ordering::SeqCst) {
                     current = updated;
+                    if let Some(new_service) = replacement.take() {
+                        // Go swaps `currentService` wholesale; the probes the
+                        // old service had in flight finish against the old one,
+                        // which is the same overlap Go permits.
+                        service = new_service;
+                        resources.set_service(service.clone());
+                    }
                     // Go: `stopBridge(); stopBridge = startBridge(ctx,
                     // currentCfg, logger)` — the bridge restarts with the new
-                    // policy.
-                    if let Some(mut old) = bridge.take() {
+                    // policy. The replacement runtime is rebuilt from the
+                    // reloaded config, not reused: reusing it would hand the
+                    // restart a server that already served (and was stopped by)
+                    // the previous configuration.
+                    if let Some(mut old) = resources.bridge.take() {
                         old.stop();
                     }
-                    bridge = Some(start_bridge(&current, logger, surfaces.bridge.clone()));
+                    let runtime = surfaces
+                        .bridge
+                        .as_ref()
+                        .and_then(|runtime| runtime.rebuild(&current))
+                        .or_else(|| surfaces.bridge.clone());
+                    resources.bridge = Some(start_bridge(&current, logger, runtime));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1293,12 +1573,20 @@ fn run_daemon(
         {
             limit_at = now + current.limit_interval_or();
             limit_due = current.limits_enabled().then_some(limit_at);
-            daemon_pass(&current, logger.as_ref(), "limit recheck", &mut || {
-                // Go: re-test limited models and lift what recovered,
-                // then rewrite the client configs from the new state.
-                service.run_limit_recheck();
-                let _ = writers.write_all(&current, logger);
-            });
+            daemon_pass(
+                &current,
+                logger.as_ref(),
+                "limit recheck",
+                shutdown,
+                &mut || {
+                    // Go: re-test limited models and lift what recovered,
+                    // then rewrite the client configs from the new state.
+                    service.run_limit_recheck();
+                    if !shutdown.load(Ordering::SeqCst) {
+                        let _ = writers.write_all(&current, logger);
+                    }
+                },
+            );
         }
         let now = Instant::now();
         if let Some(due) = update_due
@@ -1306,9 +1594,18 @@ fn run_daemon(
         {
             update_at = now + current.update_interval_or(Duration::from_secs(6 * 3600));
             update_due = current.updates_enabled().then_some(update_at);
-            daemon_pass(&current, logger.as_ref(), "self-update check", &mut || {
-                crate::updatecmd::auto_update(&current, logger);
-            });
+            daemon_pass(
+                &current,
+                logger.as_ref(),
+                "self-update check",
+                shutdown,
+                &mut || {
+                    if shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    crate::updatecmd::auto_update(&current, logger);
+                },
+            );
         }
         let now = Instant::now();
         if let Some(due) = refresh_due
@@ -1316,29 +1613,36 @@ fn run_daemon(
         {
             refresh_at = now + current.model_list_refresh_interval;
             refresh_due = current.probing_enabled.then_some(refresh_at);
-            daemon_pass(&current, logger.as_ref(), "model list refresh", &mut || {
-                service.run_model_list_refresh();
-            });
+            daemon_pass(
+                &current,
+                logger.as_ref(),
+                "model list refresh",
+                shutdown,
+                &mut || {
+                    service.run_model_list_refresh();
+                },
+            );
         }
         let now = Instant::now();
         if now >= media_at {
             media_at = now + current.media_fix.interval;
-            if current.media_fix.enabled {
+            if current.media_fix.enabled && !shutdown.load(Ordering::SeqCst) {
                 // Go: `go runMediaFix(currentCfg, currentService)`. A sweep
                 // that is still running is skipped: the sweep slot is claimed
                 // inside the thread.
-                if let Some(handle) = media_thread.take() {
+                if let Some(handle) = resources.media_thread.take() {
                     if handle.is_finished() {
                         let _ = handle.join();
                     } else {
-                        media_thread = Some(handle);
-                        continue;
+                        resources.media_thread = Some(handle);
                     }
                 }
-                let service = Arc::clone(&service);
-                let cfg = current.clone();
-                let slot = Arc::clone(&sweep_slot);
-                media_thread = spawn_media_fix(cfg, service, slot, logger);
+                if resources.media_thread.is_none() {
+                    let spawning = Arc::clone(&service);
+                    let cfg = current.clone();
+                    let slot = Arc::clone(&sweep_slot);
+                    resources.media_thread = spawn_media_fix(cfg, spawning, slot, logger, shutdown);
+                }
             }
         }
         let now = Instant::now();
@@ -1346,8 +1650,15 @@ fn run_daemon(
             && now >= due
         {
             let cycle_start = service.now();
-            daemon_pass(&current, logger.as_ref(), "cycle", &mut || {
+            daemon_pass(&current, logger.as_ref(), "cycle", shutdown, &mut || {
                 let report = service.run_cycle();
+                if shutdown.load(Ordering::SeqCst) {
+                    logger.info(
+                        "shutdown requested during cycle; allowlists left unchanged",
+                        &[],
+                    );
+                    return;
+                }
                 let signature = current.provider_signature();
                 if signature != last_providers {
                     // An account that appeared after startup must reach
@@ -1365,13 +1676,6 @@ fn run_daemon(
                     // config now, not at the next restart: the writers are
                     // idempotent, so this is cheap.
                     let _ = writers.write_all(&current, logger);
-                }
-                if shutdown.load(Ordering::SeqCst) {
-                    logger.info(
-                        "shutdown requested during cycle; allowlists left unchanged",
-                        &[],
-                    );
-                    return;
                 }
                 let now = service.now();
                 let mut next = cycle_start + current.interval;
@@ -1401,6 +1705,12 @@ fn run_daemon(
 /// Go's version also resets every ticker, re-gates the nil-able channels,
 /// restarts the bridge with the new policy and rewrites every client config.
 /// Those are the same steps here, in the same order.
+///
+/// The service the reload hands in is asked to build its replacement
+/// ([`DaemonService::rebuild`]) before anything is written: a reloaded file
+/// that the daemon cannot act on (a provider the new code rejects, a state
+/// directory it can no longer open) keeps the running service and is not
+/// half-applied.
 #[allow(clippy::too_many_arguments)]
 fn apply_reloaded_settings(
     updated: &mut Config,
@@ -1416,6 +1726,9 @@ fn apply_reloaded_settings(
     limit_due: &mut Option<Instant>,
     update_due: &mut Option<Instant>,
     writers: &ClientWriters,
+    service: &dyn DaemonService,
+    shutdown: &AtomicBool,
+    replacement: &mut Option<Arc<dyn DaemonService>>,
 ) -> bool {
     let mut candidate = next.clone();
     if let Err(error) = candidate.validate() {
@@ -1423,6 +1736,26 @@ fn apply_reloaded_settings(
             "reloaded settings rejected; keeping the running configuration",
             &[Attr::string("error", error)],
         );
+        return false;
+    }
+    if shutdown.load(Ordering::SeqCst) {
+        // The daemon is stopping; a reload that lands now writes nothing.
+        return false;
+    }
+    match service.rebuild(&candidate, logger) {
+        Ok(replacement_service) => *replacement = replacement_service,
+        Err(error) => {
+            logger.error(
+                "reloaded settings rejected; the new service could not be built",
+                &[Attr::string("error", error)],
+            );
+            return false;
+        }
+    }
+    if shutdown.load(Ordering::SeqCst) {
+        // The service built fine, but shutdown landed during the build; keep
+        // it out of the running daemon and log nothing as applied.
+        *replacement = None;
         return false;
     }
     *updated = candidate;
@@ -1435,6 +1768,11 @@ fn apply_reloaded_settings(
     *cycle_due = updated.probing_enabled.then_some(*cycle_at);
     *limit_due = updated.limits_enabled().then_some(*limit_at);
     *update_due = updated.updates_enabled().then_some(*update_at);
+    if shutdown.load(Ordering::SeqCst) {
+        // Shutdown landed between validation and the client-config writes;
+        // the runtime settings are applied in memory, but no file is touched.
+        return true;
+    }
     let _ = writers.write_all(updated, logger);
     logger.info(
         "runtime settings applied",
@@ -1452,6 +1790,17 @@ fn apply_reloaded_settings(
         ],
     );
     true
+}
+
+/// The (mtime, size) pair the settings watcher compares between polls.
+///
+/// The same stamp primes the watcher at startup and detects real edits in
+/// [`poll_settings_reload`], so a file that has not changed since launch never
+/// triggers a reload.
+fn settings_file_stamp(path: &str) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    Some(format!("{:?}|{}", modified, metadata.len()))
 }
 
 /// Watches the settings file for a change and hands the daemon a fresh config
@@ -1474,13 +1823,9 @@ fn poll_settings_reload(
     logger: &Logger,
     stamp: &mut Option<String>,
 ) {
-    let Ok(metadata) = std::fs::metadata(&current.settings_path) else {
+    let Some(next_stamp) = settings_file_stamp(&current.settings_path) else {
         return;
     };
-    let Ok(modified) = metadata.modified() else {
-        return;
-    };
-    let next_stamp = format!("{:?}|{}", modified, metadata.len());
     if stamp.as_deref() == Some(next_stamp.as_str()) {
         return;
     }
@@ -1517,13 +1862,14 @@ fn spawn_media_fix(
     service: Arc<dyn DaemonService>,
     slot: Arc<Mutex<bool>>,
     logger: &Logger,
+    shutdown: &'static AtomicBool,
 ) -> Option<JoinHandle<()>> {
     match std::thread::Builder::new()
         .name("omega-media-fix".to_string())
         .spawn(move || {
             let logger = Logger::new(Level::Info, std::io::stderr());
             let service: &dyn DaemonService = service.as_ref();
-            run_media_fix_pass(&cfg, &logger, service, &slot);
+            run_media_fix_pass(&cfg, &logger, service, &slot, shutdown);
         }) {
         Ok(handle) => Some(handle),
         Err(error) => {
@@ -1684,6 +2030,297 @@ mod tests {
             matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
             "an unchanged file must not trigger a reload"
         );
+    }
+
+    #[test]
+    fn priming_the_stamp_means_the_first_poll_only_reloads_on_a_real_change() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let cfg = config_for(&path);
+        let logger = Logger::default_logger();
+
+        let mut stamp = settings_file_stamp(&cfg.settings_path);
+        assert!(stamp.is_some(), "the settings file exists at startup");
+        let (tx, rx) = mpsc::channel();
+        poll_settings_reload(&cfg, &tx, &logger, &mut stamp);
+        assert!(
+            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "priming must stop the first poll treating the running file as a reload"
+        );
+
+        // A real edit changes the size in the stamp and must still reload.
+        let original = std::fs::read_to_string(&path).expect("read");
+        std::fs::write(&path, format!("{original}\n")).expect("write changed settings");
+        poll_settings_reload(&cfg, &tx, &logger, &mut stamp);
+        assert!(rx.try_recv().is_ok(), "a real edit must still reload");
+    }
+
+    /// A service fake for the shutdown watcher and the reload tests.
+    struct FakeService {
+        aborted: Arc<AtomicBool>,
+        rebuild: Result<Option<Arc<dyn DaemonService>>, String>,
+    }
+
+    impl DaemonService for FakeService {
+        fn run_cycle(&self) -> CycleReport {
+            CycleReport {
+                providers: Vec::new(),
+                timed_out: false,
+            }
+        }
+        fn run_model_list_refresh(&self) {}
+        fn run_limit_recheck(&self) {}
+        fn run_media_fix(&self, _cfg: &MediaFixConfig) -> Result<i64, String> {
+            Ok(0)
+        }
+        fn run_media_fix_before(
+            &self,
+            _cfg: &MediaFixConfig,
+            _deadline: Instant,
+        ) -> Result<i64, String> {
+            Ok(0)
+        }
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+        fn abort(&self) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+        fn rebuild(
+            &self,
+            _cfg: &Config,
+            _logger: &Logger,
+        ) -> Result<Option<Arc<dyn DaemonService>>, String> {
+            match &self.rebuild {
+                Ok(Some(_)) => Ok(Some(Arc::new(FakeService::quiet()))),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.clone()),
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl FakeService {
+        fn quiet() -> Self {
+            FakeService {
+                aborted: Arc::new(AtomicBool::new(false)),
+                rebuild: Ok(None),
+            }
+        }
+
+        fn failing() -> Self {
+            FakeService {
+                aborted: Arc::new(AtomicBool::new(false)),
+                rebuild: Err("the new provider did not validate".to_string()),
+            }
+        }
+
+        fn replacing() -> Self {
+            FakeService {
+                aborted: Arc::new(AtomicBool::new(false)),
+                rebuild: Ok(Some(Arc::new(FakeService::quiet()))),
+            }
+        }
+    }
+
+    /// The watcher exists for exactly one reason: a SIGTERM lands while the
+    /// daemon is inside a provider call, and the service must hear about it
+    /// without waiting for the call to return.
+    #[test]
+    fn the_shutdown_watcher_aborts_the_service() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let service: Arc<dyn DaemonService> = Arc::new(FakeService {
+            aborted: Arc::clone(&aborted),
+            rebuild: Ok(None),
+        });
+        let shutdown: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let mut watcher = ShutdownWatcher::spawn(service, shutdown);
+        shutdown.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !aborted.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the watcher did not abort the service"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        watcher.finish();
+    }
+
+    /// A pass entered after shutdown has been requested does nothing: no body,
+    /// no lock held, no config touched.
+    #[test]
+    fn a_pass_is_skipped_when_shutdown_was_requested() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = Config {
+            lock_file: dir.path().join("lock").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let logger = Logger::default_logger();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_in_pass = Arc::clone(&ran);
+        let shutdown = AtomicBool::new(true);
+        daemon_pass(&cfg, &logger, "test pass", &shutdown, &mut || {
+            ran_in_pass.store(true, Ordering::SeqCst);
+        });
+        assert!(!ran.load(Ordering::SeqCst), "the body must not run");
+        assert!(
+            files::acquire_lock(&cfg.lock_file).is_ok(),
+            "the pass must not hold the daemon lock once shutdown was seen"
+        );
+    }
+
+    /// A pass whose service cannot be rebuilt keeps the running configuration
+    /// and refuses the reload instead of half-applying it.
+    #[test]
+    fn a_reload_whose_service_cannot_be_built_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let mut cfg = config_for(&path);
+        cfg.probing_enabled = false;
+        let logger = Logger::default_logger();
+        let shutdown = AtomicBool::new(false);
+        let service = FakeService::failing();
+        let mut updated = cfg.clone();
+        let mut refresh_at = Instant::now();
+        let mut cycle_at = Instant::now();
+        let mut media_at = Instant::now();
+        let mut limit_at = Instant::now();
+        let mut update_at = Instant::now();
+        let mut refresh_due = None;
+        let mut cycle_due = None;
+        let mut limit_due = None;
+        let mut update_due = None;
+        let mut replacement = None;
+        let accepted = apply_reloaded_settings(
+            &mut updated,
+            &cfg,
+            &logger,
+            &mut refresh_at,
+            &mut cycle_at,
+            &mut media_at,
+            &mut limit_at,
+            &mut update_at,
+            &mut refresh_due,
+            &mut cycle_due,
+            &mut limit_due,
+            &mut update_due,
+            &ClientWriters::empty(),
+            &service,
+            &shutdown,
+            &mut replacement,
+        );
+        assert!(
+            !accepted,
+            "a reload that cannot build its service is refused"
+        );
+        assert!(replacement.is_none());
+    }
+
+    /// A reload that builds its replacement hands it to the caller so the
+    /// daemon can swap every holder of the old service at once.
+    #[test]
+    fn a_reload_whose_service_builds_hands_it_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let mut cfg = config_for(&path);
+        cfg.probing_enabled = false;
+        let logger = Logger::default_logger();
+        let shutdown = AtomicBool::new(false);
+        let service = FakeService::replacing();
+        let mut updated = cfg.clone();
+        let mut refresh_at = Instant::now();
+        let mut cycle_at = Instant::now();
+        let mut media_at = Instant::now();
+        let mut limit_at = Instant::now();
+        let mut update_at = Instant::now();
+        let mut refresh_due = None;
+        let mut cycle_due = None;
+        let mut limit_due = None;
+        let mut update_due = None;
+        let mut replacement = None;
+        let accepted = apply_reloaded_settings(
+            &mut updated,
+            &cfg,
+            &logger,
+            &mut refresh_at,
+            &mut cycle_at,
+            &mut media_at,
+            &mut limit_at,
+            &mut update_at,
+            &mut refresh_due,
+            &mut cycle_due,
+            &mut limit_due,
+            &mut update_due,
+            &ClientWriters::empty(),
+            &service,
+            &shutdown,
+            &mut replacement,
+        );
+        assert!(accepted);
+        assert!(replacement.is_some());
+    }
+
+    /// A reload that lands while shutdown is requested writes nothing and
+    /// swaps nothing: the daemon is on its way out.
+    #[test]
+    fn a_reload_during_shutdown_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        let mut cfg = config_for(&path);
+        cfg.probing_enabled = false;
+        let logger = Logger::default_logger();
+        let shutdown = AtomicBool::new(true);
+        let service = FakeService::replacing();
+        let mut updated = cfg.clone();
+        let mut refresh_at = Instant::now();
+        let mut cycle_at = Instant::now();
+        let mut media_at = Instant::now();
+        let mut limit_at = Instant::now();
+        let mut update_at = Instant::now();
+        let mut refresh_due = None;
+        let mut cycle_due = None;
+        let mut limit_due = None;
+        let mut update_due = None;
+        let mut replacement = None;
+        let accepted = apply_reloaded_settings(
+            &mut updated,
+            &cfg,
+            &logger,
+            &mut refresh_at,
+            &mut cycle_at,
+            &mut media_at,
+            &mut limit_at,
+            &mut update_at,
+            &mut refresh_due,
+            &mut cycle_due,
+            &mut limit_due,
+            &mut update_due,
+            &ClientWriters::empty(),
+            &service,
+            &shutdown,
+            &mut replacement,
+        );
+        assert!(!accepted);
+        assert!(replacement.is_none());
+    }
+
+    #[test]
+    fn join_with_budget_joins_a_finished_thread() {
+        let handle = std::thread::spawn(|| {});
+        assert!(join_with_budget(handle, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn join_with_budget_detaches_a_thread_that_outlives_the_budget() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let _ = tx; // never signalled: the thread waits forever
+        assert!(!join_with_budget(handle, Duration::from_millis(50)));
     }
 
     /// A `BridgeRuntime` that records that `serve` was reached and keeps

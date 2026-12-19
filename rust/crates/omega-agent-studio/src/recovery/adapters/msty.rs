@@ -1014,7 +1014,10 @@ mod tests {
             "app-data",
             "export-restore",
         ] {
-            assert!(ids.contains(&expected), "{expected} is a documented surface");
+            assert!(
+                ids.contains(&expected),
+                "{expected} is a documented surface"
+            );
         }
     }
 
@@ -1060,16 +1063,18 @@ mod tests {
         let here = msty_sidecar_token_path_here(home);
         let windows_variant =
             format!("AppData{separator}Roaming{separator}MstySidecar{separator}.token");
-        let macos_variant = format!(
-            "Library{separator}Application Support{separator}MstySidecar{separator}.token"
-        );
+        let macos_variant =
+            format!("Library{separator}Application Support{separator}MstySidecar{separator}.token");
         if cfg!(windows) {
             // On a Windows host the cfg branch inside wins for every input:
             // %APPDATA% is the published Windows variant.
             assert!(macos.ends_with(&windows_variant), "{macos}");
             assert!(other.ends_with(&windows_variant), "{other}");
         } else {
-            assert!(macos.ends_with(&macos_variant), "the macOS variant: {macos}");
+            assert!(
+                macos.ends_with(&macos_variant),
+                "the macOS variant: {macos}"
+            );
             assert!(
                 other.is_empty(),
                 "no Linux path is published, so none is guessed: {other}"
@@ -1124,7 +1129,11 @@ mod tests {
         let adapter = msty("/tmp/msty-test-home");
         for artifact in &adapter.artifacts {
             assert!(artifact.backups.is_none(), "{}: no backup set", artifact.id);
-            assert!(artifact.schema.is_none(), "{}: no schema facts", artifact.id);
+            assert!(
+                artifact.schema.is_none(),
+                "{}: no schema facts",
+                artifact.id
+            );
             assert!(artifact.lock_name.is_none(), "{}: no lock", artifact.id);
             assert!(
                 artifact.relocation_vars.is_empty(),
@@ -1394,7 +1403,10 @@ mod tests {
             ("export-restore", "Export Data"),
         ] {
             let action = msty_operator_action(id).unwrap_or_else(|| panic!("{id}"));
-            assert!(action.contains(fragment), "{id} must name its dialog: {action}");
+            assert!(
+                action.contains(fragment),
+                "{id} must name its dialog: {action}"
+            );
             assert!(
                 action.ends_with("No configuration change was made."),
                 "{id} closes with the no-change fact: {action}"

@@ -41,7 +41,7 @@
 //! (only in `storage.ts`'s behaviour), and `customStoragePath` relocates it
 //! (`behaviours.md:42`) — a *setting*, which today's `Artifact` has no field for.
 
-use crate::recovery::adapters::{Adapter, Artifact, EnvRow, EnvKind, Shape, home_path};
+use crate::recovery::adapters::{Adapter, Artifact, EnvKind, EnvRow, Shape, home_path};
 use crate::recovery::registry::FailureClass;
 
 /// Roo Code — two binaries, three stores, one of them a database.

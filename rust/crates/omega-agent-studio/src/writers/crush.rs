@@ -126,9 +126,19 @@ mod tests {
 
     #[test]
     fn the_target_is_the_json_sibling_not_the_executed_crushrc() {
-        let entry = testutil::entry(SLUG, "json", "~/.config/crush/crushrc", "mcp", ".crush.json");
+        let entry = testutil::entry(
+            SLUG,
+            "json",
+            "~/.config/crush/crushrc",
+            "mcp",
+            ".crush.json",
+        );
         let d = descriptor(&entry, "/home/op", Platform::Linux);
-        assert_eq!(d.path, "/home/op/.config/crush/crush.json", "{}", d.raw_path);
+        assert_eq!(
+            d.path, "/home/op/.config/crush/crush.json",
+            "{}",
+            d.raw_path
+        );
         // The entry's own format (strict JSON) stands: invalid JSON is fatal.
         assert_eq!(d.format, crate::writers::descriptor::ConfigFormat::Json);
     }
@@ -149,8 +159,19 @@ mod tests {
             "",
         );
         let d = descriptor(&entry, home.to_str().unwrap(), Platform::Linux);
-        let outcome = harness::write(&d, &testutil::desired("/usr/bin/omega-auto-services"), &Scope::User, &testutil::quiet()).unwrap();
-        assert_eq!(outcome.status, crate::writers::WriteStatus::Created, "{}", outcome.summary());
+        let outcome = harness::write(
+            &d,
+            &testutil::desired("/usr/bin/omega-auto-services"),
+            &Scope::User,
+            &testutil::quiet(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            crate::writers::WriteStatus::Created,
+            "{}",
+            outcome.summary()
+        );
         // The crushrc itself is untouched: the module never writes it.
         assert_eq!(
             fs::read_to_string(cfg.join("crushrc")).unwrap(),

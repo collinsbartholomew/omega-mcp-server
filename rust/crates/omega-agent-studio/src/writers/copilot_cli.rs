@@ -120,7 +120,11 @@ mod tests {
     fn copilot_home_replaces_the_whole_path() {
         let dir = tempfile::tempdir().unwrap();
         let entry = crate::writers::harness::testutil::entry(
-            SLUG, "json", "~/.copilot/mcp-config.json", "mcpServers", ".mcp.json",
+            SLUG,
+            "json",
+            "~/.copilot/mcp-config.json",
+            "mcpServers",
+            ".mcp.json",
         );
         let d = descriptor_relocated(
             &entry,
@@ -130,10 +134,7 @@ mod tests {
         );
         assert_eq!(
             d.path,
-            crate::writers::harness::join_child(
-                dir.path().to_str().unwrap(),
-                "mcp-config.json"
-            )
+            crate::writers::harness::join_child(dir.path().to_str().unwrap(), "mcp-config.json")
         );
     }
 }

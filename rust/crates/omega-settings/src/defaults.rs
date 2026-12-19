@@ -38,7 +38,7 @@ use crate::paths::{
     deepai_code_path, goose_providers_dir, hermes_paths, join, zed_settings_path,
 };
 use crate::settings::{
-    Family, Settings, SoftwareTarget, FREE_MARKER_BOTH, FREE_MARKER_DASH, FREE_MARKER_DEFAULT,
+    FREE_MARKER_BOTH, FREE_MARKER_DASH, FREE_MARKER_DEFAULT, Family, Settings, SoftwareTarget,
 };
 
 /// Returns the complete configuration with every default in place, the way
@@ -2761,9 +2761,11 @@ mod inventory {
         // The three specific facts the research established.
         assert!(family("GITHUBMODELS").health_caveat.contains("OK"));
         assert!(family("HYPERBOLIC").health_caveat.contains("40401"));
-        assert!(family("ENVOYGATEWAY")
-            .health_caveat
-            .contains("AFTER the response"));
+        assert!(
+            family("ENVOYGATEWAY")
+                .health_caveat
+                .contains("AFTER the response")
+        );
         assert!(family("LOCALAI").health_caveat.contains("429"));
     }
 
@@ -2976,9 +2978,11 @@ mod inventory {
         assert_eq!(software("claude-code").mcp_key, "mcpServers");
         // Goose is the documented case that excludes SSE.
         assert!(!software("goose").transports.contains(&"sse".to_string()));
-        assert!(software("goose")
-            .transports
-            .contains(&"streamable_http".to_string()));
+        assert!(
+            software("goose")
+                .transports
+                .contains(&"streamable_http".to_string())
+        );
         // And the established absences are NONE, not UNKNOWN.
         for slug in ["aider", "codeium", "wave", "llm-vscode", "chatgpt-desktop"] {
             assert_eq!(
@@ -3057,8 +3061,10 @@ mod inventory {
             !settings.software[2].transports.contains(&"sse".to_string()),
             "goose does not support SSE"
         );
-        assert!(settings.software[2]
-            .transports
-            .contains(&"streamable_http".to_string()));
+        assert!(
+            settings.software[2]
+                .transports
+                .contains(&"streamable_http".to_string())
+        );
     }
 }

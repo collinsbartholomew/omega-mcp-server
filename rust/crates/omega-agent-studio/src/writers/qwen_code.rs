@@ -107,12 +107,15 @@ mod tests {
         .unwrap();
         assert_eq!(outcomes[0].status, crate::writers::WriteStatus::Refused);
         let refusal = outcomes[0].refused.as_ref().expect("a refusal names why");
-        assert!(refusal.reason.contains("status, not a writer"), "{}", refusal.reason);
         assert!(
-            refusal.reason.contains("inherited"),
+            refusal.reason.contains("status, not a writer"),
             "{}",
             refusal.reason
         );
-        assert!(!dir.path().join("settings.json").exists(), "the status module wrote a file");
+        assert!(refusal.reason.contains("inherited"), "{}", refusal.reason);
+        assert!(
+            !dir.path().join("settings.json").exists(),
+            "the status module wrote a file"
+        );
     }
 }

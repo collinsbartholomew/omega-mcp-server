@@ -545,11 +545,9 @@ mod tests {
         // path is always UTF-8, and the sibling test below converts the same
         // way. Passing `&PathBuf` here was a type error the missing `tempfile`
         // dev-dependency had been masking (E0433 stopped type-checking here).
-        let settings = omega_settings::load(
-            path.to_str().expect("the temp path is UTF-8"),
-            &lookup,
-        )
-        .expect("a file carrying the removed sections must still load");
+        let settings =
+            omega_settings::load(path.to_str().expect("the temp path is UTF-8"), &lookup)
+                .expect("a file carrying the removed sections must still load");
         let cfg = from_settings(&settings);
         let rendered = format!("{cfg:?}");
         for secret in [

@@ -165,11 +165,7 @@ pub fn nvim_state_dir(home: &str, xdg_state_home: &str, app_name: &str) -> Strin
 /// variant is provable on whichever host compiles it.
 pub fn nvim_state_dir_here(home: &str) -> String {
     let lookup = crate::env::default_lookup();
-    nvim_state_dir(
-        home,
-        &lookup("XDG_STATE_HOME"),
-        &lookup("NVIM_APPNAME"),
-    )
+    nvim_state_dir(home, &lookup("XDG_STATE_HOME"), &lookup("NVIM_APPNAME"))
 }
 
 /// The last-used-model state file, `stdpath("state")/avante/config.json`.
@@ -282,11 +278,21 @@ pub const CLASSES_NOT_EXHIBITED: &[(FailureClass, &str)] = &[
 /// vocabularies never borrow each other's mechanism.
 pub fn operator_action(class: FailureClass) -> &'static str {
     match class {
-        FailureClass::ConfigCorrupt => "avante already quarantined this file as <path>.bad and fell back to your defaults, so the plugin will run again untouched; nothing was written. To pick the model back up, choose it once in the avante sidebar and avante rewrites the state file; to see what was lost, open the .bad sibling. No configuration change was made.",
-        FailureClass::PathRelocated => "NVIM_APPNAME or XDG_STATE_HOME moves avante's whole state tree, so every artifact above now lives elsewhere. Re-run the sweep with that variable set in the environment so it resolves the real path; do not copy state between two app names, because avante would read one and write the other. No configuration change was made.",
-        FailureClass::CredentialInvalid => "Set the provider's key in the environment variable avante reads — AVANTE_<NAME> first, then the provider's api_key_name — or run the cmd: command that api_key_name names and confirm it exits 0. Note that a cmd: result is cached for the session, so a rotated key needs a restart. Destination: your shell environment, or the provider's own account console if the key was revoked. No credential was written.",
-        FailureClass::ProviderEndpointDead => "Check the provider's status page, then correct providers.<name>.endpoint in your require(\"avante\").setup{} call if the endpoint moved. Note that avante passes no --location to curl, so an endpoint that now redirects is invisible to it. No configuration change was made.",
-        _ => "Read the reported avante.nvim message and use :checkhealth avante, which is the client's own diagnosis surface. No configuration change was made.",
+        FailureClass::ConfigCorrupt => {
+            "avante already quarantined this file as <path>.bad and fell back to your defaults, so the plugin will run again untouched; nothing was written. To pick the model back up, choose it once in the avante sidebar and avante rewrites the state file; to see what was lost, open the .bad sibling. No configuration change was made."
+        }
+        FailureClass::PathRelocated => {
+            "NVIM_APPNAME or XDG_STATE_HOME moves avante's whole state tree, so every artifact above now lives elsewhere. Re-run the sweep with that variable set in the environment so it resolves the real path; do not copy state between two app names, because avante would read one and write the other. No configuration change was made."
+        }
+        FailureClass::CredentialInvalid => {
+            "Set the provider's key in the environment variable avante reads — AVANTE_<NAME> first, then the provider's api_key_name — or run the cmd: command that api_key_name names and confirm it exits 0. Note that a cmd: result is cached for the session, so a rotated key needs a restart. Destination: your shell environment, or the provider's own account console if the key was revoked. No credential was written."
+        }
+        FailureClass::ProviderEndpointDead => {
+            "Check the provider's status page, then correct providers.<name>.endpoint in your require(\"avante\").setup{} call if the endpoint moved. Note that avante passes no --location to curl, so an endpoint that now redirects is invisible to it. No configuration change was made."
+        }
+        _ => {
+            "Read the reported avante.nvim message and use :checkhealth avante, which is the client's own diagnosis surface. No configuration change was made."
+        }
     }
 }
 
@@ -313,7 +319,10 @@ mod tests {
         // The load-bearing refusal: the client's `.bad` quarantine is not a
         // restore source and must never enter the restore or prune path.
         assert!(state.backups.is_none());
-        assert!(!state.resets_to_empty, "the client removes, it does not empty");
+        assert!(
+            !state.resets_to_empty,
+            "the client removes, it does not empty"
+        );
         assert!(!state.irreversible);
         assert!(state.schema.is_none());
         assert!(state.retention_days.is_none());
@@ -353,7 +362,14 @@ mod tests {
         let separator = std::path::MAIN_SEPARATOR;
         assert_eq!(
             nvim_state_dir("/nonexistent-home", "/var/state", ""),
-            format!("/var/state{separator}{}", if cfg!(windows) { NVIM_DATA_LEAF } else { NVIM_STATE_LEAF })
+            format!(
+                "/var/state{separator}{}",
+                if cfg!(windows) {
+                    NVIM_DATA_LEAF
+                } else {
+                    NVIM_STATE_LEAF
+                }
+            )
         );
         let app_named = nvim_state_dir("/nonexistent-home", "", "isolated");
         assert!(
@@ -434,7 +450,10 @@ mod tests {
             .chain(adapter.fatal.iter());
         for class in declared {
             let action = operator_action(*class).to_ascii_lowercase();
-            assert!(action.len() > 60, "{class}: name the action and the destination");
+            assert!(
+                action.len() > 60,
+                "{class}: name the action and the destination"
+            );
             assert!(
                 [
                     "no configuration change was made",
@@ -464,8 +483,11 @@ mod tests {
         let corrupt = "{\"last_model\": \"gpt-5\", \"last_pro";
         let quarantined = "{\"last_model\": \"claude-x\", \"last_pro";
         std::fs::write(avante.join(LAST_USED_MODEL_FILE), corrupt).unwrap();
-        std::fs::write(avante.join(format!("{LAST_USED_MODEL_FILE}.bad")), quarantined)
-            .unwrap();
+        std::fs::write(
+            avante.join(format!("{LAST_USED_MODEL_FILE}.bad")),
+            quarantined,
+        )
+        .unwrap();
 
         let mut adapter = avantenvim(directory.path().to_str().unwrap());
         // The record resolves its own path from the environment; the test drives

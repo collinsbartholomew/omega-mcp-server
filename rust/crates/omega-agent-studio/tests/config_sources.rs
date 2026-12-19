@@ -75,7 +75,10 @@ fn registry() -> Vec<Row> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for entry in clients {
         let slug = Row::field_str(entry, "slug");
-        assert!(!slug.is_empty(), "a registry row with no slug names no client");
+        assert!(
+            !slug.is_empty(),
+            "a registry row with no slug names no client"
+        );
         assert!(
             seen.insert(slug.clone()),
             "duplicate registry row for {slug}: a client has one config file, one reader and one writer"
@@ -143,16 +146,15 @@ fn every_inventory_client_has_exactly_one_consumer_row() {
 
     let inventory_slugs: BTreeSet<String> =
         targets.iter().map(|entry| entry.slug.clone()).collect();
-    let registry_slugs: BTreeSet<String> =
-        rows.iter().map(|row| row.slug.clone()).collect();
+    let registry_slugs: BTreeSet<String> = rows.iter().map(|row| row.slug.clone()).collect();
 
-    for slug in inventory_slugs.difference(&registry_slugs) {
+    if let Some(slug) = inventory_slugs.difference(&registry_slugs).next() {
         panic!(
             "{slug} is in the inventory but has no config-consumers row: \
              which file holds its config, which code reads it, nobody has answered"
         );
     }
-    for slug in registry_slugs.difference(&inventory_slugs) {
+    if let Some(slug) = registry_slugs.difference(&inventory_slugs).next() {
         panic!(
             "{slug} has a config-consumers row but is not in the inventory: \
              the registry and the inventory must describe the same client set"
@@ -210,10 +212,8 @@ fn every_agreement_is_consistent_with_the_inventory() {
                 );
             }
             "no-writer" => {
-                let gui_or_absence = matches!(
-                    entry.mcp_verdict.as_str(),
-                    "NONE" | "MARKETPLACE-GUI"
-                );
+                let gui_or_absence =
+                    matches!(entry.mcp_verdict.as_str(), "NONE" | "MARKETPLACE-GUI");
                 assert!(
                     path.is_empty() || gui_or_absence,
                     "{}: 'no-writer' but the inventory carries the path {path} with verdict {}; the tool writes this client and the row must say where the reader is",
@@ -236,7 +236,11 @@ fn every_agreement_is_consistent_with_the_inventory() {
         }
         // The per-client answers the task asks for must exist for every row:
         // the file, the writer, where the reader resolves, and the evidence.
-        assert!(!row.config_file.is_empty(), "{}: names no config file", row.slug);
+        assert!(
+            !row.config_file.is_empty(),
+            "{}: names no config file",
+            row.slug
+        );
         assert!(!row.writer_code.is_empty(), "{}: names no writer", row.slug);
         assert!(
             !row.reader_resolved.is_empty(),

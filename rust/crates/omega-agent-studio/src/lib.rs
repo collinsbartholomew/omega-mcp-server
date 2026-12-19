@@ -50,10 +50,10 @@
 //! from Go's, the difference is documented on the function.
 
 pub mod agents;
+pub mod bridgemcp;
 /// The probe-before-register gate: what a probe learned about one model, and
 /// whether that is enough to register it (rule 38).
 pub mod capability;
-pub mod bridgemcp;
 pub mod cli;
 pub mod clients;
 pub mod config;
