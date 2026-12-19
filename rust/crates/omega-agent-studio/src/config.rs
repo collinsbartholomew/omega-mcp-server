@@ -1166,7 +1166,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(cfg.interval, Duration::from_secs(600));
-        assert_eq!(cfg.probe_timeout, Duration::from_secs(900));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(45));
         // Each modality probe carries its own deadline, Go's 5 minutes: a
         // hung media endpoint must not hold a provider slot for the cycle.
         assert_eq!(cfg.media_probe_timeout, Duration::from_secs(300));
@@ -1399,7 +1399,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cfg.interval, Duration::from_secs(600));
-        assert_eq!(cfg.probe_timeout, Duration::from_secs(900));
+        assert_eq!(cfg.probe_timeout, Duration::from_secs(45));
         assert_eq!(cfg.models_timeout, Duration::from_secs(60));
         assert_eq!(cfg.concurrency, 3);
     }

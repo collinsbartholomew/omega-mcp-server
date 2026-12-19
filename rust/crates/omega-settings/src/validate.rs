@@ -773,11 +773,31 @@ fn parse_url(raw: &str) -> Option<ParsedUrl> {
         Some((_, after)) => after.to_string(),
         None => host,
     };
-    let hostname = match hostname.split_once(':') {
-        Some((name, _)) => name.to_string(),
-        None => hostname,
+    // The port is stripped WITHOUT splitting on a colon inside brackets.
+    //
+    // `split_once(':')` on an IPv6 literal cut at the first colon inside the
+    // address: `http://[::1]:8090/v1` has host `[::1]:8090`, the split yielded
+    // `"["`, and `trim_matches` turned that into `""`. So every IPv6 loopback URL
+    // read as a URL with no host, `is_loopback` was false, and `secure` refused it
+    // with "must use https://" — a valid local endpoint was unrepresentable in
+    // `autoservices.base_url`, in any family's `base_url`, and in the update
+    // manifest URL.
+    //
+    // The two comparisons against `"::1"` and `"[::1]"` below were dead code: the
+    // brackets were always stripped first.
+    let hostname = if hostname.starts_with('[') {
+        // A bracketed literal ends at its own closing bracket; anything after it is
+        // the port and is dropped.
+        match hostname.find(']') {
+            Some(close) => hostname[1..close].to_string(),
+            None => hostname.trim_start_matches('[').to_string(),
+        }
+    } else {
+        match hostname.split_once(':') {
+            Some((name, _)) => name.to_string(),
+            None => hostname,
+        }
     };
-    let hostname = hostname.trim_matches(['[', ']']).to_string();
     Some(ParsedUrl { scheme, hostname })
 }
 

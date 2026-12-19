@@ -218,6 +218,17 @@ pub trait BridgeRuntime: Send + Sync + 'static {
     ///
     /// Go: the `ctx.Done()` side of `server.Run(ctx)`.
     fn stop(&self);
+
+    /// Clears the stop flags so the same runtime can serve again.
+    ///
+    /// A stopped runtime can never serve twice: the accept loop's condition is
+    /// already false, so it binds, returns `Ok`, and the listener goes with it.
+    /// The config-reload path hands the SAME runtime to a new thread, because
+    /// `surfaces.bridge.clone()` clones the `Arc` rather than the server — so
+    /// without this the "restart" is a permanent kill, and it fires about 250 ms
+    /// after every start because the reload watcher's first poll always reports a
+    /// change.
+    fn restart(&self);
 }
 
 /// The bridge behind a `run` command.
@@ -295,6 +306,19 @@ pub fn start_bridge(
     let handle = std::thread::Builder::new()
         .name("omega-bridge".to_string())
         .spawn(move || {
+            // A runtime that was stopped cannot serve again, and this path reuses
+            // one: `surfaces.bridge.clone()` clones the `Arc`, so a config reload
+            // hands the SAME server to a new thread.
+            //
+            // The reload arm calls `old.stop()` first, which sets the flags that
+            // the accept loop reads. Without clearing them here the new thread
+            // bound the listener, found the loop's condition already false, dropped
+            // the listener and returned `Ok` — logging "bridge started" on its way
+            // out. The daemon then ran with no bridge for the rest of its life.
+            //
+            // That fired about 250 ms after every start, because the reload
+            // watcher's first poll always reports a change: its stamp starts empty.
+            runtime.restart();
             // The listener binds FIRST and the catalog is fetched alongside it,
             // not before it.
             //
@@ -1643,6 +1667,8 @@ mod tests {
             }
             Ok(())
         }
+        fn restart(&self) {}
+
         fn stop(&self) {
             self.done.store(true, Ordering::SeqCst);
         }

@@ -3639,7 +3639,38 @@ impl Server {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
+    /// Clears the stop flags so the same server can serve again.
+    ///
+    /// Without this a stopped server can never serve a second time, and the
+    /// config-reload path reuses the same object: `surfaces.bridge.clone()` clones
+    /// the `Arc`, so the "restart" hands the SAME runtime to a new thread. That
+    /// thread called `serve()`, which bound the listener, entered the accept loop
+    /// whose condition was already false, dropped the listener and returned `Ok` —
+    /// after logging "bridge started".
+    ///
+    /// The consequence is not theoretical. The reload watcher's first poll ALWAYS
+    /// reports a change, because its stamp starts empty, so this fired about
+    /// 250 ms after every daemon start: the bridge was dead for the life of the
+    /// process, every client got `connection refused`, and a model a client asked
+    /// for read as absent. That is the outage the daemon's restart comment claims
+    /// to have fixed, arriving through the reload path instead.
+    ///
+    /// `shutting_down` is cleared too. It exists so a rotation stops walking when
+    /// the daemon is leaving, and a server being reused is not leaving.
+    pub fn restart(&self) {
+        self.shutting_down.store(false, Ordering::SeqCst);
+        self.stopped.store(false, Ordering::SeqCst);
+    }
+
     /// started reports whether the bridge has bound its listener.
+    /// Whether this bridge has been asked to stop.
+    ///
+    /// Read by the reload path's own test, and by anything else that needs to know
+    /// whether a runtime it is about to reuse is still serving.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     pub fn started(&self) -> bool {
         read_guard(&self.started).is_some()
     }
@@ -7593,6 +7624,48 @@ mod tests {
     /// trips, during which the operator's agents got errors for models they were
     /// configured to use.
     #[test]
+    /// A stopped bridge can serve again, because the reload path reuses it.
+    ///
+    /// The config reload clones the `Arc` rather than the server, so the "restart"
+    /// hands the SAME runtime to a new thread. A runtime that has been stopped has
+    /// `stopped` set and no way to clear it, so the new thread bound the listener,
+    /// found the accept loop's condition already false, dropped the listener and
+    /// returned `Ok` — after logging "bridge started".
+    ///
+    /// It fired about 250 ms after every daemon start, because the reload watcher's
+    /// first poll always reports a change: its stamp starts empty. The daemon then
+    /// ran with no bridge for the rest of its life, and every client got
+    /// `connection refused`.
+    #[test]
+    fn a_stopped_bridge_can_serve_again_because_the_reload_path_reuses_it() {
+        let s = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: String::new(),
+            ..Default::default()
+        });
+
+        assert!(
+            !s.is_stopped(),
+            "a fresh bridge is serving, so the accept loop's condition holds"
+        );
+
+        s.stop();
+        assert!(
+            s.is_stopped(),
+            "stop is what a reload calls before rebuilding"
+        );
+
+        // Without this the reuse above is a permanent kill rather than a restart.
+        s.restart();
+        assert!(
+            !s.is_stopped(),
+            "restart clears the flag the accept loop reads, so the same server can              serve again — which is what a config reload depends on"
+        );
+    }
+
     fn a_restart_serves_the_catalog_the_last_cycle_wrote() {
         let dir = std::env::temp_dir().join("omega-bridge-seed-test");
         std::fs::create_dir_all(&dir).expect("create the temp dir");

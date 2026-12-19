@@ -73,17 +73,93 @@ pub fn ensure_bridge_token(lookup: &dyn Fn(&str) -> String) -> Result<(), String
         // No home directory can be resolved, so there is no file to pin to.
         return Ok(());
     }
-    let mut settings = load(&path, lookup)?;
+    // The decision is made on the loaded settings, because the environment always
+    // wins: a token the operator supplied there is not overwritten by this.
+    let settings = load(&path, lookup)?;
     if !settings.bridge.enabled
         || settings.bridge.allow_anonymous
         || !settings.bridge.auth_token.trim().is_empty()
     {
         return Ok(());
     }
-    settings.bridge.auth_token = generate_bridge_token();
-    save(&path, &settings)
-        .map_err(|error| format!("pin the generated bridge token in {}: {}", path, error))?;
-    Ok(())
+    // The token is written into the FILE AS IT IS, not into the loaded tree.
+    //
+    // `load` applies the environment overlay and `normalize`'s clamps, so saving
+    // that tree persisted everything the overlay had put there — including
+    // `NVIDIA_API_KEY` and the feed's auth token, which the operator deliberately
+    // kept in the environment only. A key the operator never wrote to disk was
+    // written to disk as a side effect of running the bridge, and every clamped
+    // default was expanded into a file that may have been kept minimal.
+    //
+    // Reading the file, setting one key and writing it back preserves all of it:
+    // the operator's own keys stay in their environment, their minimal file stays
+    // minimal, and the one value this function exists to pin is pinned.
+    let token = generate_bridge_token();
+    let existing = std::fs::read(&path).ok();
+    let document = match &existing {
+        Some(bytes) => crate::json::parse(bytes).ok(),
+        None => None,
+    };
+    let out = match document {
+        Some(crate::json::Json::Object(entries)) => {
+            let mut patched: Vec<(String, crate::json::Json)> = Vec::with_capacity(entries.len() + 1);
+            let mut seen = false;
+            for (key, value) in entries {
+                if key == "bridge" {
+                    seen = true;
+                    patched.push((key.clone(), set_bridge_token(value, &token)));
+                } else {
+                    patched.push((key, value));
+                }
+            }
+            if !seen {
+                patched.push((
+                    "bridge".to_string(),
+                    crate::json::object(vec![("auth_token".to_string(), crate::json::Json::String(token.clone()))]),
+                ));
+            }
+            Some(crate::json::marshal_indent(&crate::json::object(patched)))
+        }
+        // A file that does not parse, or does not exist, gets the token written
+        // through the loader — there is nothing to preserve in it.
+        _ => None,
+    };
+    match out {
+        Some(text) => write_file_atomic(&path, text.as_bytes()),
+        None => {
+            let mut settings = load(&path, lookup)?;
+            settings.bridge.auth_token = token;
+            save(&path, &settings)
+        }
+    }
+    .map_err(|error| format!("pin the generated bridge token in {}: {}", path, error))
+}
+
+/// Sets `bridge.auth_token` inside a parsed `bridge` object, preserving every
+/// other key in it.
+fn set_bridge_token(value: crate::json::Json, token: &str) -> crate::json::Json {
+    // A `bridge` value that is not an object starts empty rather than being merged
+    // into: the two arms used to produce different types, and a non-object `bridge`
+    // has no keys worth preserving.
+    let entries: Vec<(String, crate::json::Json)> = match value {
+        crate::json::Json::Object(entries) => entries,
+        _ => Vec::new(),
+    };
+    let mut patched: Vec<(String, crate::json::Json)> =
+        Vec::with_capacity(entries.len() + 1);
+    let mut seen = false;
+    for (key, entry) in entries {
+        if key == "auth_token" {
+            seen = true;
+            patched.push((key, crate::json::Json::String(token.to_string())));
+        } else {
+            patched.push((key, entry));
+        }
+    }
+    if !seen {
+        patched.push(("auth_token".to_string(), crate::json::Json::String(token.to_string())));
+    }
+    crate::json::object(patched)
 }
 
 /// A random 192-bit bridge token in lowercase hex.

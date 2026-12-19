@@ -163,6 +163,10 @@ impl BridgeRuntime for BridgeServer {
     /// Tells the accept loop to return so the listener closes and the port is
     /// released instead of hanging until the next client or `kill -9`.
     /// Go: the `ctx.Done()` side of `server.Run(ctx)`.
+    fn restart(&self) {
+        self.0.restart()
+    }
+
     fn stop(&self) {
         self.0.stop();
     }
