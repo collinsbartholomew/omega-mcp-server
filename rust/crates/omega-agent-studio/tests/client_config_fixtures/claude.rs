@@ -2,10 +2,18 @@
 //! non-Anthropic endpoint mechanism.
 //!
 //! Fixtures: `claude/valid.settings.json` (an example settings file in the shape
-//! `examples/settings/settings-strict.json` establishes, plus the `env` and
-//! `mcpServers` blocks the daemon owns) and `claude/invalid.settings.json` (a
-//! hand-edited file that is not valid JSON). The schema file records which file
-//! names Claude Code treats as settings files, which is its path contract.
+//! `examples/settings/settings-strict.json` establishes, plus the `env` block the
+//! daemon owns) and `claude/invalid.settings.json` (a hand-edited file that is not
+//! valid JSON). The schema file records which file names Claude Code treats as
+//! settings files, which is its path contract.
+//!
+//! The valid fixture deliberately carries NO `mcpServers` block. Claude Code reads
+//! user-scope MCP servers from its state file, `~/.claude.json`, not from
+//! `settings.json` — the corpus records it as observable behaviour, "a command
+//! adding/removing a `user` or `local` MCP server keeps trying for the lock on
+//! `~/.claude.json`". A fixture that showed the block here taught the shape the
+//! writer must NOT produce, which is how the registration ended up in a file nobody
+//! reads.
 
 use crate::support::{expand_home, inventory, run_writer, targets};
 
@@ -75,15 +83,35 @@ fn the_written_settings_carry_the_bridge_endpoint_and_nothing_else() {
         );
     }
 
-    // The MCP registration is the omega bridge, in the shape Claude Code reads.
+    // The MCP server is NOT in `settings.json`, and that is the point.
+    //
+    // Claude Code reads user-scope MCP servers from its state file, `~/.claude.json`
+    // — the corpus records it as observable behaviour, "a command adding/removing a
+    // `user` or `local` MCP server keeps trying for the lock on `~/.claude.json`".
+    // `settings.json` carries settings: env, permissions, hooks, the model chain.
+    //
+    // Writing the entry here registered a server nobody reads, on an install where
+    // `mcp_enabled` defaults to true — the headline integration was absent on every
+    // machine, silently, with nothing anywhere to say so.
+    assert!(
+        written.get("mcpServers").is_none(),
+        "the server list belongs in the state file, not settings: {written:?}"
+    );
+
+    // And it IS in the state file, in the shape Claude Code reads, under the home
+    // the config was built against rather than the machine running the suite.
+    let state_path = format!("{}/.claude.json", harness.config.home);
+    let state_text = std::fs::read_to_string(&state_path)
+        .unwrap_or_else(|e| panic!("the state file must exist at {state_path}: {e}"));
+    let state: serde_json::Value = serde_json::from_str(&state_text).expect("valid JSON");
     assert_eq!(
-        written["mcpServers"]["omega"]["args"],
+        state["mcpServers"]["omega"]["args"],
         serde_json::json!(["bridge", "mcp"]),
         "the MCP registration must name the bridge subcommands"
     );
     assert!(
-        written["mcpServers"]["omega"]["command"].is_string(),
-        "an MCP entry needs a command: {written:?}"
+        state["mcpServers"]["omega"]["command"].is_string(),
+        "an MCP entry needs a command: {state_text}"
     );
 }
 

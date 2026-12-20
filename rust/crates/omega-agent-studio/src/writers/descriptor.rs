@@ -432,7 +432,11 @@ impl Descriptor {
     ///
     /// `home` is passed in rather than read from the environment so a test is
     /// hermetic (no operator HOME) and the daemon's own home resolution stays
-    /// the single place that knows how to find one.
+    /// the single place that knows how to find one. The one environment value
+    /// consulted is `XDG_CONFIG_HOME`, for the rows whose client documents it
+    /// as relocating the config base (see [`XDG_RELOCATABLE`] and
+    /// [`expand_row_path`]) — the same live read `paths::crush_rc_path` and
+    /// its companions make, so the writer half and the inventory half agree.
     #[must_use]
     pub fn resolve(
         entry: &omega_settings::settings::SoftwareTarget,
@@ -514,7 +518,7 @@ impl Descriptor {
                 ),
             ));
         } else {
-            match expand_path(&raw_path, home) {
+            match expand_row_path(&raw_path, home, &entry.slug, &xdg_config_home()) {
                 Some(expanded) if !expanded.trim().is_empty() => path = expanded,
                 _ => {
                     refusal = Some(Refusal::new(
@@ -829,6 +833,71 @@ pub fn expand_path(path: &str, home: &str) -> Option<String> {
         }
     }
     Some(path.to_string())
+}
+
+/// The slugs whose client documents `XDG_CONFIG_HOME` as relocating its
+/// config base, so a `~/.config` (or `%USERPROFILE%\.config`) column on their
+/// inventory row expands under `$XDG_CONFIG_HOME` when the variable is set.
+/// Each entry is cited from `rust/docs/software/<slug>/behaviours.md`:
+///
+/// - **crush** — `home.Config()` is `$XDG_CONFIG_HOME` or `~/.config`
+///   (`internal/home/home.go:47-52`); the port's own `paths::crush_rc_path`
+///   honours it, and the writer half and the inventory half must agree.
+/// - **zed** — the user settings are `$XDG_CONFIG_HOME/zed/settings.json`
+///   (Zed's `config_dir()`); `paths::zed_settings_path` honours it too.
+/// - **kilo-code** — `Global.Path.config` = `path.join(xdgConfig, "kilo")`.
+///
+/// The set is closed on documentary evidence: goose documents that it does
+/// NOT read `XDG_CONFIG_HOME` at all ("XDG is not used", goose's
+/// behaviours.md), so its row keeps the literal base even when the variable
+/// is set — and a row whose client has no established XDG support (amp,
+/// chatbox) keeps its researched literal rather than guessing.
+const XDG_RELOCATABLE: &[&str] = &["crush", "kilo-code", "zed"];
+
+/// The operator's `XDG_CONFIG_HOME`, trimmed, empty when unset.
+///
+/// Read from the live environment the way `paths::crush_rc_path` and the
+/// other per-client resolvers read theirs; the fixture suite redirects it
+/// under its global env lock.
+fn xdg_config_home() -> String {
+    std::env::var("XDG_CONFIG_HOME")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Strips a leading `~/.config` or `%USERPROFILE%\.config` from an inventory
+/// row's raw path, returning what is left (with its leading separator) when
+/// the row names the relocatable config base, and `None` otherwise. `.config`
+/// must be the whole component — `~/.configd` is not the XDG base.
+fn strip_config_base(path: &str) -> Option<&str> {
+    let rest = if let Some(rest) = path.strip_prefix('~') {
+        rest
+    } else if starts_with_fold(path, "%USERPROFILE%") {
+        &path["%USERPROFILE%".len()..]
+    } else {
+        return None;
+    };
+    let (_, rest) = split_leading_separator(rest);
+    let rest = rest.strip_prefix(".config")?;
+    match rest.chars().next() {
+        None | Some('/') | Some('\\') => Some(rest),
+        _ => None,
+    }
+}
+
+/// [`expand_path`] with the inventory's XDG arm: a row whose client documents
+/// `XDG_CONFIG_HOME` ([`XDG_RELOCATABLE`]) resolves its `~/.config` base under
+/// the variable when set — the way the client itself does and the way the
+/// per-client resolvers in `omega_settings::paths` already do. Every other
+/// row keeps the literal `~/.config` expansion, goose's included.
+fn expand_row_path(raw_path: &str, home: &str, slug: &str, xdg: &str) -> Option<String> {
+    let xdg = xdg.trim();
+    if !xdg.is_empty() && XDG_RELOCATABLE.iter().any(|s| *s == slug) {
+        if let Some(rest) = strip_config_base(raw_path) {
+            return Some(join_with_entry_separator(xdg, rest));
+        }
+    }
+    expand_path(raw_path, home)
 }
 
 /// Splits a path remainder into its leading separator and what is left of it.
@@ -1176,6 +1245,80 @@ mod tests {
         );
         // No home is a refusal, never a literal `~` in the working directory.
         assert_eq!(expand_path("~/.codex/config.toml", ""), None);
+    }
+
+    #[test]
+    fn the_inventory_rows_whose_client_documents_xdg_honour_it() {
+        // crush: `home.Config()` = `$XDG_CONFIG_HOME` or `~/.config`
+        // (crush/behaviours.md). The writer half (`paths::crush_rc_path`)
+        // honours the variable, so the inventory half must agree with it.
+        assert_eq!(
+            expand_row_path("~/.config/crush/crushrc", "/home/op", "crush", "/xdg/config")
+                .as_deref(),
+            Some("/xdg/config/crush/crushrc")
+        );
+        // Unset (or blank): the researched literal stands.
+        assert_eq!(
+            expand_row_path("~/.config/crush/crushrc", "/home/op", "crush", "").as_deref(),
+            Some("/home/op/.config/crush/crushrc")
+        );
+        assert_eq!(
+            expand_row_path("~/.config/crush/crushrc", "/home/op", "crush", "   ").as_deref(),
+            Some("/home/op/.config/crush/crushrc")
+        );
+        // zed and kilo-code carry the same documentary evidence.
+        assert_eq!(
+            expand_row_path("~/.config/zed/settings.json", "/home/op", "zed", "/xdg/config")
+                .as_deref(),
+            Some("/xdg/config/zed/settings.json")
+        );
+        assert_eq!(
+            expand_row_path("~/.config/kilo/kilo.jsonc", "/home/op", "kilo-code", "/xdg/config")
+                .as_deref(),
+            Some("/xdg/config/kilo/kilo.jsonc")
+        );
+        // The Windows column keeps the entry's own separator.
+        assert_eq!(
+            expand_row_path(
+                "%USERPROFILE%\\.config\\crush\\crushrc",
+                "/home/op",
+                "crush",
+                "C:\\xdg"
+            )
+            .as_deref(),
+            Some("C:\\xdg\\crush\\crushrc")
+        );
+        // goose documents that it does NOT read XDG ("XDG is not used"), so
+        // its row keeps the literal base even with the variable set.
+        assert_eq!(
+            expand_row_path(
+                "~/.config/goose/config.yaml",
+                "/home/op",
+                "goose",
+                "/xdg/config"
+            )
+            .as_deref(),
+            Some("/home/op/.config/goose/config.yaml")
+        );
+        // A row whose client has no established XDG support keeps its
+        // literal too (amp, chatbox).
+        assert_eq!(
+            expand_row_path("~/.config/amp/settings.json", "/home/op", "amp", "/xdg/config")
+                .as_deref(),
+            Some("/home/op/.config/amp/settings.json")
+        );
+        // `.config` must be the whole component: `~/.configd` is not the base.
+        assert_eq!(
+            expand_row_path("~/.configd/thing.json", "/home/op", "crush", "/xdg/config")
+                .as_deref(),
+            Some("/home/op/.configd/thing.json")
+        );
+        // A row that does not name the config base at all is untouched.
+        assert_eq!(
+            expand_row_path("~/.codex/config.toml", "/home/op", "crush", "/xdg/config")
+                .as_deref(),
+            Some("/home/op/.codex/config.toml")
+        );
     }
 
     #[test]

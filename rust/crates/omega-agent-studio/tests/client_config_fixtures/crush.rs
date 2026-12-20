@@ -170,9 +170,13 @@ fn an_empty_catalog_leaves_the_operators_crushrc_alone() {
 /// records for Crush.
 #[test]
 fn the_crushrc_path_is_the_one_the_inventory_records() {
-    // Crush honours CRUSH_GLOBAL_CONFIG; the test clears it so the resolution
-    // is the platform default and not whatever the operator has exported.
-    let _env = crate::support::EnvGuard::new(&[("CRUSH_GLOBAL_CONFIG", "")]);
+    // Crush honours CRUSH_GLOBAL_CONFIG and XDG_CONFIG_HOME; the test clears
+    // both so the resolution is the platform default and not whatever the
+    // operator has exported.
+    let _env = crate::support::EnvGuard::new(&[
+        ("CRUSH_GLOBAL_CONFIG", ""),
+        ("XDG_CONFIG_HOME", ""),
+    ]);
     let row = inventory("Crush");
     let documented = expand_home(
         &crate::support::first_path_token(&row.linux_path),
@@ -182,5 +186,61 @@ fn the_crushrc_path_is_the_one_the_inventory_records() {
     assert_eq!(
         resolved, documented,
         "software.40.md records {documented:?} for Crush on Linux"
+    );
+}
+
+/// The inventory half follows the writer half on `XDG_CONFIG_HOME`: the
+/// clients whose research documents the variable (crush, zed, kilo-code)
+/// resolve their `~/.config` inventory rows under it, and goose — which
+/// documents that it does NOT read the variable — keeps the literal base.
+/// The writer half (`paths::crush_rc_path`) has always honoured the variable;
+/// before this fix the inventory half ignored it and the two halves wrote two
+/// different files, both logged as success.
+#[test]
+fn the_inventory_half_follows_the_writer_half_on_xdg() {
+    let resolve = |slug: &str| {
+        let settings =
+            omega_settings::defaults::defaults_for("/home/operator", &|_: &str| String::new());
+        let entry = settings
+            .software
+            .into_iter()
+            .find(|entry| entry.slug == slug)
+            .unwrap_or_else(|| panic!("{slug} is not in the inventory"));
+        omega_agent_studio::writers::Descriptor::resolve(
+            &entry,
+            "/home/operator",
+            omega_agent_studio::writers::Platform::Linux,
+        )
+        .path
+    };
+
+    // No variable: the researched literals stand.
+    let mut env = crate::support::EnvGuard::new(&[("XDG_CONFIG_HOME", "")]);
+    assert_eq!(resolve("crush"), "/home/operator/.config/crush/crushrc");
+    assert_eq!(
+        resolve("goose"),
+        "/home/operator/.config/goose/config.yaml",
+        "goose does not read XDG at all"
+    );
+
+    // Variable set: crush, zed and kilo-code move under it — the same base
+    // `paths::crush_rc_path` and `paths::zed_settings_path` resolve to —
+    // while goose's row stays literal.
+    env.redirect("XDG_CONFIG_HOME", "/xdg/config");
+    assert_eq!(resolve("crush"), "/xdg/config/crush/crushrc");
+    assert_eq!(resolve("zed"), "/xdg/config/zed/settings.json");
+    assert_eq!(resolve("kilo-code"), "/xdg/config/kilo/kilo.jsonc");
+    assert_eq!(
+        resolve("goose"),
+        "/home/operator/.config/goose/config.yaml",
+        "goose documents that it does not read XDG_CONFIG_HOME"
+    );
+
+    // And the writer half agrees with the inventory half for crush: one base,
+    // one leaf, one file.
+    assert_eq!(
+        paths::crush_rc_path("/home/operator"),
+        "/xdg/config/crush/crushrc",
+        "the two halves of the binary must point at one file"
     );
 }

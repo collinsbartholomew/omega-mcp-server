@@ -1124,7 +1124,7 @@ fn apply_agent_defaults(cfg: &mut Config) {
 ///
 /// The defaults always fill `clients.goose.dir` (from
 /// `omega_settings::paths::goose_providers_dir`, which also honours
-/// `GOOSE_CONFIG_ROOT` and the Windows app-data location), so this fallback
+/// `GOOSE_PATH_ROOT` and the Windows app-data location), so this fallback
 /// never fires on a default install and the resolved configuration is
 /// byte-for-byte what it was before.
 fn clients_with_goose_fallback(

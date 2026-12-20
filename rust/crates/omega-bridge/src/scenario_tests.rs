@@ -33,6 +33,7 @@ use crate::upstream::{
     LimitScope, carries_completion, is_auth_failure, is_provider_trouble, limit_scope,
     limit_scope_with_body, retry_after_from,
 };
+use std::io::Read as _;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -878,6 +879,8 @@ fn a_stream_with_no_frame_reports_that_it_carried_none() {
         let mut tap = StreamTap::new(
             Cursor::new(b"event: ping\nid: 1\n\n".to_vec()),
             move |outcome| *sink.lock().expect("lock") = Some(*outcome),
+            // A real event stream: the frameless verdict describes it.
+            true,
         );
         let mut sink_bytes = Vec::new();
         std::io::Read::read_to_end(&mut tap, &mut sink_bytes).expect("read");
@@ -886,6 +889,170 @@ fn a_stream_with_no_frame_reports_that_it_carried_none() {
         *seen.lock().expect("lock"),
         Some(StreamOutcome::NoFrames),
         "a stream with no data frame is reported, exactly once"
+    );
+}
+
+/// REAL-WORLD-CHAT D2 — the frameless-body verdict is a STREAMING defence:
+/// it only describes a response that IS an event stream. A buffered JSON
+/// completion relayed through the streaming branch — a provider that falls
+/// back to JSON for a `stream:true` request — carries no `data:` frames by
+/// nature and must read as Healthy, never NoFrames: benching the pair for it
+/// would stand down an account that answered perfectly well.
+#[test]
+fn a_buffered_body_through_the_streaming_branch_is_not_a_frameless_stream() {
+    use crate::verdict::{StreamOutcome, StreamTap};
+    use std::io::Cursor;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = std::sync::Arc::clone(&seen);
+    {
+        let completion = br#"{"id":"c1","object":"chat.completion","choices":[{"finish_reason":"stop"}]}"#;
+        let mut tap = StreamTap::new(
+            Cursor::new(completion.to_vec()),
+            move |outcome| *sink.lock().expect("lock") = Some(*outcome),
+            // Not an event stream: the fallback shape.
+            false,
+        );
+        let mut sink_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut tap, &mut sink_bytes).expect("read");
+    }
+    assert_eq!(
+        *seen.lock().expect("lock"),
+        Some(StreamOutcome::Healthy),
+        "a buffered completion is a fallback, not a frameless stream"
+    );
+}
+
+/// REAL-WORLD-CHAT D2 end to end: a provider that falls back to a buffered
+/// JSON completion for a `stream:true` request serves the turn, and the pair
+/// does NOT stand down. Before the fix the streaming branch's tap reported
+/// NoFrames for the frameless body and benched the pair for `overload_bench`
+/// immediately after note_success had cleared it — a family whose provider
+/// systematically falls back was driven into a permanent stand-down loop.
+#[test]
+fn a_buffered_completion_to_a_stream_request_never_benches_the_pair() {
+    let completion = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+    let upstream = Loopback::json(completion);
+    let s = server_with(vec![account("nvidia1", "nvidia", upstream.url())]);
+    s.set_catalog(vec![entry("nvidia/m", "m", true)]);
+    let mut request = chat("nvidia/m");
+    request.body = br#"{"model":"nvidia/m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+        .to_vec();
+    let response = s.route(&request);
+    assert_eq!(response.status, 200);
+    // The streaming branch relays it: the bytes are the provider's completion,
+    // untouched (rule 17).
+    let mut reader = response.stream.expect("the streaming branch relays").0;
+    let mut relayed = Vec::new();
+    reader.read_to_end(&mut relayed).expect("read the relayed bytes");
+    assert_eq!(String::from_utf8_lossy(&relayed), completion);
+    // The learning: no frameless-stream record was written…
+    assert!(
+        !s.provider_records()
+            .iter()
+            .any(|record| record.kind == crate::verdict::RecordKind::StreamFailure),
+        "a buffered completion is not a frameless stream: {:?}",
+        s.provider_records()
+    );
+    // …and the pair is still serving: the success that cleared the bench was
+    // never re-benched by the fallback.
+    assert!(
+        !s.account_cooling("nvidia1", "nvidia/m"),
+        "the pair must not stand down for a fallback completion (REAL-WORLD-CHAT D2)"
+    );
+}
+
+/// REAL-WORLD-CHAT D3 — every bridge-owned error on the chat surface is the
+/// OpenAI error object: `error` carries `message`, `type` and `code` instead
+/// of being a bare string, so clients that read `error.type` / `error.code`
+/// get the schema the wire promises, and the failure's computed type and code
+/// are no longer discarded.
+#[test]
+fn bridge_owned_errors_carry_the_openai_error_object() {
+    let s = server_with(vec![]);
+    s.set_catalog(vec![entry("nvidia/m", "m", true)]);
+
+    // 404 unknown model: the failure's own type and code, and the route list.
+    let response = s.route(&chat("nvidia/does-not-exist"));
+    assert_eq!(response.status, 404);
+    let body = String::from_utf8_lossy(&response.body).to_string();
+    assert!(
+        body.contains(r#""error":{"message":"#),
+        "error is an object, not a string: {body}"
+    );
+    assert!(body.contains(r#""type":"invalid_request_error""#), "{body}");
+    assert!(body.contains(r#""code":"model_not_found""#), "{body}");
+    assert!(body.contains("\"routes\":"), "{body}");
+
+    // 400 invalid body: the same object shape.
+    let mut invalid = chat("nvidia/m");
+    invalid.body = b"not json at all".to_vec();
+    let response = s.route(&invalid);
+    assert_eq!(response.status, 400);
+    let body = String::from_utf8_lossy(&response.body).to_string();
+    assert!(body.contains(r#""type":"invalid_request_error""#), "{body}");
+    assert!(body.contains(r#""code":"invalid_request""#), "{body}");
+
+    // 503 no account can serve the model: server_error / service_unavailable.
+    let benched = server_with(vec![account("nvidia1", "nvidia", "http://127.0.0.1:1")]);
+    benched.set_catalog(vec![entry("nvidia/m", "m", true)]);
+    benched.note_failure("nvidia1", "nvidia/m");
+    let response = benched.route(&chat("nvidia/m"));
+    assert_eq!(response.status, 503);
+    let body = String::from_utf8_lossy(&response.body).to_string();
+    assert!(body.contains(r#""type":"server_error""#), "{body}");
+    assert!(body.contains(r#""code":"service_unavailable""#), "{body}");
+}
+
+/// REAL-WORLD-CHAT D1 — the client's `Accept-Encoding` does not travel
+/// upstream: the bridge's transport (ureq, gzip feature only) decodes gzip
+/// alone, so advertising the client's codings — `gzip, deflate, br`, often
+/// `zstd` — would invite the provider to compress a valid completion in
+/// something the bridge discards as a silent 200 and benches the pair for.
+/// The upstream request may only carry what the transport decodes.
+#[test]
+fn the_clients_accept_encoding_is_not_forwarded_upstream() {
+    let completion = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
+    let upstream = Loopback::json(completion);
+    let s = server_with(vec![account("nvidia1", "nvidia", upstream.url())]);
+    s.set_catalog(vec![entry("nvidia/m", "m", true)]);
+    let mut request = chat("nvidia/m");
+    request.headers.push((
+        "Accept-Encoding".to_string(),
+        "gzip, deflate, br, zstd".to_string(),
+    ));
+    let response = s.route(&request);
+    assert_eq!(response.status, 200);
+    let sent = upstream.captured();
+    let advertised = sent.header("accept-encoding");
+    assert!(
+        advertised.is_none_or(|value| value == "gzip"),
+        "only what the transport decodes may be advertised upstream: {advertised:?}"
+    );
+}
+
+/// REAL-WORLD-CHAT D4 end to end: the seed a deterministic-sampling client
+/// sent reaches the provider as the exact integer, not an f64 rounding of
+/// it, and the model field is still rewritten to the provider id.
+#[test]
+fn a_large_seed_reaches_the_provider_verbatim() {
+    let completion = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
+    let upstream = Loopback::json(completion);
+    let s = server_with(vec![account("nvidia1", "nvidia", upstream.url())]);
+    s.set_catalog(vec![entry("nvidia/m", "m", true)]);
+    let mut request = chat("nvidia/m");
+    request.body = br#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}],"seed":9007199254740993}"#
+        .to_vec();
+    let response = s.route(&request);
+    assert_eq!(response.status, 200);
+    let sent = upstream.captured();
+    let body = String::from_utf8_lossy(&sent.body).to_string();
+    assert!(
+        body.contains(r#""seed":9007199254740993"#),
+        "the seed must reach the provider exactly: {body}"
+    );
+    assert!(
+        body.contains(r#""model":"m""#),
+        "the model is rewritten to the provider id: {body}"
     );
 }
 

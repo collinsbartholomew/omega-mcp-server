@@ -1018,6 +1018,15 @@ pub fn targets(tag: &str) -> Targets {
             },
         },
         providers: vec![nvidia, tokenharbor],
+        // The writer's home, so nothing a writer reaches for escapes the fixture.
+        //
+        // A writer that resolves a home itself — Claude Code's state file, the
+        // credential exports — used to fall through to the machine running the
+        // suite, because `Config::home` defaulted to empty and those writers read
+        // the live environment. This suite's own claim is that it touches no
+        // operator HOME; this is what makes that claim true for every writer rather
+        // than only the ones whose target paths are already redirected here.
+        home: home.to_string_lossy().into_owned(),
         ..Default::default()
     };
 

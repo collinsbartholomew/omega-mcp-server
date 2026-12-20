@@ -1470,7 +1470,7 @@ mod tests {
     },
     "zed": {
       "enabled": true,
-      "path": "{home}/.config/zed/settings.json",
+      "path": "{xdg_config_home}/zed/settings.json",
       "rotation": "bridge"
     },
     "reload_interval": "30s"
@@ -1850,7 +1850,7 @@ mod tests {
       "name": "Zed",
       "enabled": true,
       "config_path_linux": "~/.config/zed/settings.json",
-      "config_path_darwin": "~/Library/Application Support/Zed/settings.json",
+      "config_path_darwin": "~/.config/zed/settings.json",
       "config_path_windows": "%APPDATA%\\Zed\\settings.json",
       "format": "json",
       "mcp_key": "context_servers",
@@ -2536,6 +2536,10 @@ mod tests {
             };
             golden
                 .replace("{home}", &self.value("HOME"))
+                .replace(
+                    "{xdg_config_home}",
+                    &self.value("XDG_CONFIG_HOME"),
+                )
                 .replace(
                     "{config_dir}",
                     &joined(&self.value("XDG_CONFIG_HOME"), "crush"),

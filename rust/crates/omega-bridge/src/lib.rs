@@ -2,10 +2,11 @@
 //!
 //! The bridge is the local endpoint every AI client points at: it holds the
 //! provider keys on its own side, rotates them when one hits a limit, and
-//! speaks three wire protocols. The HTTP/1.1 reader, the routing, the state
+//! speaks four wire protocols. The HTTP/1.1 reader, the routing, the state
 //! cache and the JSON handling are written against std; the upstream client
 //! is ureq (rustls) against the provider, the only non-std dependency.
 
+pub mod anthropic_surface;
 pub mod catalog;
 pub mod gemini;
 pub mod http;

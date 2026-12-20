@@ -1145,9 +1145,14 @@ impl Server {
             // mid-stream error frame — NanoGPT's `finish_reason: "error"`,
             // which keeps its 200 — reaches the record and the bench decision
             // instead of being invisible to every defence.
+            // The frameless-body verdict only describes a real event stream;
+            // a buffered fallback completion must never bench the pair
+            // (REAL-WORLD-CHAT D2).
+            let event_stream = upstream.is_event_stream();
             let tapped = StreamTap::new(
                 reader_of(upstream.body),
                 self.stream_outcome_watch(&account, &call.model),
+                event_stream,
             );
             return Response::streaming(
                 200,

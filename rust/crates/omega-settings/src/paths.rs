@@ -21,7 +21,7 @@
 //! never seen still resolves.
 
 use std::env;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::home::resolve_home;
 
@@ -225,40 +225,52 @@ pub fn claude_path(home: &str) -> String {
 
 /// Zed's `settings.json`.
 ///
-/// Ported from `omega/internal/settings/paths.go` (`ZedSettingsPath`).
-/// Note the lookup argument is accepted and ignored, exactly like the Go
-/// signature's `_ = lookup`.
-pub fn zed_settings_path(home: &str, _lookup: &dyn Fn(&str) -> String) -> String {
+/// Ported from `omega/internal/settings/paths.go` (`ZedSettingsPath`). The
+/// lookup argument answers `XDG_CONFIG_HOME`, the same variable Zed's own
+/// `config_dir()` honours (`rust/docs/software/zed/behaviours.md`:
+/// `$XDG_CONFIG_HOME/zed/settings.json`); `platform::default_zed_settings_path`
+/// honours it too, and this resolver used to discard the argument and write
+/// the `~/.config` path an operator with the variable set never reads.
+///
+/// macOS resolves like Linux, not like the Zed README's Identity table:
+/// Zed's own `config_dir()` (`crates/paths/src/paths.rs`, recorded in
+/// `rust/docs/software/zed/behaviours.md`) is `~/.config/zed` on every
+/// non-Windows platform, and `~/Library/Application Support/Zed` is the
+/// data tree — a port that writes the README's macOS path "lands in a
+/// directory Zed never reads". The crate's other two Zed resolvers
+/// (`platform::default_zed_settings_path` and `recovery::adapters::zed`)
+/// already answer this way; this resolver used to be the third answer.
+pub fn zed_settings_path(home: &str, lookup: &dyn Fn(&str) -> String) -> String {
     let dir = app_data();
     if !dir.is_empty() {
         return join(&[&dir, "Zed", "settings.json"]);
     }
-    let base = first_non_empty(&[home, &user_home()]);
-    if cfg!(target_os = "macos") {
-        // Zed on macOS writes under Application Support, which is the Darwin
-        // column of this crate's own software inventory (`defaults.rs`, the
-        // `zed` row); the XDG-style dotfile is the Linux location, and
-        // pointing the daemon at it on a Mac writes a settings file Zed never
-        // reads.
-        return join(&[
-            &base,
-            "Library",
-            "Application Support",
-            "Zed",
-            "settings.json",
-        ]);
+    let xdg = lookup("XDG_CONFIG_HOME").trim().to_string();
+    if !xdg.is_empty() {
+        return join(&[&xdg, "zed", "settings.json"]);
     }
+    let base = first_non_empty(&[home, &user_home()]);
     join(&[&base, ".config", "zed", "settings.json"])
 }
 
 /// goose's declarative `custom_providers` directory.
 ///
-/// Ported from `omega/internal/settings/paths.go` (`GooseProvidersDir`).
+/// Ported from `omega/internal/settings/paths.go` (`GooseProvidersDir`), with
+/// the port's own correction: the Go resolver honoured `GOOSE_CONFIG_ROOT`, a
+/// variable goose does not have. The documented relocation is
+/// `GOOSE_PATH_ROOT` (`docs/software/goose/behaviours.md`, root-override row:
+/// "when set, the whole config/data/state/plugins tree moves under it"),
+/// which `recovery::adapters::goose` already declares. A relative root is
+/// ignored, the way goose's own `validated_path_root` ignores it — following
+/// one would write a tree goose never reads. `XDG_CONFIG_HOME` is
+/// deliberately NOT consulted: goose joins `.config/goose` directly off the
+/// home dir ("XDG is not used", same document).
 pub fn goose_providers_dir(home: &str) -> String {
-    if let Ok(root) = env::var("GOOSE_CONFIG_ROOT")
-        && !root.is_empty()
-    {
-        return join(&[&root, "custom_providers"]);
+    if let Ok(root) = env::var("GOOSE_PATH_ROOT") {
+        let root = root.trim();
+        if !root.is_empty() && Path::new(root).is_absolute() {
+            return join(&[root, "custom_providers"]);
+        }
     }
     let dir = app_data();
     if !dir.is_empty() {
@@ -411,5 +423,44 @@ mod tests {
         );
         assert_eq!(join(&["/tmp", "custom", "crushrc"]), "/tmp/custom/crushrc");
         assert_eq!(join(&["", "a", "", "b"]), "a/b");
+    }
+
+    /// Zed's settings path honours `XDG_CONFIG_HOME` through the lookup
+    /// argument — the same variable Zed's own `config_dir()` honours
+    /// (`docs/software/zed/behaviours.md`) — and falls back to
+    /// `~/.config/zed` on every non-Windows platform, macOS included.
+    /// Gated to unix because the Windows arm resolves through `%APPDATA%`
+    /// first, the way `platform::default_zed_settings_path` splits.
+    #[cfg(unix)]
+    #[test]
+    fn zed_settings_path_honours_xdg_then_home() {
+        let no_xdg = |_: &str| String::new();
+        assert_eq!(
+            zed_settings_path("/home/omega", &no_xdg),
+            "/home/omega/.config/zed/settings.json"
+        );
+
+        let with_xdg = |key: &str| -> String {
+            if key == "XDG_CONFIG_HOME" {
+                return "/xdg/config".to_string();
+            }
+            String::new()
+        };
+        assert_eq!(
+            zed_settings_path("/home/omega", &with_xdg),
+            "/xdg/config/zed/settings.json"
+        );
+
+        // An XDG that is set but blank is unset, not a path.
+        let blank_xdg = |key: &str| -> String {
+            if key == "XDG_CONFIG_HOME" {
+                return "   ".to_string();
+            }
+            String::new()
+        };
+        assert_eq!(
+            zed_settings_path("/home/omega", &blank_xdg),
+            "/home/omega/.config/zed/settings.json"
+        );
     }
 }

@@ -12,7 +12,8 @@ use crate::catalog::{
     declares_non_chat_surface, entry_for, free_variants, is_chat_route, mark_free,
     parse_json_value, parse_model_list, served_id,
 };
-use crate::gemini::{anthropic_error, responses_error};
+use crate::anthropic_surface::anthropic_error;
+use crate::gemini::responses_error;
 use crate::http::{self, Request, Response};
 use crate::sanitize::sanitize_tool_call_arguments;
 use crate::upstream::{
@@ -1939,9 +1940,12 @@ impl Server {
         }
         match path {
             "/v1/models" => self.handle_models(request),
-            "/v1/chat/completions" | "/v1/messages" => {
-                post_only(request, || self.handle_chat(request), false)
-            }
+            "/v1/chat/completions" => post_only(request, || self.handle_chat(request), false),
+            // The Messages surface owns its method check: Go's
+            // handleAnthropicMessages answers 405 with Allow AND the
+            // Anthropic envelope, which post_only's plain chat envelope
+            // cannot render.
+            "/v1/messages" => self.handle_messages(request),
             "/v1/responses" | "/responses" => {
                 post_only(request, || self.handle_responses(request), true)
             }
@@ -1968,7 +1972,19 @@ impl Server {
         let call = match self.prepare_chat(&request.body) {
             Ok(call) => call,
             Err(failure) => {
-                let mut body = format!("{{\"error\":\"{}\"}}", json_escape(&failure.message));
+                // The OpenAI error object, not a bare string: `error` carries
+                // `message`, `type` and `code`, so clients that read
+                // `error.type` / `error.code` (LangChain, LlamaIndex, the
+                // Vercel AI SDK, most httpx integrations) get the shape the
+                // schema promises — and the failure's own type and code travel
+                // with it instead of being computed and discarded
+                // (REAL-WORLD-CHAT D3).
+                let mut body = format!(
+                    r#"{{"error":{{"message":"{}","type":"{}","code":"{}"}}}}"#,
+                    json_escape(&failure.message),
+                    json_escape(&failure.err_type),
+                    json_escape(&failure.code),
+                );
                 if failure.status == 404 {
                     // An unknown model still says what is served: a client that
                     // misconfigured a base_url needs the route list, not just
@@ -2044,7 +2060,7 @@ impl Server {
                 return Response::json(
                     400,
                     &format!(
-                        r#"{{"error":"{}","omega_kind":"caller_error","omega_reason":"payload_rejected"}}"#,
+                        r#"{{"error":{{"message":"{}","type":"invalid_request_error","code":"payload_rejected"}},"omega_kind":"caller_error","omega_reason":"payload_rejected"}}"#,
                         json_escape(&reason)
                     ),
                 );
@@ -2052,7 +2068,10 @@ impl Server {
             Err(ForwardError::Unavailable(message)) => {
                 return Response::json(
                     503,
-                    &format!("{{\"error\":\"{}\"}}", json_escape(&message)),
+                    &format!(
+                        r#"{{"error":{{"message":"{}","type":"server_error","code":"service_unavailable"}}}}"#,
+                        json_escape(&message)
+                    ),
                 );
             }
         };
@@ -2078,7 +2097,13 @@ impl Server {
             // stream that produced no frame at all reaches the record and the
             // bench decision instead of being invisible to every defence.
             let watch = self.stream_outcome_watch(&account, &call.model);
-            let tapped = StreamTap::new(reader_of(upstream.body), watch);
+            // The frameless-body verdict is a STREAMING defence: it only
+            // describes a real event stream. A provider that falls back to a
+            // buffered JSON completion for a `stream:true` request answers
+            // perfectly well, and the pair must not stand down for it
+            // (REAL-WORLD-CHAT D2).
+            let event_stream = upstream.is_event_stream();
+            let tapped = StreamTap::new(reader_of(upstream.body), watch, event_stream);
             return Response::streaming(
                 upstream.status,
                 vec![
@@ -4254,13 +4279,272 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// rewrite_model replaces the model field of a chat body with the id the
 /// provider accepts, leaving every other field exactly as the client sent it.
+///
+/// The replacement is surgical — the document is scanned for the top-level
+/// `model` key and only the bytes of its value are spliced out — because the
+/// parse-and-re-encode path this used to take pushed EVERY number through
+/// f64: a `seed` beyond 2^53 (`9007199254740993`) silently came back as a
+/// different integer (`9007199254740992`), breaking deterministic sampling
+/// with no error anywhere (REAL-WORLD-CHAT D4). A body the surgical writer
+/// cannot touch — not a JSON object, not valid UTF-8, not valid JSON — takes
+/// the old path unchanged.
 fn rewrite_model(body: &[u8], model: &str) -> Vec<u8> {
-    match parse_json_value(body) {
-        Some(mut payload) => {
-            payload.set("model", JsonValue::String(model.to_string()));
-            payload.to_json().into_bytes()
+    match replace_object_field(body, "model", model) {
+        Some(rewritten) => rewritten,
+        None => match parse_json_value(body) {
+            Some(mut payload) => {
+                payload.set("model", JsonValue::String(model.to_string()));
+                payload.to_json().into_bytes()
+            }
+            None => body.to_vec(),
+        },
+    }
+}
+
+/// The top-level `field` key's value, spliced in place: `body` is scanned as
+/// one JSON document, the first top-level `field` key's value span is
+/// recorded, and every other byte of the document is copied verbatim. A key
+/// written with escapes (`mod\u0065l`) IS the key, decoded the way the
+/// parser that reads request bodies decodes it. When the key is absent it is
+/// appended before the closing brace, the way the parser-backed insert did.
+/// `None` for anything that is not a valid JSON object — the caller's signal
+/// to fall back to the old path.
+fn replace_object_field(body: &[u8], field: &str, value: &str) -> Option<Vec<u8>> {
+    // The old path read the document through a UTF-8 parser; a body it could
+    // not read is a body this writer does not touch either.
+    std::str::from_utf8(body).ok()?;
+    let mut pos = 0usize;
+    skip_json_space(body, &mut pos);
+    if *body.get(pos)? != b'{' {
+        return None;
+    }
+    pos += 1;
+    let mut replaced: Option<(usize, usize)> = None;
+    let mut saw_entry = false;
+    let closing = loop {
+        skip_json_space(body, &mut pos);
+        match *body.get(pos)? {
+            b'}' => break pos,
+            b',' => {
+                pos += 1;
+                continue;
+            }
+            b'"' => {}
+            _ => return None,
         }
-        None => body.to_vec(),
+        let key_end = skip_json_string(body, pos)?;
+        let raw_key = &body[pos + 1..key_end - 1];
+        let key_matches = match std::str::from_utf8(raw_key) {
+            Ok(text) if !text.contains('\\') => text == field,
+            Ok(text) => json_key_decoded(text).as_deref() == Some(field),
+            Err(_) => false,
+        };
+        pos = key_end;
+        skip_json_space(body, &mut pos);
+        if *body.get(pos)? != b':' {
+            return None;
+        }
+        pos += 1;
+        skip_json_space(body, &mut pos);
+        let value_start = pos;
+        let value_end = skip_json_value(body, pos)?;
+        if key_matches && replaced.is_none() {
+            replaced = Some((value_start, value_end));
+        }
+        saw_entry = true;
+        pos = value_end;
+    };
+    pos = closing + 1;
+    skip_json_space(body, &mut pos);
+    if pos != body.len() {
+        return None;
+    }
+    let replacement = json_string(value);
+    let mut out = Vec::with_capacity(body.len() + replacement.len() + field.len() + 4);
+    match replaced {
+        Some((start, end)) => {
+            out.extend_from_slice(&body[..start]);
+            out.extend_from_slice(replacement.as_bytes());
+            out.extend_from_slice(&body[end..]);
+        }
+        None => {
+            out.extend_from_slice(&body[..closing]);
+            if saw_entry {
+                out.push(b',');
+            }
+            out.extend_from_slice(json_string(field).as_bytes());
+            out.push(b':');
+            out.extend_from_slice(replacement.as_bytes());
+            out.extend_from_slice(&body[closing..]);
+        }
+    }
+    Some(out)
+}
+
+/// The key's text with its JSON escapes decoded, for comparison only: the
+/// reader of request bodies decodes escapes while reading, so a key written
+/// `mod\u0065l` is the key `model` and the two must agree on which key is
+/// which. `None` when the key carries an escape no legal JSON string can.
+fn json_key_decoded(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'u' => {
+                let mut hex = String::new();
+                for _ in 0..4 {
+                    hex.push(chars.next()?);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                // A surrogate pair is ONE character, decoded the way the
+                // request-body reader decodes it.
+                let scalar = if (0xD800..=0xDBFF).contains(&code) {
+                    // A low half follows as `\uDCxx`: peek without consuming,
+                    // so a high half with nothing to complete it costs nothing.
+                    let mut peek = chars.clone();
+                    let low = if peek.next() == Some('\\') && peek.next() == Some('u') {
+                        chars.next()?;
+                        chars.next()?;
+                        let mut low_hex = String::new();
+                        for _ in 0..4 {
+                            low_hex.push(chars.next()?);
+                        }
+                        u32::from_str_radix(&low_hex, 16).ok()
+                    } else {
+                        None
+                    };
+                    match low.filter(|low| (0xDC00..=0xDFFF).contains(low)) {
+                        Some(low) => 0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00),
+                        None => 0xFFFD,
+                    }
+                } else if (0xDC00..=0xDFFF).contains(&code) {
+                    0xFFFD
+                } else {
+                    code
+                };
+                out.push(char::from_u32(scalar).unwrap_or('\u{fffd}'));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Skip JSON whitespace in place.
+fn skip_json_space(bytes: &[u8], pos: &mut usize) {
+    while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *pos += 1;
+    }
+}
+
+/// The byte just past the string starting at `pos` (its opening quote), or
+/// `None` when the string never ends. An escape is two bytes: the backslash
+/// and the byte after it are never structural, and a UTF-8 continuation byte
+/// can never be a quote or a backslash, so the scan stays aligned on any
+/// input.
+fn skip_json_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if *bytes.get(pos)? != b'"' {
+        return None;
+    }
+    pos += 1;
+    loop {
+        match *bytes.get(pos)? {
+            b'"' => return Some(pos + 1),
+            b'\\' => pos += 2,
+            _ => pos += 1,
+        }
+    }
+}
+
+/// The byte just past one complete JSON value starting at `pos`, or `None`
+/// when the value is malformed. Containers recurse; numbers, literals and
+/// strings are scanned by their grammar — the shape the request-body reader
+/// accepts and no wider.
+fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
+    match *bytes.get(pos)? {
+        b'"' => skip_json_string(bytes, pos),
+        b'{' => skip_json_container(bytes, pos, true),
+        b'[' => skip_json_container(bytes, pos, false),
+        b't' => (bytes[pos..].starts_with(b"true")).then_some(pos + 4),
+        b'f' => (bytes[pos..].starts_with(b"false")).then_some(pos + 5),
+        b'n' => (bytes[pos..].starts_with(b"null")).then_some(pos + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut pos = pos;
+            if *bytes.get(pos)? == b'-' {
+                pos += 1;
+            }
+            let digits = pos;
+            while matches!(bytes.get(pos), Some(byte) if byte.is_ascii_digit()) {
+                pos += 1;
+            }
+            if pos == digits {
+                return None;
+            }
+            if *bytes.get(pos)? == b'.' {
+                pos += 1;
+                let fraction = pos;
+                while matches!(bytes.get(pos), Some(byte) if byte.is_ascii_digit()) {
+                    pos += 1;
+                }
+                if pos == fraction {
+                    return None;
+                }
+            }
+            if matches!(bytes.get(pos), Some(b'e') | Some(b'E')) {
+                pos += 1;
+                if matches!(bytes.get(pos), Some(b'+') | Some(b'-')) {
+                    pos += 1;
+                }
+                let exponent = pos;
+                while matches!(bytes.get(pos), Some(byte) if byte.is_ascii_digit()) {
+                    pos += 1;
+                }
+                if pos == exponent {
+                    return None;
+                }
+            }
+            Some(pos)
+        }
+        _ => None,
+    }
+}
+
+/// One complete `{...}` or `[...]` container starting at `pos`.
+fn skip_json_container(bytes: &[u8], mut pos: usize, object: bool) -> Option<usize> {
+    let close = if object { b'}' } else { b']' };
+    pos += 1;
+    loop {
+        skip_json_space(bytes, &mut pos);
+        let byte = *bytes.get(pos)?;
+        if byte == close {
+            return Some(pos + 1);
+        }
+        if byte == b',' {
+            pos += 1;
+            continue;
+        }
+        if object {
+            pos = skip_json_string(bytes, pos)?;
+            skip_json_space(bytes, &mut pos);
+            if *bytes.get(pos)? != b':' {
+                return None;
+            }
+            pos += 1;
+            skip_json_space(bytes, &mut pos);
+        }
+        pos = skip_json_value(bytes, pos)?;
     }
 }
 
@@ -4333,10 +4617,12 @@ pub(crate) fn blocked_message(
 
 /// The bridge's own 429 envelope: the message names the condition, and the
 /// structured fields (`omega_kind`, `omega_reason`) let a well-behaved client
-/// runtime read what happened instead of parsing prose (design §4.3).
+/// runtime read what happened instead of parsing prose (design §4.3). The
+/// `error` key is the OpenAI error object — message, type and code — not a
+/// bare string (REAL-WORLD-CHAT D3).
 fn limit_envelope(model: &str, message: &str, kind: &str, reason: &str) -> String {
     format!(
-        r#"{{"error":"{}","omega_kind":"{}","omega_reason":"{}","omega_model":"{}"}}"#,
+        r#"{{"error":{{"message":"{}","type":"rate_limit_error","code":"rate_limit_exceeded"}},"omega_kind":"{}","omega_reason":"{}","omega_model":"{}"}}"#,
         json_escape(message),
         json_escape(kind),
         json_escape(reason),
@@ -4346,7 +4632,8 @@ fn limit_envelope(model: &str, message: &str, kind: &str, reason: &str) -> Strin
 
 /// The bridge's own 503 envelope for a hard block: the same structured shape,
 /// plus the operator's action and destination so a client runtime can stop
-/// retrying and page a human.
+/// retrying and page a human. The `error` key is the OpenAI error object —
+/// message, type and code — not a bare string (REAL-WORLD-CHAT D3).
 fn blocked_envelope(
     model: &str,
     message: &str,
@@ -4355,7 +4642,7 @@ fn blocked_envelope(
     destination: Option<&str>,
 ) -> String {
     format!(
-        r#"{{"error":"{}","omega_kind":"hard_block","omega_reason":"{}","omega_action":"{}","omega_destination":"{}","omega_model":"{}"}}"#,
+        r#"{{"error":{{"message":"{}","type":"server_error","code":"hard_block"}},"omega_kind":"hard_block","omega_reason":"{}","omega_action":"{}","omega_destination":"{}","omega_model":"{}"}}"#,
         json_escape(message),
         json_escape(reason),
         json_escape(action.unwrap_or_default()),
@@ -5066,6 +5353,8 @@ mod tests {
     fn a_get_on_messages_answers_405_with_allow() {
         // Every POST-only surface declares the permitted method, including the
         // Anthropic Messages surface, so a client can recover without guessing.
+        // The Messages surface answers its own envelope (Go's exact shape),
+        // not the plain chat one.
         let response = server().route(&get("/v1/messages"));
         assert_eq!(response.status, 405);
         assert_eq!(
@@ -5078,7 +5367,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8_lossy(&response.body),
-            r#"{"error":"POST required"}"#
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"POST required"}}"#
         );
     }
 
@@ -5440,6 +5729,102 @@ mod tests {
         );
         assert!(body.contains("nvidia1 until 2026-"), "{body}");
         assert!(body.contains("(model limit)"), "{body}");
+    }
+
+    /// REAL-WORLD-CHAT D3 — the bridge's own 429/503 envelopes carry the
+    /// OpenAI error object (message, type, code), not a bare string, so
+    /// clients that read `error.type` / `error.code` get the schema they are
+    /// promised. The bridge's structured fields keep their places.
+    #[test]
+    fn the_bridge_error_envelopes_carry_the_openai_error_object() {
+        let limit = limit_envelope(
+            "nvidia/m",
+            "no eligible account for 30s: rate_limited",
+            "limit",
+            "rate_limited",
+        );
+        assert!(
+            limit.contains(r#""error":{"message":"no eligible account for 30s: rate_limited","type":"rate_limit_error","code":"rate_limit_exceeded"}"#),
+            "{limit}"
+        );
+        assert!(limit.contains(r#""omega_kind":"limit""#), "{limit}");
+        assert!(limit.contains(r#""omega_model":"nvidia/m""#), "{limit}");
+        let blocked = blocked_envelope(
+            "nvidia/m",
+            "model nvidia/m: nvidia1 is hard-blocked (banned)",
+            "banned",
+            Some("remove the block"),
+            Some("console.example"),
+        );
+        assert!(
+            blocked.contains(r#""error":{"message":"model nvidia/m: nvidia1 is hard-blocked (banned)","type":"server_error","code":"hard_block"}"#),
+            "{blocked}"
+        );
+        assert!(blocked.contains(r#""omega_kind":"hard_block""#), "{blocked}");
+        assert!(
+            blocked.contains(r#""omega_action":"remove the block""#),
+            "{blocked}"
+        );
+    }
+
+    /// REAL-WORLD-CHAT D4 — rewrite_model splices the model field in place:
+    /// every other byte of the body survives verbatim, so a number the old
+    /// parse-and-re-encode path pushed through f64 — a `seed` beyond 2^53 —
+    /// keeps its exact token instead of silently changing.
+    #[test]
+    fn rewrite_model_keeps_number_tokens_verbatim() {
+        let body = br#"{"model":"nvidia/m","messages":[{"role":"user","content":"hi"}],"seed":9007199254740993,"temperature":0.7,"tools":[{"function":{"name":"f","parameters":{"properties":{"max":{"type":"integer"}}}}}]}"#;
+        let rewritten = rewrite_model(body, "m");
+        let text = String::from_utf8(rewritten).expect("utf8");
+        assert!(
+            text.contains(r#""seed":9007199254740993"#),
+            "the seed must survive the rewrite exactly: {text}"
+        );
+        assert!(text.contains(r#""model":"m""#), "{text}");
+        assert!(text.contains(r#""temperature":0.7"#), "{text}");
+        assert!(text.contains(r#""content":"hi""#), "{text}");
+        // The old path rendered the seed as 9007199254740992: the surgical
+        // rewrite must not reproduce that drift.
+        assert!(!text.contains("9007199254740992"), "{text}");
+    }
+
+    /// The rewrite stays faithful around the field it changes: whitespace,
+    /// key order, nested containers, and strings carrying braces, colons and
+    /// escaped quotes do not fool the scanner, and a `model` key written
+    /// with escapes is still the model key.
+    #[test]
+    fn rewrite_model_splices_only_the_model_value() {
+        let body = "{\n  \"messages\": [ {\"role\": \"user\", \"content\": \"a \\\"quoted\\\" {brace}\"} ],\n  \"model\" : \"nvidia/m\",\n  \"seed\": 42\n}\n";
+        let rewritten = rewrite_model(body.as_bytes(), "m");
+        // Still parseable, and the model is the new one (borrowed before the
+        // bytes are consumed into the text).
+        let parsed = parse_json_value(&rewritten).expect("valid json");
+        assert_eq!(parsed.get("model").and_then(|value| value.as_string()), Some("m"));
+        let text = String::from_utf8(rewritten).expect("utf8");
+        assert!(text.contains(r#""content": "a \"quoted\" {brace}""#), "{text}");
+        assert!(text.contains(r#""model" : "m""#), "{text}");
+        assert!(text.contains("\"seed\": 42"), "{text}");
+        assert!(text.contains("\"messages\": ["), "{text}");
+
+        // A `model` key written with escapes IS the model key: replaced in
+        // place, never duplicated.
+        let escaped = br#"{"mod\u0065l":"nvidia/m","seed":7}"#;
+        let text = String::from_utf8(rewrite_model(escaped, "m")).expect("utf8");
+        assert!(text.contains(r#""mod\u0065l":"m""#), "{text}");
+        assert!(
+            !text.contains(r#""model":"m""#),
+            "no duplicate key appended: {text}"
+        );
+    }
+
+    /// A body the surgical writer cannot touch — not valid JSON, not an
+    /// object — takes the old path unchanged rather than being mangled.
+    #[test]
+    fn rewrite_model_leaves_untouchable_bodies_alone() {
+        let not_json = b"{not json".to_vec();
+        assert_eq!(rewrite_model(&not_json, "m"), not_json);
+        let array = br#"[1,2,3]"#;
+        assert_eq!(rewrite_model(array, "m"), array.to_vec());
     }
 
     #[test]

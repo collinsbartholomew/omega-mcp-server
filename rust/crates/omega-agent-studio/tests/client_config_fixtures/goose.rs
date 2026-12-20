@@ -139,7 +139,10 @@ fn the_writer_emits_provider_files_in_the_vendored_shape() {
 
 /// goose's own path rule is its config directory plus `custom_providers`, and
 /// goose deliberately ignores `XDG_CONFIG_HOME` for it. The port must not
-/// substitute an XDG path a goose install would never read.
+/// substitute an XDG path a goose install would never read. The relocation is
+/// `GOOSE_PATH_ROOT` — the variable goose documents, and the one
+/// `recovery::adapters::goose` declares — not the `GOOSE_CONFIG_ROOT` the Go
+/// port invented.
 #[test]
 fn the_goose_path_is_the_one_goose_itself_resolves() {
     let schema = crate::support::fixture("goose", "schema.declarative-providers.rs");
@@ -150,7 +153,7 @@ fn the_goose_path_is_the_one_goose_itself_resolves() {
 
     let mut env = crate::support::EnvGuard::new(&[
         ("XDG_CONFIG_HOME", "/xdg/config"),
-        ("GOOSE_CONFIG_ROOT", ""),
+        ("GOOSE_PATH_ROOT", ""),
     ]);
     assert_eq!(
         paths::goose_providers_dir("/home/operator"),
@@ -158,11 +161,20 @@ fn the_goose_path_is_the_one_goose_itself_resolves() {
         "goose ignores XDG_CONFIG_HOME for its config dir, so the port must too"
     );
 
-    env.redirect("GOOSE_CONFIG_ROOT", "/opt/goose");
+    env.redirect("GOOSE_PATH_ROOT", "/opt/goose");
     assert_eq!(
         paths::goose_providers_dir("/home/operator"),
         "/opt/goose/custom_providers",
-        "GOOSE_CONFIG_ROOT still wins, the way goose resolves it"
+        "GOOSE_PATH_ROOT still wins, the way goose resolves it"
+    );
+
+    // goose's `validated_path_root` ignores a relative root, so the writer
+    // must not follow one either (docs/software/goose/behaviours.md).
+    env.redirect("GOOSE_PATH_ROOT", "opt/goose");
+    assert_eq!(
+        paths::goose_providers_dir("/home/operator"),
+        "/home/operator/.config/goose/custom_providers",
+        "a relative GOOSE_PATH_ROOT is ignored by goose and by the port"
     );
 
     let _ = expand_home("/home/operator", "");

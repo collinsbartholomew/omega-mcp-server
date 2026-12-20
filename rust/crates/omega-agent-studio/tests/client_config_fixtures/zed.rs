@@ -127,8 +127,8 @@ fn the_operators_own_settings_survive_and_the_writer_is_idempotent() {
 /// The Linux path the port resolves is the one the operator's inventory records.
 #[test]
 fn the_zed_path_is_the_one_the_inventory_records() {
-    // Zed ignores the lookup argument, exactly like the Go signature; the
-    // resolution is the XDG config dir under home on Linux.
+    // With a lookup that answers nothing, the resolution is the XDG-style
+    // config dir under home on Linux.
     let row = inventory("Zed");
     let documented = expand_home(
         &crate::support::first_path_token(&row.linux_path),
@@ -138,5 +138,20 @@ fn the_zed_path_is_the_one_the_inventory_records() {
     assert_eq!(
         resolved, documented,
         "software.40.md records {documented:?} for Zed on Linux"
+    );
+
+    // With `XDG_CONFIG_HOME` set, Zed reads from there and the port must
+    // resolve there too: `docs/software/zed/behaviours.md` records the
+    // user settings as `$XDG_CONFIG_HOME/zed/settings.json`.
+    let xdg = paths::zed_settings_path("/home/operator", &|key: &str| {
+        if key == "XDG_CONFIG_HOME" {
+            "/xdg/config".to_string()
+        } else {
+            String::new()
+        }
+    });
+    assert_eq!(
+        xdg, "/xdg/config/zed/settings.json",
+        "an operator with XDG_CONFIG_HOME set runs Zed against that base"
     );
 }

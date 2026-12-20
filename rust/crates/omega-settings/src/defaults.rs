@@ -116,7 +116,7 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         state_dir,
         goose: crate::settings::Goose {
             // The platform-aware resolver, not a hand-rolled Unix path: it
-            // honours `GOOSE_CONFIG_ROOT` and answers
+            // honours `GOOSE_PATH_ROOT` and answers
             // `%APPDATA%\Block\goose\config\custom_providers` on Windows, the
             // same directory `clients.goose.dir` below resolves to.
             config_dir: goose_providers_dir(home),
@@ -1680,7 +1680,11 @@ mod software {
             slug: "zed",
             name: "Zed",
             linux: "~/.config/zed/settings.json",
-            darwin: "~/Library/Application Support/Zed/settings.json",
+            // Zed's config dir is `~/.config/zed` on macOS too (its own
+            // `config_dir()`, as recorded in `docs/software/zed/behaviours.md`);
+            // `~/Library/Application Support/Zed` is the data tree and a write
+            // there lands in a directory Zed never reads as settings.
+            darwin: "~/.config/zed/settings.json",
             windows: "%APPDATA%\\Zed\\settings.json",
             format: "json",
             mcp_key: "context_servers",
@@ -2975,6 +2979,19 @@ mod inventory {
         assert_eq!(enabled, 23, "the writable, file-channel clients");
         // The documented uniqueness cases (rule 6), each pinned to its key.
         assert_eq!(software("zed").mcp_key, "context_servers");
+        // Zed's macOS column is the config dir, not the data dir: Zed's own
+        // `config_dir()` is `~/.config/zed` on every non-Windows platform
+        // (`docs/software/zed/behaviours.md`), and the README's
+        // `~/Library/Application Support/Zed` is a directory Zed never reads
+        // as settings. The row must agree with `paths::zed_settings_path`.
+        assert_eq!(
+            software("zed").config_path_darwin,
+            "~/.config/zed/settings.json"
+        );
+        assert_eq!(
+            software("zed").config_path_darwin,
+            software("zed").config_path_linux
+        );
         assert_eq!(software("goose").mcp_key, "extensions");
         assert_eq!(software("codex-cli").mcp_key, "mcp_servers");
         assert_eq!(software("crush").mcp_key, "mcp");
