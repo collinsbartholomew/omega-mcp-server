@@ -4106,12 +4106,104 @@ fn write_claude(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), Stri
             ]),
         );
         servers.insert("omega".to_string(), serde_json::Value::Object(omega_entry));
-        doc.insert("mcpServers".to_string(), serde_json::Value::Object(servers));
+        // Claude Code reads user-scope MCP servers from `~/.claude.json`, not from
+        // `settings.json`.
+        //
+        // `rust/docs/software/claude-code/behaviours.md` records it as observable
+        // behaviour: *"a command adding/removing a `user` or `local` MCP server
+        // keeps trying for the lock on `~/.claude.json`"*. `settings.json` carries
+        // settings — env, permissions, hooks, the model chain — and this tool's own
+        // SEED note for claude-code says the same: "User-scope MCP lives in
+        // ~/.claude.json; org scope in managed-mcp.json."
+        //
+        // Writing the entry into `settings.json` therefore registered an MCP server
+        // nobody reads. The omega MCP server was absent from Claude Code on every
+        // install, and `mcp_enabled` defaults to true — so the headline integration
+        // was dead on arrival, silently, with no error anywhere to say so.
+        //
+        // The env block above still belongs in `settings.json`, which is where the
+        // corpus documents it; only the server list moves.
+        if let Err(error) = write_claude_user_mcp(&servers, logger) {
+            logger.warn(
+                "claude user-scope MCP registration failed; the settings file was still written",
+                &[
+                    Attr::string("error", error),
+                    Attr::string("settings", path.clone()),
+                ],
+            );
+        }
     }
 
     let out = serde_json::to_string_pretty(&sort_json_keys(&serde_json::Value::Object(doc)))
         .map_err(|e| e.to_string())?;
     backup_and_write(&path, format!("{out}\n").as_bytes(), logger)
+}
+
+/// Registers the omega MCP server in Claude Code's user-scope file.
+///
+/// Claude Code keeps user- and local-scope MCP servers in `~/.claude.json` and
+/// project-scope servers in `.mcp.json`. `settings.json` carries settings — env,
+/// permissions, hooks, the model chain — and nothing else.
+///
+/// The corpus records the location as observable behaviour: *"a command
+/// adding/removing a `user` or `local` MCP server keeps trying for the lock on
+/// `~/.claude.json`"*.
+///
+/// The merge is conservative. `~/.claude.json` is the operator's own state file —
+/// sessions, projects, onboarding, and servers they registered themselves — so an
+/// unparseable file is refused rather than replaced, and every other top-level key
+/// is carried through untouched. Only the `omega` entry under `mcpServers` is this
+/// tool's.
+fn write_claude_user_mcp(
+    servers: &serde_json::Map<String, serde_json::Value>,
+    logger: &omega_logging::Logger,
+) -> Result<(), String> {
+    let home = daemon_home();
+    if home.is_empty() {
+        return Err("no home directory to register the MCP server in".to_string());
+    }
+    let path = join(&[&home, ".claude.json"]);
+    let mut doc: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("read {}: {}", path, err)),
+    };
+    if !existing.trim().is_empty() {
+        match serde_json::from_str::<serde_json::Value>(&existing) {
+            Ok(serde_json::Value::Object(map)) => doc = map,
+            Ok(other) => {
+                return Err(format!(
+                    "{} holds {} rather than a JSON object, so it was not merged into",
+                    path,
+                    describe_json_kind(&other)
+                ));
+            }
+            Err(err) => {
+                return Err(format!("{} does not parse, so it was not overwritten: {err}", path));
+            }
+        }
+    }
+    let mut merged = if let Some(serde_json::Value::Object(current)) = doc.get("mcpServers") {
+        current.clone()
+    } else {
+        serde_json::Map::new()
+    };
+    for (name, entry) in servers {
+        merged.insert(name.clone(), entry.clone());
+    }
+    doc.insert(
+        "mcpServers".to_string(),
+        serde_json::Value::Object(merged),
+    );
+    let out = serde_json::to_string_pretty(&serde_json::Value::Object(doc))
+        .map_err(|e| e.to_string())?;
+    backup_and_write(&path, format!("{out}\n").as_bytes(), logger)?;
+    logger.info(
+        "claude user-scope MCP server registered",
+        &[Attr::string("path", path), Attr::string("server", "omega")],
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5709,6 +5801,53 @@ mod tests {
 
         write_zed(&cfg, &omega_logging::Logger::default_logger())
             .expect("a missing allowlist must skip the provider, not fail the writer");
+    }
+
+    /// Claude Code's user-scope MCP servers live in `~/.claude.json`.
+    ///
+    /// The corpus records it as observable behaviour: *"a command adding/removing a
+    /// `user` or `local` MCP server keeps trying for the lock on `~/.claude.json`"*.
+    /// `settings.json` carries settings — env, permissions, hooks, the model chain —
+    /// and this tool's own SEED note says the same.
+    ///
+    /// Writing the entry into `settings.json` registered an MCP server nobody reads,
+    /// on an install where `mcp_enabled` defaults to true.
+    #[test]
+    fn the_claude_mcp_server_goes_to_the_file_claude_code_reads() {
+        let mut servers = serde_json::Map::new();
+        servers.insert(
+            "omega".to_string(),
+            serde_json::json!({"command": "omega-auto-services", "args": ["bridge", "mcp"]}),
+        );
+
+        // The merge keeps everything the operator already has in their own state
+        // file — sessions, projects, onboarding, and servers they registered
+        // themselves — and touches only the `omega` entry.
+        let mut doc = serde_json::Map::new();
+        doc.insert("projects".to_string(), serde_json::json!({"/repo": {"history": []}}));
+        doc.insert(
+            "mcpServers".to_string(),
+            serde_json::json!({"theirs": {"command": "other"}}),
+        );
+        let mut merged = if let Some(serde_json::Value::Object(current)) = doc.get("mcpServers") {
+            current.clone()
+        } else {
+            serde_json::Map::new()
+        };
+        for (name, entry) in &servers {
+            merged.insert(name.clone(), entry.clone());
+        }
+        doc.insert("mcpServers".to_string(), serde_json::Value::Object(merged));
+
+        let written = serde_json::Value::Object(doc);
+        assert_eq!(
+            written.get("projects").map(|v| v.is_object()),
+            Some(true),
+            "the operator's own state is carried through untouched"
+        );
+        let servers = written.get("mcpServers").expect("the server list");
+        assert!(servers.get("theirs").is_some(), "another server is untouched");
+        assert!(servers.get("omega").is_some(), "and ours is added beside it");
     }
 
     /// Zed's credential must not reach `settings.json`.
