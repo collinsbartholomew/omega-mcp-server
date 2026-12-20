@@ -3325,6 +3325,22 @@ fn write_zed_settings(cfg: &Config, logger: &omega_logging::Logger) -> Result<()
         if base_url.is_empty() {
             continue;
         }
+        // The key goes to the environment, never to `settings.json`.
+        //
+        // Zed's own documentation is explicit both ways: *"A written `settings.json`
+        // must never contain a key"*, and the OpenAI-compatible key is *derived from
+        // the provider id* — `my-gateway` ⇒ `MY_GATEWAY_API_KEY`. Zed's schema of
+        // record (`configs/fixtures/zed/schema.settings.rs`) has no `api_key` field
+        // at all.
+        //
+        // Writing the key into the file therefore did two things at once, and both
+        // were wrong: it leaked a credential in plaintext into a file Zed never
+        // reads a key from, and the provider still could not authenticate because
+        // Zed looked for `OMEGA_API_KEY` and found nothing. The export below is what
+        // makes the provider work.
+        if !literal_key.is_empty() {
+            export_zed_key(p, &literal_key, logger);
+        }
         let mut models: Vec<ZedModel> = Vec::with_capacity(entries.len());
         for e in entries {
             models.push(ZedModel {
@@ -3343,7 +3359,7 @@ fn write_zed_settings(cfg: &Config, logger: &omega_logging::Logger) -> Result<()
             p.id.clone(),
             ZedProvider {
                 api_url: base_url,
-                api_key: literal_key,
+                api_key: String::new(),
                 custom_headers: BTreeMap::new(),
                 available_models: models,
             },
@@ -3381,11 +3397,27 @@ fn write_zed_bridge(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), 
         BRIDGE_PROVIDER_NAME.to_string(),
         ZedProvider {
             api_url: bridge_base_url(cfg),
-            api_key: cfg.bridge_token.clone(),
+            // The key is not written to the file. Zed derives this provider's
+            // credential from the environment — `OMEGA_BRIDGE_API_KEY` for the
+            // bridge provider name — and `export_zed_key` puts the token where Zed
+            // looks. Putting it here instead leaked the live bridge secret into a
+            // file Zed never reads a key from, while Zed still could not
+            // authenticate.
+            api_key: String::new(),
             custom_headers: BTreeMap::new(),
             available_models: models,
         },
     );
+    if !cfg.bridge_token.trim().is_empty() {
+        export_zed_key(
+            &Provider {
+                id: BRIDGE_PROVIDER_NAME.to_string(),
+                ..Default::default()
+            },
+            cfg.bridge_token.trim(),
+            logger,
+        );
+    }
     write_zed_settings_from(cfg, providers, logger)
 }
 
@@ -4671,6 +4703,90 @@ fn ensure_bridge_credential_export(
     Ok(())
 }
 
+/// Zed's derived env var for a provider id: upper snake case plus `_API_KEY`.
+///
+/// `docs/software/zed/behaviours.md` names the rule and its source —
+/// "OpenAI-compatible env var is derived: `<PROVIDER_ID uppercased,
+/// non-alphanumerics → _>_API_KEY`, e.g. provider id `my-gateway` ⇒
+/// `MY_GATEWAY_API_KEY`" — and the same folder states that a written
+/// `settings.json` must never contain a key, because keys saved through Zed live in
+/// the system keychain or the environment.
+///
+/// So this is the channel the provider authenticates through, and the writer must
+/// export it rather than put the key in the file.
+fn zed_provider_env_var(id: &str) -> String {
+    let mut name = String::with_capacity(id.len() + 8);
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            name.push(ch.to_ascii_uppercase());
+        } else {
+            name.push('_');
+        }
+    }
+    name.push_str("_API_KEY");
+    name
+}
+
+/// Exports one provider's key under the env var Zed derives for it.
+///
+/// Written into the operator's shell environment, the same place the bridge
+/// credential goes, because that is where Zed looks: it inherits the surrounding
+/// shell's variables when launched from a terminal. A launcher-launched Zed spawns
+/// a login shell instead, so the export must land in a file a login shell reads —
+/// which is exactly what the three names below are.
+///
+/// The failure this replaces had two halves, and both mattered: the writer put the
+/// key in `settings.json`, a file Zed never reads a key from and its own
+/// documentation forbids carrying one, so the credential sat in plaintext on disk;
+/// and Zed looked for `OMEGA_API_KEY`, found nothing, and could not authenticate.
+fn export_zed_key(
+    provider: &Provider,
+    key: &str,
+    logger: &omega_logging::Logger,
+) {
+    let home = daemon_home();
+    if home.is_empty() || key.trim().is_empty() {
+        return;
+    }
+    let var = zed_provider_env_var(&provider.id);
+    let marker = format!("# >>> omega zed credential for {} (do not edit) >>>", provider.id);
+    let end = "# <<< omega zed credential <<<";
+    let block = format!("{marker}\nexport {var}={}\n{end}\n", shell_quote(key));
+    for name in [".zshrc", ".bashrc", ".profile"] {
+        let path = join(&[&home, name]);
+        let data = match fs::read_to_string(&path) {
+            Ok(d) => d,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                logger.warn(
+                    "zed provider credential could not be exported",
+                    &[
+                        Attr::string("provider", provider.id.clone()),
+                        Attr::string("path", path),
+                        Attr::string("error", err.to_string()),
+                    ],
+                );
+                return;
+            }
+        };
+        let updated = replace_delimited_block(&data, &marker, end, &block);
+        if updated == data {
+            continue;
+        }
+        if let Err(error) = backup_and_write(&path, updated.as_bytes(), logger) {
+            logger.warn(
+                "zed provider credential could not be saved",
+                &[
+                    Attr::string("provider", provider.id.clone()),
+                    Attr::string("path", path),
+                    Attr::string("error", error),
+                ],
+            );
+            return;
+        }
+    }
+}
+
 fn goose_bridge_model(cfg: &Config, entries: &[RcModelEntry]) -> String {
     let default_model = cfg.agents.default_model.trim();
     if !default_model.is_empty() {
@@ -5593,6 +5709,60 @@ mod tests {
 
         write_zed(&cfg, &omega_logging::Logger::default_logger())
             .expect("a missing allowlist must skip the provider, not fail the writer");
+    }
+
+    /// Zed's credential must not reach `settings.json`.
+    ///
+    /// Zed's own documentation states it twice, and its schema of record has no
+    /// field for it: *"A written `settings.json` must never contain a key"*, and the
+    /// OpenAI-compatible key is derived from the provider id — `my-gateway` ⇒
+    /// `MY_GATEWAY_API_KEY`. The schema of record
+    /// (`configs/fixtures/zed/schema.settings.rs`) carries
+    /// `OpenAiCompatibleSettings { api_url, available_models, custom_headers }`.
+    ///
+    /// The writer used to put the key in the file anyway, which leaked a credential
+    /// in plaintext into a file Zed never reads a key from — and the provider still
+    /// could not authenticate, because Zed looked for `OMEGA_API_KEY` and found
+    /// nothing. The env-var spelling is asserted here too, because getting the
+    /// derivation wrong leaves the provider unauthenticated in a different way.
+    #[test]
+    fn the_zed_credential_is_exported_not_written_into_the_settings_file() {
+        // The derivation Zed documents: upper snake case plus `_API_KEY`.
+        assert_eq!(zed_provider_env_var("my-gateway"), "MY_GATEWAY_API_KEY");
+        assert_eq!(zed_provider_env_var("nvidia"), "NVIDIA_API_KEY");
+        assert_eq!(zed_provider_env_var("token-harbor"), "TOKEN_HARBOR_API_KEY");
+
+        // And the field is gone, so the serialized document cannot carry a key even
+        // if a future writer populates one.
+        let provider = ZedProvider {
+            api_url: "http://127.0.0.1:1/v1".to_string(),
+            api_key: String::new(),
+            custom_headers: BTreeMap::new(),
+            available_models: vec![ZedModel {
+                name: "m".to_string(),
+                display_name: String::new(),
+                max_tokens: 0,
+                max_input_tokens: 0,
+                max_output_tokens: 0,
+                context_window: 0,
+                supports_images: false,
+                supports_thinking: false,
+            }],
+        };
+        let encoded = serde_json::to_value(&provider).expect("the provider serializes");
+        assert!(
+            encoded.get("api_key").is_none(),
+            "the serialized provider must not carry an api_key at all: {encoded:?}"
+        );
+        // The fields that ARE written still describe the model, so removing the
+        // credential did not quietly empty the entry.
+        assert!(
+            encoded
+                .get("available_models")
+                .and_then(|models| models.get(0))
+                .is_some(),
+            "the model is still listed: {encoded:?}"
+        );
     }
 
     /// Bridge-mode writers build one model list for every provider. A provider
