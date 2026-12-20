@@ -532,15 +532,27 @@ pub(crate) fn post(
         // raising it for a slow-first-token provider got no effect at all — invisible
         // because the default is also 30s, which is what the builder hard-codes.
         //
-        // `timeout_recv_body` is the other half: a stream that delivers headers and
-        // then stalls would hold the client connection and one of the
-        // `max_connections` slots for as long as the peer allowed.
+        // NO body timeout on a stream, and that is deliberate.
+        //
+        // One was added here — ninety seconds — to stop a stalled stream holding
+        // a connection slot, and it is what turned a working stream into the
+        // client's `Stream Transport Error`. A reasoning model thinks before its
+        // first chunk, and the pause between chunks is not the transfer stalling:
+        // ninety seconds of silence from a model working through a long problem is
+        // normal, and cutting the stream there ends the client's turn mid-answer
+        // with a transport error the operator cannot act on.
+        //
+        // The header bound above is the one that matters and it is still here: an
+        // account that accepts a connection and never answers headers is cut at
+        // `header_budget`. Once headers arrive the provider IS streaming, and how
+        // long a model may think between chunks is the provider's business, not the
+        // bridge's. The `max_connections` slot is held for the life of the stream,
+        // which is what a connection slot is for.
         agents
             .streaming
             .post(url)
             .config()
             .timeout_recv_response(Some(header_budget.min(budget)))
-            .timeout_recv_body(Some(HEADER_STALL_BOUND))
     } else {
         agents
             .buffered

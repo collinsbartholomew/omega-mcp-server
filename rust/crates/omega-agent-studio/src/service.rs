@@ -1204,12 +1204,16 @@ fn classify_input_refusal(status: u16, body: &[u8]) -> Result<(), InputRefusal> 
         "input is too long",
     ];
     if CONTEXT_WORDS.iter().any(|word| text.contains(word)) {
-        return Err(InputRefusal::Refused);
+        // The refusal often STATES the ceiling, and that is the best answer there
+        // is: the provider's own number, in one call, rather than a search that
+        // narrows to within a step. NVIDIA answers
+        // `details.limit: 262144` beside "maximum context length is 262144 tokens".
+        return Err(InputRefusal::Refused(stated_context_limit(body)));
     }
     // 413 is the transport's own "this is too large", which is a refusal about
     // the request size even when the body says nothing useful.
     if status == 413 {
-        return Err(InputRefusal::Refused);
+        return Err(InputRefusal::Refused(stated_context_limit(body)));
     }
     Err(InputRefusal::Unknown)
 }
@@ -1267,7 +1271,13 @@ fn probe_input_ceiling(send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>) 
                     return Some((low as i64) / CHARS_PER_TOKEN);
                 }
             }
-            Err(InputRefusal::Refused) => {
+            // The refusal STATES the ceiling — NVIDIA answers `details.limit`.
+            // One call and the number is the provider's own: no search can beat
+            // it, because a search only narrows to within a step. Return it.
+            Err(InputRefusal::Refused(Some(limit))) => {
+                return Some(limit);
+            }
+            Err(InputRefusal::Refused(None)) => {
                 high = Some(size);
                 break;
             }
@@ -1288,7 +1298,8 @@ fn probe_input_ceiling(send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>) 
         while probe > 0 {
             match send(probe) {
                 Ok(()) => return Some((probe as i64) / CHARS_PER_TOKEN),
-                Err(InputRefusal::Refused) => probe /= 2,
+                Err(InputRefusal::Refused(Some(limit))) => return Some(limit),
+                Err(InputRefusal::Refused(None)) => probe /= 2,
                 Err(InputRefusal::Unknown) => return None,
             }
         }
@@ -1306,7 +1317,8 @@ fn probe_input_ceiling(send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>) 
         let middle = low_chars + gap / 2;
         match send(middle) {
             Ok(()) => low_chars = middle,
-            Err(InputRefusal::Refused) => high_chars = middle,
+            Err(InputRefusal::Refused(Some(limit))) => return Some(limit),
+            Err(InputRefusal::Refused(None)) => high_chars = middle,
             Err(InputRefusal::Unknown) => break,
         }
     }
@@ -1320,8 +1332,54 @@ fn probe_input_ceiling(send: &mut dyn FnMut(usize) -> Result<(), InputRefusal>) 
 /// a refusal would record a bound the provider never stated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputRefusal {
-    Refused,
+    /// The prompt was too long for the model.
+    ///
+    /// NVIDIA states the real ceiling in the same answer, so the bound comes with
+    /// the refusal and the search stops here:
+    /// `{"message":"This model's maximum context length is 262144 tokens. However,
+    /// your messages resulted in 500043 tokens." …,
+    /// "details":{"type":"context_length","limit":262144,"actual":500043}}`.
+    /// One call, and the number is the provider's own — better than any search,
+    /// which only narrows to within a step.
+    Refused(Option<i64>),
     Unknown,
+}
+
+/// The context ceiling a refusal STATES, when the body carries one.
+///
+/// Read from the structured field first — `details.limit` is what NVIDIA answers
+/// with — and only then from the prose, because a number in a sentence is a
+/// fallback for a provider that does not carry the field and not the primary
+/// reading.
+///
+/// Verified against the live endpoint: a prompt of 500043 tokens to a model whose
+/// ceiling is 262144 answered 400 with `details.limit: 262144`. A prompt above the
+/// window is the cheapest way to learn the window: the refusal names it.
+fn stated_context_limit(body: &[u8]) -> Option<i64> {
+    if let Ok(parsed) = json::parse(body) {
+        if let Some(limit) = parsed
+            .get("details")
+            .and_then(|details| details.get("limit"))
+            .and_then(|value| value.as_i64())
+        {
+            if limit > 0 {
+                return Some(limit);
+            }
+        }
+    }
+    // The prose form: "maximum context length is 262144 tokens". A number in the
+    // sentence, read only when the structured field is absent.
+    let text = String::from_utf8_lossy(body).to_lowercase();
+    let marker = "maximum context length is";
+    let start = text.find(marker).map(|at| at + marker.len())?;
+    let rest = &text[start..];
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let limit: i64 = digits.parse().ok()?;
+    (limit > 0).then_some(limit)
 }
 
 fn classify_output_ceiling(status: u16, body: &[u8]) -> Option<i64> {
@@ -6590,6 +6648,49 @@ mod tests {
     /// request or the endpoint. Reading any of them as a refusal would record a
     /// bound the provider never stated, which is how a search ends up measuring the
     /// wrong thing and the fold recording it as a measurement.
+    /// The ceiling comes out of the refusal, in the provider's own number.
+    ///
+    /// This is the answer to the context-window gap, and it is one call rather
+    /// than a search. Verified against the live endpoint: a prompt of 500043
+    /// tokens to a model whose ceiling is 262144 answered 400 with the limit in
+    /// BOTH the prose and a structured field.
+    #[test]
+    fn a_context_refusal_carries_the_ceiling_the_provider_states() {
+        // The exact body NVIDIA returned, live, for an over-window prompt.
+        let live = br#"{"message":"This model's maximum context length is 262144 tokens. However, your messages resulted in 500043 tokens. Please reduce the length of the messages.","type":"Bad Request","code":400,"details":{"type":"context_length","limit":262144,"actual":500043}}"#;
+        assert_eq!(
+            stated_context_limit(live),
+            Some(262_144),
+            "the structured field is the reading"
+        );
+        assert!(
+            matches!(
+                classify_input_refusal(400, live),
+                Err(InputRefusal::Refused(Some(262_144)))
+            ),
+            "a refusal that states the limit hands the limit back with it"
+        );
+
+        // The prose form, for a provider that carries no structured field: the
+        // number after "maximum context length is".
+        let prose = br#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#;
+        assert_eq!(stated_context_limit(prose), Some(8_192));
+
+        // A refusal that states nothing still refuses: the search then applies.
+        let silent = br#"{"error":{"message":"Input is too long for the context window"}}"#;
+        assert_eq!(stated_context_limit(silent), None);
+        assert!(matches!(
+            classify_input_refusal(400, silent),
+            Err(InputRefusal::Refused(None))
+        ));
+
+        // A refusal about something else states no ceiling either.
+        assert_eq!(
+            stated_context_limit(br#"{"error":{"message":"rate limited"}}"#),
+            None
+        );
+    }
+
     #[test]
     fn only_a_refusal_about_the_context_counts_as_the_bound() {
         // What every family the corpus documents says when the prompt is too long.
@@ -6599,19 +6700,21 @@ mod tests {
             r#"{"error":{"message":"Input is too long for the context window"}}"#,
             r#"{"error":{"message":"exceeds the maximum context length"}}"#,
         ] {
-            assert_eq!(
-                classify_input_refusal(400, body.as_bytes()),
-                Err(InputRefusal::Refused),
+            assert!(
+                matches!(
+                    classify_input_refusal(400, body.as_bytes()),
+                    Err(InputRefusal::Refused(_))
+                ),
                 "a refusal about the context is the bound: {body}"
             );
         }
 
         // A 413 is the transport's own "too large", which is about the request
         // size even when the body says nothing useful.
-        assert_eq!(
+        assert!(matches!(
             classify_input_refusal(413, br#"{"error":"too large"}"#),
-            Err(InputRefusal::Refused)
-        );
+            Err(InputRefusal::Refused(_))
+        ));
 
         // What NVIDIA actually answers for an oversized prompt, verified against
         // the live endpoint rather than assumed: a router overload. It says nothing
