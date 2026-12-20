@@ -514,6 +514,36 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
             ),
         },
     });
+    // --- Venice's 402 is an x402 payment CHALLENGE, not an insufficient
+    // balance.
+    //
+    // VENICE/status-codes.md: "402 on Venice is *not* an insufficient-balance
+    // answer. It is an x402 payment challenge" — the answer carries a
+    // PAYMENT-REQUIRED header with the payment options, and "the caller is
+    // expected to sign a payment and retry the *same* request". The generic
+    // 402 row tells the operator to "top up the account or fix the key"; the
+    // corpus falsifies that: there is no account to top up and no key to fix
+    // on the x402 path (PROVIDER-STATUS-CROSSCHECK.md finding 6). The family's
+    // other row — the 401 nonce one above — is the same x402 path.
+    rows.push(FamilyStatusRule {
+        family: Some("venice".to_string()),
+        when: RuleMatch {
+            status: Some(402),
+            ..Default::default()
+        },
+        then: RuleOutcome {
+            clearer: Clearer::Operator,
+            scope: Some(LimitScope::Account),
+            reason: "x402_payment_challenge".to_string(),
+            action: Some(
+                "choose the Base or Solana payment option, build a PAYMENT-SIGNATURE header from the PAYMENT-REQUIRED challenge details, and retry the same request — there is no account to top up: sending USDC straight to the payTo address adds no credit"
+                    .to_string(),
+            ),
+            destination: Some(
+                "https://docs.venice.ai/guides/integrations/x402-venice-api.md".to_string(),
+            ),
+        },
+    });
     // --- STABILITY's 403 is a moderation verdict, not a credential refusal.
     //
     // STABILITY/status-codes.md: "The request was flagged by content
@@ -581,15 +611,21 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
     // --- Anthropic's org/workspace spend limit arrives as a 400.
     //
     // Same corpus row: a 400 whose message is "You have reached your specified
-    // API usage limits…" (org) or "…workspace API usage limits…" (workspace)
-    // means raise or remove the spend limit. The table files a 400 as the
-    // caller's to fix, so the agent "fixes" a well-formed request and resends
-    // it into the same wall.
+    // API usage limits…" (org) or "You have reached your specified workspace
+    // API usage limits…" (workspace) means raise or remove the spend limit.
+    // The table files a 400 as the caller's to fix, so the agent "fixes" a
+    // well-formed request and resends it into the same wall.
+    //
+    // The matcher is the phrase BOTH forms share — "api usage limits" — not the
+    // org wording: the workspace form inserts "workspace" between "specified"
+    // and "API", so the org substring never matches it, and the workspace cap
+    // fell to the generic table as a caller error (PROVIDER-STATUS-CROSSCHECK.md
+    // finding 1).
     rows.push(FamilyStatusRule {
         family: Some("anthropic".to_string()),
         when: RuleMatch {
             status: Some(400),
-            message: Some("reached your specified API usage limits".to_string()),
+            message: Some("api usage limits".to_string()),
             ..Default::default()
         },
         then: RuleOutcome {
@@ -627,12 +663,20 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
             destination: None,
         },
     });
-    // --- COARENA's explicit do-not-retry marker.
+    // --- COARENA's daily quota window: a stated reset that rolls on its own.
     //
-    // COARENA/status-codes.md: `429 insufficient_quota` ("Today's free usage is
-    // used up") answers with `x-should-retry: false` — "the explicit
-    // do-not-retry marker", "not retryable today". The marker is a header VALUE,
-    // which is why `header_is` exists in the match language.
+    // COARENA/status-codes.md lists `insufficient_quota` ("Today's free usage
+    // is used up") under TRANSIENT OVERLOAD ("retry after the stated wait"):
+    // the daily free-usage allowance "resets at 00:00 UTC", and the answer adds
+    // `x-should-retry: false` — "not retryable TODAY". The marker is a header
+    // VALUE, which is why `header_is` exists in the match language: it separates
+    // the daily-window refusal from the retryable 429. But it governs retrying
+    // today, not who clears the condition — the window rolls on its own, so by
+    // the table's own discipline (HMS `daily_quota_exceeded`, ZHIPU 1308/1310,
+    // QIANFAN coding-plan quotas: stated window that rolls over → Time) this is
+    // Time at Account scope. The action that shipped here — "top up the quota"
+    // — was Coarena's *402* remedy, not a documented one for this code
+    // (PROVIDER-STATUS-CROSSCHECK.md finding 3).
     rows.push(FamilyStatusRule {
         family: Some("coarena".to_string()),
         when: RuleMatch {
@@ -641,13 +685,39 @@ fn build_shipped_rows() -> Vec<FamilyStatusRule> {
             ..Default::default()
         },
         then: RuleOutcome {
-            clearer: Clearer::Operator,
+            clearer: Clearer::Time,
             scope: Some(LimitScope::Account),
             reason: "insufficient_quota".to_string(),
-            action: Some(
-                "top up the quota; the provider marked this answer do-not-retry".to_string(),
-            ),
+            action: None,
             destination: None,
+        },
+    });
+    // --- Fireworks' 412: a suspended account is an operator hard block, not
+    // the caller's to fix.
+    //
+    // FIREWORKS/status-codes.md: `412` — "Account is suspended or there's an
+    // issue with account status. This error also occurs when attempting to
+    // invoke a LoRA model that failed to load." PERMANENT REJECTION with an
+    // active remedy. No row existed and the bare table files 412 as
+    // Clearer::Caller ("everything else is the caller's to fix"), so every
+    // request to a dead account was told to "fix the payload". The requesty
+    // 412 row is the precedent: the bare table misfiles an account block as
+    // the caller's problem (PROVIDER-STATUS-CROSSCHECK.md finding 2).
+    rows.push(FamilyStatusRule {
+        family: Some("fireworks".to_string()),
+        when: RuleMatch {
+            status: Some(412),
+            ..Default::default()
+        },
+        then: RuleOutcome {
+            clearer: Clearer::Operator,
+            scope: Some(LimitScope::Account),
+            reason: "account_suspended".to_string(),
+            action: Some(
+                "check account status and billing; for a LoRA model, verify the upload and compatibility; contact Fireworks support if persistent"
+                    .to_string(),
+            ),
+            destination: Some("https://docs.fireworks.ai/guides/inference-error-codes".to_string()),
         },
     });
     // --- The audited transcriptions (D-018 / D-019): one tuple per documented
@@ -2331,7 +2401,11 @@ pub enum StreamOutcome {
     Failed(&'static str),
     /// The stream ended having carried no `data:` frame at all: the provider
     /// answered 200 and streamed nothing, which is the streamed shape of the
-    /// silent-200 defence (`upstream.rs — carries_completion`).
+    /// silent-200 defence (`upstream.rs — carries_completion`). Only ever
+    /// reached for a response that IS an event stream: a buffered completion
+    /// relayed through the streaming branch — a provider that falls back to
+    /// JSON for a `stream:true` request — carries no frames by nature and
+    /// must never bench the pair for it.
     NoFrames,
 }
 
@@ -2357,17 +2431,33 @@ pub struct StreamTap<R: Read> {
     frames: usize,
     failure: Option<StreamOutcome>,
     reported: bool,
+    /// Whether the response relayed through this tap IS an event stream
+    /// (`upstream.is_event_stream()`). The `NoFrames` verdict — "the provider
+    /// answered 200 and streamed nothing" — only describes a real stream: a
+    /// buffered JSON completion routed through the streaming branch (a
+    /// provider that falls back to JSON for a `stream:true` request) carries
+    /// no `data:` frames by nature, and benching the pair for that would
+    /// stand down an account that is serving perfectly well (REAL-WORLD-CHAT
+    /// D2). The tap still learns mid-stream error frames either way, but with
+    /// the flag false an ended body that carried no frames reads as Healthy,
+    /// not NoFrames.
+    event_stream: bool,
     on_outcome: Option<Box<dyn FnOnce(&StreamOutcome) + Send>>,
 }
 
 impl<R: Read> StreamTap<R> {
-    pub fn new(inner: R, on_outcome: impl FnOnce(&StreamOutcome) + Send + 'static) -> Self {
+    pub fn new(
+        inner: R,
+        on_outcome: impl FnOnce(&StreamOutcome) + Send + 'static,
+        event_stream: bool,
+    ) -> Self {
         StreamTap {
             inner,
             line: Vec::new(),
             frames: 0,
             failure: None,
             reported: false,
+            event_stream,
             on_outcome: Some(Box::new(on_outcome)),
         }
     }
@@ -2429,7 +2519,7 @@ impl<R: Read> StreamTap<R> {
             return;
         }
         self.reported = true;
-        let outcome = self.failure.unwrap_or(if self.frames == 0 {
+        let outcome = self.failure.unwrap_or(if self.frames == 0 && self.event_stream {
             StreamOutcome::NoFrames
         } else {
             StreamOutcome::Healthy
@@ -2698,7 +2788,7 @@ mod tests {
             );
         }
         assert!(
-            rows.len() >= 11 + AUDITED_FACTS.len(),
+            rows.len() >= 13 + AUDITED_FACTS.len(),
             "the shipped rows ({}) must carry the hand-written rows plus every audited fact",
             rows.len()
         );
@@ -3397,13 +3487,18 @@ mod tests {
         assert_eq!(download.reason.as_deref(), Some("image_url_undownloadable"));
     }
 
-    /// COARENA's explicit do-not-retry marker — D-018's closure list names it:
-    /// `429 insufficient_quota` ("Today's free usage is used up") answers with
-    /// `x-should-retry: false`, "the explicit do-not-retry marker". The header
-    /// is a VALUE, which is why `header_is` exists in the match language; the
-    /// marker, not the status, is what separates it from the retryable 429.
+    /// COARENA's `insufficient_quota` is the corpus's TRANSIENT OVERLOAD: the
+    /// daily free-usage window rolls over at 00:00 UTC on its own, so the
+    /// `x-should-retry: false` do-not-retry marker — which governs retrying
+    /// TODAY, not who clears the condition — does not make it an operator hard
+    /// block. By the table's own discipline (HMS `daily_quota_exceeded`, ZHIPU
+    /// 1308/1310, QIANFAN coding-plan quotas: stated window that rolls over →
+    /// Time) it is Time at Account scope (PROVIDER-STATUS-CROSSCHECK.md finding
+    /// 3). The header is a VALUE, which is why `header_is` exists in the match
+    /// language; the marker, not the status, is what separates the daily-window
+    /// refusal from the retryable 429.
     #[test]
-    fn coarenas_do_not_retry_marker_is_a_hard_block() {
+    fn coarenas_daily_quota_window_is_time_clear() {
         let headers = vec![("x-should-retry".to_string(), "false".to_string())];
         let body = br#"{"error":{"code":"insufficient_quota","message":"Today's free usage is used up. It resets at 00:00 UTC."}}"#;
         let observation = Observation {
@@ -3414,10 +3509,17 @@ mod tests {
             route: "/chat/completions",
         };
         let verdict = classify(&observation, shipped_family_rules());
-        assert_eq!(verdict.clearer, Clearer::Operator);
-        assert_eq!(verdict.scope, LimitScope::Account);
+        assert_eq!(verdict.clearer, Clearer::Time);
+        assert_eq!(
+            verdict.scope,
+            LimitScope::Account,
+            "the daily allowance is the account's, not the pair's"
+        );
         assert_eq!(verdict.reason.as_deref(), Some("insufficient_quota"));
-        assert!(verdict.action.is_some());
+        assert!(
+            verdict.action.is_none(),
+            "a Time fact carries no operator action — the window rolls on its own"
+        );
 
         // NEGATIVE CONTROL: the same 429 with the marker set to TRUE is the
         // corpus's retryable shape — the generic table's verdict, untouched.
@@ -3445,6 +3547,118 @@ mod tests {
         };
         let verdict = classify(&observation, shipped_family_rules());
         assert_eq!(verdict.clearer, Clearer::Time);
+    }
+
+    /// Anthropic's user-set spend cap arrives as a 400 in TWO message forms —
+    /// the org form and the workspace form — and both are operator hard blocks.
+    /// The workspace form does not contain the org wording ("specified" is
+    /// followed by "workspace", not "API"), so a matcher keyed to the org form
+    /// misses it and the generic table files a well-formed request's refusal as
+    /// the caller's to fix (PROVIDER-STATUS-CROSSCHECK.md finding 1).
+    #[test]
+    fn anthropics_spend_cap_400_catches_org_and_workspace_forms() {
+        for message in [
+            "You have reached your specified API usage limits for your organization. Access resumes at the stated time.",
+            "You have reached your specified workspace API usage limits for this workspace. Access resumes at the stated time.",
+        ] {
+            let body = format!(
+                r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"{message}"}}}}"#
+            );
+            let verdict = verdict("anthropic", 400, body.as_bytes());
+            assert_eq!(verdict.clearer, Clearer::Operator, "{message}");
+            assert_eq!(verdict.scope, LimitScope::Account);
+            assert_eq!(verdict.reason.as_deref(), Some("org_spend_limit_reached"));
+            assert!(
+                verdict.action.is_some(),
+                "{message} must carry the corpus's action"
+            );
+            assert!(
+                verdict.destination.is_some(),
+                "{message} must carry the destination"
+            );
+        }
+        // NEGATIVE CONTROL: a 400 that is not the spend-cap family stays the
+        // caller's to fix, with nothing benched.
+        let plain = verdict(
+            "anthropic",
+            400,
+            br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}"#,
+        );
+        assert_eq!(plain.clearer, Clearer::Caller);
+        assert_eq!(plain.scope, LimitScope::None);
+    }
+
+    /// Fireworks' 412 suspended account: a permanent account-state rejection
+    /// with an active remedy. No row existed, and the bare table filed it as
+    /// the caller's to fix — every request to a dead account was told to "fix
+    /// the payload" (PROVIDER-STATUS-CROSSCHECK.md finding 2). The requesty
+    /// 412 row is the precedent: the bare table misfiles an account block as
+    /// the caller's problem.
+    #[test]
+    fn fireworks_412_suspended_account_is_a_hard_block() {
+        let suspended = verdict(
+            "fireworks",
+            412,
+            br#"{"error":{"message":"Account is suspended or there's an issue with account status."}}"#,
+        );
+        assert_eq!(suspended.clearer, Clearer::Operator);
+        assert_eq!(suspended.scope, LimitScope::Account);
+        assert_eq!(suspended.reason.as_deref(), Some("account_suspended"));
+        assert!(
+            suspended
+                .action
+                .as_deref()
+                .is_some_and(|a| a.contains("account status")),
+            "the corpus's action travels verbatim"
+        );
+        assert!(
+            suspended.destination.is_some(),
+            "the corpus cites the place to act"
+        );
+    }
+
+    /// Venice's 402 is an x402 payment challenge, not an insufficient balance:
+    /// the generic row's "top up the account or fix the key" tells the operator
+    /// to act on an account that does not exist on the x402 path. The row
+    /// carries the corpus's own remedy — sign the PAYMENT-SIGNATURE from the
+    /// PAYMENT-REQUIRED challenge and retry the same request
+    /// (PROVIDER-STATUS-CROSSCHECK.md finding 6).
+    #[test]
+    fn venice_402_is_an_x402_challenge_not_a_balance_error() {
+        let challenge = verdict(
+            "venice",
+            402,
+            br#"{"error":{"message":"Payment required"}}"#,
+        );
+        assert_eq!(challenge.clearer, Clearer::Operator);
+        assert_eq!(challenge.scope, LimitScope::Account);
+        assert_eq!(challenge.reason.as_deref(), Some("x402_payment_challenge"));
+        assert!(
+            challenge
+                .action
+                .as_deref()
+                .is_some_and(|a| a.contains("PAYMENT-SIGNATURE")),
+            "the corpus's x402 remedy travels"
+        );
+        assert!(
+            !challenge
+                .action
+                .as_deref()
+                .is_some_and(|a| a.contains("top up the account")),
+            "the action must not tell the operator to top up an account"
+        );
+        assert_eq!(
+            challenge.destination.as_deref(),
+            Some("https://docs.venice.ai/guides/integrations/x402-venice-api.md")
+        );
+        // NEGATIVE CONTROL: another family's bare 402 keeps the generic
+        // treatment — the row is family-scoped.
+        let other = verdict(
+            "openai",
+            402,
+            br#"{"error":{"message":"Payment required"}}"#,
+        );
+        assert_eq!(other.reason.as_deref(), Some("payment_required"));
     }
 
     /// Hunyuan's billing-state codes (D-018 Q4: "a router that treats all of
