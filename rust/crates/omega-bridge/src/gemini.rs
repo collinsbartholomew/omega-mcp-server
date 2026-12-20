@@ -54,26 +54,6 @@ pub(crate) fn responses_error(
     response
 }
 
-/// anthropic_error renders the Anthropic error envelope so Claude Code can
-/// parse auth failures, invalid requests, and other errors. It mirrors the
-/// shape Go's writeAnthropicError uses.
-pub(crate) fn anthropic_error(status: u16, err_type: &str, message: &str) -> Response {
-    Response::json(
-        status,
-        &JsonValue::obj(vec![
-            ("type", JsonValue::str("error")),
-            (
-                "error",
-                JsonValue::obj(vec![
-                    ("type", JsonValue::str(err_type)),
-                    ("message", JsonValue::str(message)),
-                ]),
-            ),
-        ])
-        .to_json(),
-    )
-}
-
 /// gemini_error mirrors the Gemini error envelope so client SDKs can parse it.
 fn gemini_error(status: u16, message: &str, code: &str) -> Response {
     Response::json(
@@ -1050,9 +1030,14 @@ impl Server {
             // mid-stream error frame — NanoGPT's `finish_reason: "error"`,
             // which keeps its 200 — reaches the record and the bench decision
             // instead of being invisible to every defence.
+            // The frameless-body verdict only describes a real event stream;
+            // a buffered fallback completion must never bench the pair
+            // (REAL-WORLD-CHAT D2).
+            let event_stream = upstream.is_event_stream();
             let tapped = StreamTap::new(
                 reader_of(upstream.body),
                 self.stream_outcome_watch(&account, &entry.id),
+                event_stream,
             );
             return Response::streaming(
                 200,
@@ -1402,6 +1387,21 @@ mod tests {
             .map(|_| "x")
             .collect();
         assert_eq!(answered.len(), 2, "exactly two answers: {chat}");
+
+        // And they pair IN ORDER. The wire carries no id — a Gemini functionCall
+        // part holds only name and args — so order is the only correlation the
+        // protocol allows. A LIFO queue would still emit each id exactly once,
+        // just swapped, and every assertion above would still pass; this is the
+        // one that catches it.
+        let first_answer = chat
+            .find(r#""tool_call_id":"#)
+            .map(|at| &chat[at + r#""tool_call_id":""#.len()..])
+            .and_then(|rest| rest.split('"').next())
+            .expect("the first answer names an id");
+        assert_eq!(
+            first_answer, "call_read-file_1",
+            "the first response must answer the first call, not the last: {chat}"
+        );
     }
 
     /// A `:free` id keeps its suffix, and a genuinely foreign method is still

@@ -2217,6 +2217,62 @@ mod tests {
         );
     }
 
+    /// Uninstall takes the socket down with the service, and takes it FIRST.
+    ///
+    /// The install plan now writes this unit, so the uninstall plan has to remove
+    /// it — leaving it behind would keep a listener bound to the bridge port with
+    /// nothing serving it, and a later install would find the port occupied.
+    ///
+    /// The order matters as much as the presence: the socket owns the port the
+    /// service binds, so stopping the service while the socket is still listening
+    /// leaves a listener nobody serves. The socket is disabled before the service.
+    ///
+    /// Nothing tested this before. Deleting the socket from the uninstall plan
+    /// failed no test, which is how a half-finished fix stays half-finished.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_uninstall_plan_takes_the_socket_down_before_the_service() {
+        let plan = uninstall_plan(options()).expect("plan");
+        // Asserted against the commands, not the summary: every step in the disable
+        // loop shares one description, so the summary cannot tell them apart.
+        let socket_at = plan
+            .steps
+            .iter()
+            .position(|step| {
+                step.command
+                    .iter()
+                    .any(|a| a == "omega-auto-services.socket")
+            })
+            .expect("the plan must stop the socket unit");
+        let service_at = plan
+            .steps
+            .iter()
+            .position(|step| {
+                step.command
+                    .iter()
+                    .any(|a| a == "omega-auto-services.service")
+            })
+            .expect("the plan must stop the service unit");
+        assert!(
+            socket_at < service_at,
+            "the socket owns the port, so it goes down first: socket at {socket_at}, service at {service_at}"
+        );
+
+        let removal = plan
+            .steps
+            .iter()
+            .find(|step| step.command.first().map(String::as_str) == Some("rm"))
+            .expect("the plan must remove the unit files");
+        assert!(
+            removal
+                .command
+                .iter()
+                .any(|a| a.ends_with("omega-auto-services.socket")),
+            "the socket file must be removed: {:?}",
+            removal.command
+        );
+    }
+
     // ---- the darwin and windows plans -------------------------------------
     //
     // Both builders are pure string assembly and compile on every target, the

@@ -336,16 +336,24 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 /// Headers a caller may not forward upstream: the bridge's own credentials
 /// are replaced with the account's, and hop-by-hop headers must not leak.
+/// `accept-encoding` is withheld for a third reason (REAL-WORLD-CHAT D1):
+/// the bridge's transport (ureq, gzip feature only) decodes gzip alone, so
+/// a client's own coding list — browsers and Node send `gzip, deflate, br`,
+/// often with `zstd` — would invite the provider to compress the answer in
+/// something the bridge cannot decode, and a valid completion would arrive
+/// as opaque bytes: discarded as a silent 200 and the pair benched for it.
+/// Withheld, ureq advertises only the codings it decodes.
 /// Compared case-insensitively against each name in place — a per-request
 /// lowercased copy of every header name is allocation the caller never sees
 /// the benefit of.
-const WITHHELD_UPSTREAM_HEADERS: [&str; 6] = [
+const WITHHELD_UPSTREAM_HEADERS: [&str; 7] = [
     "authorization",
     "x-goog-api-key",
     "x-api-key",
     "api-key",
     "host",
     "content-length",
+    "accept-encoding",
 ];
 
 pub(crate) fn copy_client_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -456,7 +464,7 @@ impl UpstreamAgents {
             // one stalled account does not hold a client's turn. It bounds the wait
             // for the NEXT chunk, not the duration of a transfer, so a model
             // generating steadily at any length is unaffected.
-            .timeout_recv_body(Some(Duration::from_secs(90)))
+            .timeout_recv_body(Some(BUFFERED_BODY_STALL_BOUND))
             .build();
         let streaming_config = ureq::config::Config::builder()
             .http_status_as_error(false)
@@ -501,16 +509,19 @@ impl Default for UpstreamAgents {
 /// left unbounded — it runs exactly as long as the model keeps producing
 /// tokens, and the transport deadlines on the streaming agent (connect, the
 /// response head) are what bound it.
-/// How long a stream may go without delivering a chunk before it is cut.
+/// The BUFFERED agent's bound on the next chunk of a body.
 ///
-/// A stream that delivers headers and then stalls holds the client connection and
-/// one of the `max_connections` slots for as long as the peer allows, and nothing
-/// bounded it: `timeout_recv_response` stops at the headers.
+/// `timeout_recv_response` stops at the headers, so a model that sends them and then
+/// stalls is the case that hung the operator's agents: the request was accepted, the
+/// headers arrived, and the bridge then waited the whole call budget for a body that
+/// was never coming.
 ///
-/// This bounds the wait for the NEXT chunk, not the duration of a transfer, so a
-/// model generating steadily at any length is unaffected. Ninety seconds of silence
-/// mid-stream is a dead peer rather than a slow one.
-pub(crate) const HEADER_STALL_BOUND: Duration = Duration::from_secs(90);
+/// This governs the buffered path ONLY. The streaming path carries no body bound at
+/// all — see the comment on the streaming branch of `post`. A reasoning model thinks
+/// before its first chunk and between them, and ninety seconds of silence while it
+/// works through a long problem is normal; cutting there ends the client's turn
+/// mid-answer with a transport error the operator cannot act on.
+const BUFFERED_BODY_STALL_BOUND: Duration = Duration::from_secs(90);
 
 pub(crate) fn post(
     agents: &UpstreamAgents,
@@ -1743,6 +1754,7 @@ mod tests {
             ("API-KEY", "client-key"),
             ("Host", "evil.example"),
             ("Content-Length", "999"),
+            ("Accept-Encoding", "gzip, deflate, br, zstd"),
             ("Content-Type", "application/json"),
             ("X-Trace-Id", "abc"),
         ]
