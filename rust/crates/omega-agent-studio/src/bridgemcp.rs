@@ -497,6 +497,7 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
             "Read the progress ledger, or one section of it",
             object_schema(&[(
                 "section",
+                "string",
                 "optional: goal | plan | decisions | facts | questions | files | commands | errors",
             )]),
         ),
@@ -507,8 +508,8 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
             "progress_append",
             "Append one line to the progress ledger",
             object_schema(&[
-                ("section", "required"),
-                ("entry", "required: the line to append"),
+                ("section", "string", "required"),
+                ("entry", "string", "required: the line to append"),
             ]),
         ),
         scoped(scope, ProgressAppend(std::sync::Arc::clone(&store))),
@@ -531,7 +532,7 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
         described(
             "memory_search",
             "Find ledger lines mentioning a term",
-            object_schema(&[("query", "required")]),
+            object_schema(&[("query", "string", "required")]),
         ),
         scoped(scope, MemorySearch(store)),
     );
@@ -550,9 +551,21 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
             .name(),
             "What is broken, what was repaired, and what the operator must do. Optional filters: client, class. Read-only: the CLI's `repair` is the surface that acts",
             object_schema(&[
-                ("client", "optional: a client slug, narrowing to that client"),
-                ("class", "optional: a failure class name, narrowing to that class"),
-                ("dry_run", "optional: reported as given; a survey never writes either way"),
+                (
+                    "client",
+                    "string",
+                    "optional: a client slug, narrowing to that client",
+                ),
+                (
+                    "class",
+                    "string",
+                    "optional: a failure class name, narrowing to that class",
+                ),
+                (
+                    "dry_run",
+                    "boolean",
+                    "optional: reported as given; a survey never writes either way",
+                ),
             ]),
         ),
         crate::recovery::mcp::Recovery {
@@ -587,15 +600,17 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
             object_schema(&[
                 (
                     "model",
+                    "string",
                     "required: model id as returned by list_models (family/model)",
                 ),
-                ("prompt", "required: the user prompt"),
-                ("system", "optional: a system message"),
+                ("prompt", "string", "required: the user prompt"),
+                ("system", "string", "optional: a system message"),
                 (
                     "max_tokens",
+                    "integer",
                     "optional: positive integer, bounds the answer",
                 ),
-                ("temperature", "optional: number, 0..2"),
+                ("temperature", "number", "optional: number, 0..2"),
             ]),
         ),
         scoped(
@@ -618,9 +633,13 @@ fn mcp_runtime(cfg: &Config, scope: &ModelScope) -> (McpServer, Arc<omega_bridge
             "plugin_install",
             "Install the omega MCP server into a software client: writes the registration into the 25 FILE clients' config files, and for the marketplace-GUI clients returns the exact entry to paste and the dialog to open. Answers every other client's documented channel instead of failing bare.",
             object_schema(&[
-                ("client", "required: a client slug or name (e.g. cursor, Zed, Kilo Code); the answer lists every client when it is missing"),
-                ("path", "optional: the exact config file to write, overriding the client's default path; project-scoped clients (Trae, LibreChat) need it to name the workspace file"),
-                ("dry_run", "optional: report what would be written without writing"),
+                (
+                    "client",
+                    "string",
+                    "required: a client slug or name (e.g. cursor, Zed, Kilo Code); the answer lists every client when it is missing",
+                ),
+                ("path", "string", "optional: the exact config file to write, overriding the client's default path; project-scoped clients (Trae, LibreChat) need it to name the workspace file"),
+                ("dry_run", "boolean", "optional: report what would be written without writing"),
             ]),
         ),
         scoped(scope, PluginInstall { cfg: cfg.clone() }),
@@ -687,22 +706,41 @@ fn bridge_for(cfg: &Config) -> Arc<omega_bridge::Server> {
     }))
 }
 
-/// An object-shaped input schema from named, documented properties.
-fn object_schema(properties: &[(&str, &str)]) -> omega_settings::json::Json {
+/// An object-shaped input schema from named, typed, documented properties.
+///
+/// Each property carries the type it truly is — `string`, `integer`,
+/// `number` or `boolean` — because the schema is what a validating client
+/// checks its input against. Stamping every property `"string"` (the old
+/// shape) told a client `chat`'s `max_tokens` was a string; a client that
+/// obeyed the schema sent `"max_tokens": "4096"`, the numeric read dropped
+/// it silently, and the call ran unbounded.
+///
+/// The `required` list is built from the descriptions that already say
+/// "required", so a validating client enforces exactly the contract the
+/// descriptions state instead of nothing at all.
+fn object_schema(properties: &[(&str, &str, &str)]) -> omega_settings::json::Json {
     let mut schema = Vec::new();
-    for (name, description) in properties {
+    let mut required = Vec::new();
+    for (name, json_type, description) in properties {
+        if description.starts_with("required") {
+            required.push(Json::String((*name).to_string()));
+        }
         schema.push((
             (*name).to_string(),
             object(&[
-                ("type", string("string")),
+                ("type", string(json_type)),
                 ("description", string(description)),
             ]),
         ));
     }
-    object(&[
+    let mut root = vec![
         ("type", string("object")),
         ("properties", object_entries(&schema)),
-    ])
+    ];
+    if !required.is_empty() {
+        root.push(("required", Json::Array(required)));
+    }
+    object(&root)
 }
 
 /// A JSON object from key/value pairs.
@@ -1058,9 +1096,18 @@ impl omega_mcp::tools::ToolHandler for Chat {
         {
             payload["max_tokens"] = serde_json::json!(max_tokens);
         }
-        if let Some(temperature) = optional_number(&input, "temperature")
-            && temperature > 0.0
-        {
+        // `temperature: 0` is a real value — deterministic output — so the
+        // guard is the documented 0..2 range, not a truthiness test. The old
+        // `> 0.0` dropped zero and the call ran with the provider's default
+        // instead of the deterministic request the caller made; a value
+        // outside the range is refused naming it, never silently clamped or
+        // dropped (NaN and infinity fail the range and are refused too).
+        if let Some(temperature) = optional_number(&input, "temperature") {
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err(format!(
+                    "temperature {temperature} is outside the documented 0..2 range"
+                ));
+            }
             payload["temperature"] = serde_json::json!(temperature);
         }
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
@@ -1759,14 +1806,28 @@ pub const MCP_CLIENTS: &[McpClientSpec] = &[
 /// ignored, and spaces, dots and dashes separate the same words either way, so
 /// `Kilo Code`, `kilo-code` and `KILO CODE` all name one client and
 /// `avante.nvim` names `avantenvim`.
+///
+/// The display name matches as a key of its own, not only the slug: this
+/// tool's own answers carry the display name (`name`), and an agent echoing
+/// back what it was told — "JetBrains AI Assistant", "Amazon Q Developer
+/// CLI", "Droid (Factory AI)", "Kiro (AWS)", "Junie (JetBrains)",
+/// "Wave (WaveTerm)", "Copilot Chat (VS Code extension)" — must name that
+/// client instead of getting "unknown client". That is the same
+/// display-name accommodation the recovery surface's `client` filter makes
+/// (its private `slug_of` maps a finding's display name back to its slug);
+/// that function cannot be called from here, so the two are made to agree
+/// by accepting the same inputs: a client is named by its slug or its
+/// display name under one normalization. No display name in the 42-client
+/// table collides with another client's slug or with another display name,
+/// so the wider key set cannot resolve an input to the wrong client.
 pub fn spec_for(name: &str) -> Option<&'static McpClientSpec> {
     let wanted = normalize_client_name(name);
     if wanted.is_empty() {
         return None;
     }
-    MCP_CLIENTS
-        .iter()
-        .find(|spec| normalize_client_name(spec.slug) == wanted)
+    MCP_CLIENTS.iter().find(|spec| {
+        normalize_client_name(spec.slug) == wanted || normalize_client_name(spec.name) == wanted
+    })
 }
 
 /// The match key: lowercased, every non-alphanumeric character removed.
@@ -4505,6 +4566,26 @@ mod tests {
         assert_eq!(spec_for("avante.nvim").expect("avante").slug, "avantenvim");
         assert_eq!(spec_for("Codex CLI").expect("codex").slug, "codex-cli");
         assert!(spec_for("").is_none(), "an empty name names nobody");
+        // The display names the tool's own answers carry must resolve: an
+        // agent echoing back what it was told names a client the surface
+        // itself listed, and "unknown client" for one of these was the
+        // defect — the slug-only match missed every name carrying more
+        // tokens than its slug.
+        for (name, slug) in [
+            ("JetBrains AI Assistant", "jetbrains-ai"),
+            ("Amazon Q Developer CLI", "amazon-q"),
+            ("Droid (Factory AI)", "droid"),
+            ("Kiro (AWS)", "kiro"),
+            ("Junie (JetBrains)", "junie"),
+            ("Wave (WaveTerm)", "wave"),
+            ("Copilot Chat (VS Code extension)", "copilot-chat"),
+        ] {
+            assert_eq!(
+                spec_for(name).unwrap_or_else(|| panic!("{name} names a client")).slug,
+                slug,
+                "{name}"
+            );
+        }
     }
 
     /// A stop ends the accept loop, closes the connections a client is

@@ -72,7 +72,7 @@ impl Settings {
             decode_settings(&mut merged, &document)
                 .map_err(|error| format!("settings overlay: {}", error))?;
         }
-        restore_family_identity(&mut merged, &incoming);
+        restore_family_identity(&mut merged, &incoming, &overlay_family_rows(&document));
         normalize(&mut merged);
         if let Some(problems) = merged.validate() {
             return Err(problems);
@@ -87,9 +87,21 @@ impl Settings {
 /// value, so an untouched field never falls back to another family's value
 /// or to zero.
 ///
+/// "Left at its zero value" is decided by whether the overlay ROW carries
+/// the key, never by the decoded value: `decode_family` starts every entry
+/// from a zero `Family`, so a row that writes `"enabled": false` and a row
+/// that writes no `enabled` at all both decode to `false`, and only the row
+/// tells an operator who is disabling a family apart from one who never
+/// mentioned it. [`load::apply_family_defaults`] resolves the file the same
+/// way, so the two paths agree.
+///
 /// Ported from `omega/internal/settings/overlay.go`
 /// (`restoreFamilyIdentity`).
-fn restore_family_identity(settings: &mut Settings, incoming: &[Family]) {
+fn restore_family_identity(
+    settings: &mut Settings,
+    incoming: &[Family],
+    rows: &[&[(String, Json)]],
+) {
     let mut by_prefix: std::collections::BTreeMap<String, Family> =
         std::collections::BTreeMap::new();
     for family in incoming {
@@ -99,43 +111,52 @@ fn restore_family_identity(settings: &mut Settings, incoming: &[Family]) {
         );
     }
     let mut merged_all = std::mem::take(&mut settings.providers.families);
-    for family in &mut merged_all {
+    for (index, family) in merged_all.iter_mut().enumerate() {
         let key = crate::load::normalized_prefix(&family.prefix);
         let Some(anchor) = by_prefix.get(&key).cloned() else {
             continue;
         };
+        // The decoder replaces the array as a whole unit and keeps the
+        // document's order, so the row at this index is this family's; a row
+        // that names a different prefix is not this family's and is not
+        // trusted, leaving the zero test as the only evidence.
+        let row = rows.get(index).copied().filter(|row| {
+            row.iter().any(|(name, value)| {
+                name == "prefix" && value.as_str() == Some(family.prefix.as_str())
+            })
+        });
         let mut merged = family.clone();
-        if merged.display_name.is_empty() {
+        if !names_key(row, "display_name") && merged.display_name.is_empty() {
             merged.display_name = anchor.display_name.clone();
         }
-        if merged.key_prefix.is_empty() {
+        if !names_key(row, "key_prefix") && merged.key_prefix.is_empty() {
             merged.key_prefix = anchor.key_prefix.clone();
         }
-        if merged.base_url.is_empty() {
+        if !names_key(row, "base_url") && merged.base_url.is_empty() {
             merged.base_url = anchor.base_url.clone();
         }
-        if merged.client_base_url.is_empty() {
+        if !names_key(row, "client_base_url") && merged.client_base_url.is_empty() {
             merged.client_base_url = anchor.client_base_url.clone();
         }
-        if merged.primary.is_empty() {
+        if !names_key(row, "primary") && merged.primary.is_empty() {
             merged.primary = anchor.primary.clone();
         }
-        if merged.small.is_empty() {
+        if !names_key(row, "small") && merged.small.is_empty() {
             merged.small = anchor.small.clone();
         }
-        if merged.legacy_glob.is_empty() {
+        if !names_key(row, "legacy_glob") && merged.legacy_glob.is_empty() {
             merged.legacy_glob = anchor.legacy_glob.clone();
         }
-        if merged.reasoning_effort.is_empty() {
+        if !names_key(row, "reasoning_effort") && merged.reasoning_effort.is_empty() {
             merged.reasoning_effort = anchor.reasoning_effort.clone();
         }
-        if merged.tier_url.is_empty() {
+        if !names_key(row, "tier_url") && merged.tier_url.is_empty() {
             merged.tier_url = anchor.tier_url.clone();
         }
-        if merged.wire_api.is_empty() {
+        if !names_key(row, "wire_api") && merged.wire_api.is_empty() {
             merged.wire_api = anchor.wire_api.clone();
         }
-        if merged.free_marker.is_empty() {
+        if !names_key(row, "free_marker") && merged.free_marker.is_empty() {
             merged.free_marker = anchor.free_marker.clone();
         }
         // An empty key header means the default `Authorization: Bearer`, so
@@ -143,40 +164,79 @@ fn restore_family_identity(settings: &mut Settings, incoming: &[Family]) {
         // header name: the anchor supplies it, and the headers map anchors
         // the same way (an absent map means "the family's own", never
         // "no headers at all").
-        if merged.api_key_header.is_empty() {
+        if !names_key(row, "api_key_header") && merged.api_key_header.is_empty() {
             merged.api_key_header = anchor.api_key_header.clone();
         }
-        if merged.extra_headers.is_empty() {
+        if !names_key(row, "extra_headers") && merged.extra_headers.is_empty() {
             merged.extra_headers = anchor.extra_headers.clone();
         }
-        if !merged.free_only {
+        if !names_key(row, "free_only") && !merged.free_only {
             merged.free_only = anchor.free_only;
         }
-        if !merged.enabled {
+        if !names_key(row, "enabled") && !merged.enabled {
             merged.enabled = anchor.enabled;
         }
-        if !merged.bare_first_id {
+        if !names_key(row, "bare_first_id") && !merged.bare_first_id {
             merged.bare_first_id = anchor.bare_first_id;
         }
-        if !merged.use_global_base_url {
+        if !names_key(row, "use_global_base_url") && !merged.use_global_base_url {
             merged.use_global_base_url = anchor.use_global_base_url;
         }
-        if !merged.free_suffix {
+        if !names_key(row, "free_suffix") && !merged.free_suffix {
             merged.free_suffix = anchor.free_suffix;
         }
-        if !merged.has_pricing {
+        if !names_key(row, "has_pricing") && !merged.has_pricing {
             merged.has_pricing = anchor.has_pricing;
         }
-        if !merged.free_models_field {
+        if !names_key(row, "free_models_field") && !merged.free_models_field {
             merged.free_models_field = anchor.free_models_field;
         }
-        if merged.default_max_tokens == 0 {
+        if !names_key(row, "default_max_tokens") && merged.default_max_tokens == 0 {
             merged.default_max_tokens = anchor.default_max_tokens;
         }
         *family = merged;
     }
     settings.providers.families = merged_all;
     let _ = Duration(0);
+}
+
+/// The raw `providers.families` rows of an overlay document, in document
+/// order — the only place the difference between an explicit zero and an
+/// absent key survives the decode. An overlay that does not carry the array
+/// (or carries it as something else) yields no rows, and every family keeps
+/// the value-based anchoring it had.
+fn overlay_family_rows(document: &Json) -> Vec<&[(String, Json)]> {
+    match child(document, "providers").and_then(|providers| child(providers, "families")) {
+        Some(Json::Array(items)) => items.iter().filter_map(Json::as_object).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Reports whether the overlay row names this key. A family with no row
+/// names nothing, so the zero test still supplies the anchor.
+fn names_key(row: Option<&[(String, Json)]>, name: &str) -> bool {
+    row.is_some_and(|entries| has_key(entries, name))
+}
+
+/// Reports whether an object carries this key. The decoder matches a key
+/// exactly and then case-insensitively, because Go's `encoding/json` does,
+/// so the presence test has to accept both spellings: a row written
+/// `"Enabled": false` is a key the decoder read, and calling it absent would
+/// put the operator's `false` straight back.
+fn has_key(entries: &[(String, Json)], name: &str) -> bool {
+    entries
+        .iter()
+        .any(|(key, _)| key == name || key.eq_ignore_ascii_case(name))
+}
+
+/// The value of `name` inside an object, with the decoder's spelling rule.
+fn child<'a>(value: &'a Json, name: &str) -> Option<&'a Json> {
+    let entries = value.as_object()?;
+    entries
+        .iter()
+        .find(|(key, _)| key == name)
+        .or_else(|| entries.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)))
+        .map(|(_, value)| value)
 }
 
 /// Writes an overlay document to path with the same guarantees as `save`:
@@ -246,6 +306,39 @@ mod tests {
         assert_eq!(family.wire_api, "responses");
         assert_eq!(family.default_max_tokens, 128000);
         assert_eq!(family.tier_url, "https://tokenharbor.ai/api/cli/free-tier");
+    }
+
+    /// An operator who writes `"enabled": false` is turning a family off,
+    /// and the overlay must not quietly turn it back on. A decoded zero and
+    /// an absent key are the same value, so the row is the only evidence
+    /// that distinguishes the two.
+    #[test]
+    fn merge_overlay_keeps_the_explicit_zeroes() {
+        let base = defaults_for("/home/test", &|_: &str| String::new());
+        let merged = base
+            .merge_overlay(&json_doc(
+                r#"{"providers":{"families":[{"prefix":"TOKENHARBOR","enabled":false,"free_only":false,"default_max_tokens":0}]}}"#,
+            ))
+            .expect("merge");
+        let family = &merged.providers.families[0];
+        assert!(
+            !family.enabled,
+            "an explicit false must not be re-anchored to true"
+        );
+        assert_eq!(family.default_max_tokens, 0, "an explicit 0 must hold");
+        // Every key the row leaves out still anchors on the family itself.
+        assert_eq!(family.base_url, "https://tokenharbor.ai/v1");
+        assert!(family.has_pricing);
+
+        // The spelling the decoder reads counts as naming the key: Go's
+        // `encoding/json` matches a field case-insensitively, so a hand-edited
+        // `"Enabled": false` is a `false` the operator wrote.
+        let merged = base
+            .merge_overlay(&json_doc(
+                r#"{"providers":{"families":[{"prefix":"TOKENHARBOR","Enabled":false}]}}"#,
+            ))
+            .expect("merge");
+        assert!(!merged.providers.families[0].enabled);
     }
 
     /// The marker merges like every other family field: an overlay row that

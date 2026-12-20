@@ -152,10 +152,17 @@ pub struct Capability {
 
 impl Capability {
     /// A record for a model nothing has been learned about.
+    ///
+    /// The liveness flag is left at `Default`'s `false` on purpose, so this
+    /// constructor and [`Default`](Capability::default) agree: a model nothing
+    /// has probed belongs to no family known to answer a lying 200, and the
+    /// flag is set from the family's row
+    /// (`probeshape.rs — FamilyProbe::liveness_is_health_answer`) when there
+    /// is one. Claiming `true` here would make every unprobed model read as
+    /// though its family's status were worthless.
     pub fn unprobed(model: &str) -> Self {
         Capability {
             model: model.to_string(),
-            is_health_answer: true,
             ..Capability::default()
         }
     }
@@ -164,9 +171,12 @@ impl Capability {
     ///
     /// This is the whole reason `is_health_answer` exists: for a family whose
     /// health answer lies, a 200 is not evidence of anything, and reading it as
-    /// aliveness is how a dead model gets registered.
+    /// aliveness is how a dead model gets registered. The flag reads exactly
+    /// the way it is named: `true` is the family whose 200 proves nothing (so
+    /// only the answer's own content proves it), and `false` is the ordinary
+    /// family whose 200 is the 200 it looks like.
     pub fn provider_says_active(&self, status: u16, had_content: bool) -> bool {
-        if !self.is_health_answer {
+        if self.is_health_answer {
             // A family whose 200 means nothing: only actual content proves it.
             return had_content;
         }
@@ -373,12 +383,25 @@ mod tests {
         assert!(gate(&capability).may_register());
     }
 
-    /// The liveness caveat is the whole reason `is_health_answer` exists: for a
-    /// family whose 200 means nothing, only content proves the model is served.
+    /// The liveness caveat is the whole reason `is_health_answer` exists, and
+    /// the flag reads the way its name and its field doc say it does: `true` is
+    /// the family whose 200 lies, so only content proves the model is served.
+    ///
+    /// This test used to pin the inverted sense — it set the flag `false` for
+    /// the lying family — because the code read the flag backwards. The
+    /// assertions now follow the doc, and the two constructors that decide a
+    /// model's starting flag are pinned against each other so they cannot
+    /// disagree again.
     #[test]
     fn a_family_whose_health_answer_lies_is_not_cleared_by_a_200() {
+        // A model nothing has probed belongs to no family known to answer a
+        // lying 200, and `unprobed` agrees with `Default` about that.
+        assert!(!Capability::unprobed("nvidia/unknown").is_health_answer);
+        assert!(!Capability::default().is_health_answer);
+
+        // The family whose 200 is a health answer: only content proves it.
         let mut lying = Capability::unprobed("githubmodels/some-model");
-        lying.is_health_answer = false;
+        lying.is_health_answer = true;
         // A 200 with no content: the family answers 200 on every route.
         assert!(
             !lying.provider_says_active(200, false),
@@ -389,7 +412,8 @@ mod tests {
         // A 500 proves nothing either way.
         assert!(!lying.provider_says_active(500, false));
 
-        // A family whose 200 IS a health answer: the status alone decides.
+        // The ordinary family, whose 200 is the status it looks like: the
+        // status alone decides.
         let honest = Capability::unprobed("nvidia/some-model");
         assert!(honest.provider_says_active(200, false));
         assert!(!honest.provider_says_active(404, true));

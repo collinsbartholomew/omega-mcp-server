@@ -150,7 +150,13 @@ pub fn default_context_fields() -> Vec<String> {
 ///
 /// Go has no counterpart: the rows are the Rust port's answer to the docs
 /// wave, and they are a settings-shaped datum rather than code.
+///
+/// An unknown key is an error, at the row as at the document: a row that spells
+/// `liveness_is_health_anwsers` would otherwise deserialize to a row whose flag
+/// is `false` — the one flag that benches an account read as absent — and the
+/// operator would never learn their typo took effect.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FamilyProbe {
     /// The family the row governs, as the account id spells it minus its
     /// trailing digits (`githubmodels` for `githubmodels1`). Any spelling
@@ -256,8 +262,26 @@ pub struct ProbeShapes {
 
 impl ProbeShapes {
     /// The shipped rows alone, with no operator file read.
+    ///
+    /// A malformed embedded file is reported, never swallowed: the rows are the
+    /// floor every install runs on, and `unwrap_or_default()` here left an
+    /// empty set with no diagnostic — the daemon quietly returned to trusting a
+    /// 200 while the operator believes the rows are live. The failure goes to
+    /// the process logger (this function has no logger to thread, and
+    /// [`from_context`](omega_logging::from_context) is the port's stand-in for
+    /// exactly that), and [`shipped_error`] returns it for a caller that has
+    /// somewhere of its own to put it.
     pub fn shipped() -> Self {
-        parse_rows(SHIPPED_PROBE_SHAPES).unwrap_or_default()
+        match parse_rows(SHIPPED_PROBE_SHAPES) {
+            Ok(shapes) => shapes,
+            Err(error) => {
+                omega_logging::from_context().warn(
+                    "the embedded provider-probes.json did not parse, so no probe-shape row is in force and every family keeps the status-only reading",
+                    &[omega_logging::Attr::string("error", error)],
+                );
+                ProbeShapes::default()
+            }
+        }
     }
 
     /// Reads the data: the shipped rows, then the operator's file over them.
@@ -339,6 +363,17 @@ impl ProbeShapes {
     }
 }
 
+/// Why the embedded rows did not parse, when they did not.
+///
+/// [`SHIPPED_PROBE_SHAPES`] is compiled into the binary, so this is a property
+/// of the build rather than of the machine: an error here is a defect in the
+/// shipped data file, and it is worth reading at startup or in the crate's own
+/// suite instead of inferring one from an empty row set. `None` means the
+/// embedded rows are what the daemon runs on.
+pub fn shipped_error() -> Option<String> {
+    parse_rows(SHIPPED_PROBE_SHAPES).err()
+}
+
 /// Where the operator's file lives, beside the allowlists the daemon writes.
 pub fn probe_shapes_path(config_dir: &str) -> String {
     paths::join(&[config_dir, PROBE_SHAPES_FILE])
@@ -390,8 +425,12 @@ impl Liveness {
 ///
 /// The entries are returned as the file spells them, so the caller reads the
 /// per-model metadata out of them exactly as before; an answer that carries
-/// neither shape returns an empty list, which is what makes
-/// [`carries_model_data`] able to say "this is not a model list".
+/// neither shape returns an empty list.
+///
+/// This is the narrow reader: it returns the entries the catalog fold can act
+/// on, so it knows the two keyed spellings and nothing else.
+/// [`carries_model_data`] reads wider on purpose, because it answers a
+/// different question — see there.
 pub fn model_list_entries(body: &[u8]) -> Vec<Json> {
     let Ok(document) = json::parse(body) else {
         return Vec::new();
@@ -404,18 +443,59 @@ pub fn model_list_entries(body: &[u8]) -> Vec<Json> {
     Vec::new()
 }
 
-/// Whether an answer carries usable model data at all: at least one entry
-/// with a non-empty id.
+/// Whether an answer carries usable model data at all: at least one entry that
+/// names a model.
 ///
 /// A plain-text health answer carries none, which is precisely the case the
-/// docs wave recorded: a 200 whose body is `OK` is not evidence of service,
-/// and reading it as one is how a retired provider ends up marked healthy.
+/// docs wave recorded: a 200 whose body is `OK` is not evidence of service, and
+/// reading it as one is how a retired provider ends up marked healthy.
+///
+/// The spellings accepted are the ones the corpus documents, because this is
+/// the question "is this a catalog", asked to keep a real one from being read
+/// as a health answer and the account benched for an hour on the misreading:
+///
+/// * an `id` on the entry — the OpenAI-compatible spelling, under `data` or
+///   `models`;
+/// * a `name` on the entry — Ollama's `/api/tags` lists its models under
+///   `models[].name` with no `id` at all;
+/// * the answer being a bare top-level array — the list IS the answer, which a
+///   hand-rolled gateway writes and `data`/`models` cannot express.
+///
+/// An empty list is still nothing to serve, and a plain-text or HTML answer is
+/// still nothing: what widened is the vocabulary of a catalog, not the
+/// tolerance for an answer that carries none.
+///
+/// The asymmetry with [`model_list_entries`] is deliberate: that one returns
+/// what the fold can register, this one decides whether the account is being
+/// benched, and a family the fold cannot read yet is still serving.
 pub fn carries_model_data(body: &[u8]) -> bool {
-    model_list_entries(body).iter().any(|entry| {
+    let Ok(document) = json::parse(body) else {
+        return false;
+    };
+    let entries: Vec<&Json> = match &document {
+        Json::Array(items) => items.iter().collect(),
+        _ => {
+            let mut found: Vec<&Json> = Vec::new();
+            for key in ["data", "models"] {
+                if let Some(Json::Array(items)) = document.get(key) {
+                    found = items.iter().collect();
+                    break;
+                }
+            }
+            found
+        }
+    };
+    entries.iter().any(|entry| entry_names_a_model(entry))
+}
+
+/// Whether one catalog entry names a model, under either spelling a family
+/// writes it in: `id` (the OpenAI-compatible one) or `name` (Ollama's).
+fn entry_names_a_model(entry: &Json) -> bool {
+    ["id", "name"].iter().any(|key| {
         entry
-            .get("id")
+            .get(key)
             .and_then(Json::as_str)
-            .is_some_and(|id| !id.trim().is_empty())
+            .is_some_and(|value| !value.trim().is_empty())
     })
 }
 
@@ -423,11 +503,13 @@ pub fn carries_model_data(body: &[u8]) -> bool {
 ///
 /// The status is the primary signal and the body is consulted where the
 /// status cannot carry the verdict: a 200 that carries no model data is a
-/// health answer rather than a catalog, and a rate limit that arrives before
-/// the auth answer is not a verdict on the key. A family's row is what lets the
-/// reader tell those apart. A 429 is a limit whatever the family; every other
-/// reading of a family with no row is the status-only one the daemon has
-/// always given.
+/// health answer rather than a catalog *for the family whose row says it is
+/// one*, and a rate limit that arrives before the auth answer is not a verdict
+/// on the key. A family's row is what lets the reader tell those apart — and a
+/// row that names only a context route claims nothing about the 200, so an
+/// answer this reader cannot see into stays [`Liveness::Unknown`] rather than
+/// becoming a bench. A 429 is a limit whatever the family; every other reading
+/// of a family with no row is the status-only one the daemon has always given.
 pub fn classify_liveness(row: Option<&FamilyProbe>, status: u16, body: &[u8]) -> Liveness {
     // The row's statement about its own route: when the docs prove the
     // family's liveness answer is a health answer, the status is not evidence
@@ -437,9 +519,19 @@ pub fn classify_liveness(row: Option<&FamilyProbe>, status: u16, body: &[u8]) ->
         200 | 202 => {
             if carries_model_data(body) {
                 Liveness::Serves
-            } else if health_only || row.is_some() {
-                // An opted-in family whose 200 carries no model data is
-                // answering health, not catalog.
+            } else if health_only {
+                // Only a family whose row SAYS its liveness answer is a health
+                // answer may be read as serving nothing: the row's own
+                // statement is what makes the missing catalog a verdict rather
+                // than a gap in this reader.
+                //
+                // [`Option::is_some`] is not that statement. A row exists for
+                // reasons that say nothing about the 200 — `xinference` and
+                // `hms` ship one only to name a `context_route`, and both
+                // serve a real catalog. Benching those on a body this reader
+                // cannot see into (an empty-but-valid `{"data":[]}`, a
+                // paginated answer, a gateway's HTML error page returned with
+                // a 200) is an hour-long bench bought with a guess.
                 Liveness::NotServing
             } else {
                 Liveness::Unknown
@@ -497,16 +589,30 @@ fn is_rate_limit_label(label: &str) -> bool {
 
 /// Parses a data document: rows under a `families` key, or a bare array,
 /// which is how the file is written by hand.
+///
+/// Neither shape tolerates a key it does not know. `{"familes":[...]}` used to
+/// deserialize into an empty row set and read as success — the operator's whole
+/// file ignored, and the daemon running on rows they believe are not live. The
+/// document and every row deny unknown fields, so the typo is the error the
+/// caller reports.
 fn parse_rows(text: &str) -> Result<ProbeShapes, String> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Document {
         #[serde(default)]
         families: Vec<FamilyProbe>,
     }
 
     let mut shapes = ProbeShapes::default();
-    let mut rows: Vec<FamilyProbe> = if let Ok(document) = serde_json::from_str::<Document>(text) {
-        document.families
+    // The shape is told by the first non-space byte rather than by trying one
+    // parse and falling back: a file that opens `{` and fails the `families`
+    // reading must report THAT error — the one naming the misspelled key —
+    // and not the bare array's "expected a sequence".
+    let is_object = text.trim_start().starts_with('{');
+    let mut rows: Vec<FamilyProbe> = if is_object {
+        serde_json::from_str::<Document>(text)
+            .map_err(|error| error.to_string())?
+            .families
     } else {
         serde_json::from_str::<Vec<FamilyProbe>>(text).map_err(|error| error.to_string())?
     };
@@ -536,6 +642,13 @@ mod tests {
     fn the_shipped_rows_parse_and_cover_the_documented_families() {
         let shapes = ProbeShapes::shipped();
         assert!(!shapes.is_empty(), "the shipped data file did not parse");
+        // The floor is checkable, not assumed: a malformed embedded file used
+        // to read as an empty row set with nothing to show for it.
+        assert_eq!(
+            shipped_error(),
+            None,
+            "the embedded rows are the floor, so they must parse"
+        );
         let github = shapes
             .row("githubmodels1")
             .expect("the retired family's row");
@@ -738,6 +851,38 @@ mod tests {
         );
     }
 
+    /// A misspelled key is a typo, not an empty file: `{"familes":[...]}` used
+    /// to deserialize into no rows at all and read as success, so every row the
+    /// operator wrote was ignored while they believed them live.
+    #[test]
+    fn a_misspelled_key_is_an_error_rather_than_an_empty_row_set() {
+        let document = parse_rows(r#"{"familes":[{"family":"qianfan"}]}"#)
+            .expect_err("a misspelled document key must not read as an empty file");
+        assert!(
+            document.contains("familes"),
+            "the error names the key it does not know: {document}"
+        );
+
+        // The same holds inside a row, where a typo would quietly clear the one
+        // flag the benching verdict rests on.
+        let field = parse_rows(r#"[{"family":"qianfan","liveness_is_health_anwsers":true}]"#)
+            .expect_err("a misspelled row field must not read as a row without it");
+        assert!(field.contains("liveness_is_health_anwsers"), "{field}");
+
+        // The document under the right key still reads, and so does the bare
+        // array a hand-written file uses.
+        assert_eq!(
+            parse_rows(r#"{"families":[{"family":"qianfan"}]}"#)
+                .unwrap()
+                .families(),
+            vec!["qianfan".to_string()]
+        );
+        assert_eq!(
+            parse_rows(r#"[{"family":"qianfan"}]"#).unwrap().families(),
+            vec!["qianfan".to_string()]
+        );
+    }
+
     #[test]
     fn the_settings_rows_win_over_the_operators_own_file() {
         let dir = temp_dir();
@@ -800,6 +945,50 @@ mod tests {
         assert_eq!(
             classify_liveness(Some(&row), 200, br#"{"data":[{"id":"org/model"}]}"#),
             Liveness::Serves
+        );
+    }
+
+    /// A row exists for more reasons than "its 200 lies": `xinference` and
+    /// `hms` ship one only to name a `context_route`. Their 200s are real
+    /// catalogs, so a body this reader cannot see into is `Unknown` — the
+    /// row's mere presence is not a claim about the status, and reading it as
+    /// one benches an account for an hour on a guess.
+    #[test]
+    fn a_row_that_only_names_a_route_never_benches_on_a_body_it_cannot_read() {
+        let shapes = ProbeShapes::shipped();
+        for family in ["xinference", "hms"] {
+            let row = shapes
+                .row(family)
+                .unwrap_or_else(|| panic!("{family} ships a row"));
+            assert!(row.has_context_route(), "{family}'s row names its route");
+            assert!(
+                !row.liveness_is_health_answer,
+                "{family} never claimed a lying 200"
+            );
+            // A list keyed by `name` is not in this set: it is model data
+            // (`carries_model_data` reads it), so it classifies as service
+            // rather than as an unreadable body.
+            let bodies: &[&[u8]] = &[
+                br#"{"data":[]}"#,
+                br#"{"models":{"a":{}}}"#,
+                br#"{"data":{"page":1,"items":[{"id":"a"}]}}"#,
+                b"<html><head><title>502</title></head></html>",
+            ];
+            for body in bodies {
+                assert_eq!(
+                    classify_liveness(Some(row), 200, body),
+                    Liveness::Unknown,
+                    "a 200 this reader cannot read into is not a verdict: {body:?}"
+                );
+            }
+        }
+        // The family whose row DOES say its 200 is a health answer is still
+        // benched on the very same bodies: the flag, not the row's presence,
+        // is what the verdict rests on.
+        let lying = shapes.row("githubmodels1").expect("the health-answer row");
+        assert_eq!(
+            classify_liveness(Some(lying), 200, br#"{"data":[]}"#),
+            Liveness::NotServing
         );
     }
 
@@ -889,13 +1078,52 @@ mod tests {
         );
     }
 
+    /// The catalog vocabulary: every spelling the corpus documents reads as a
+    /// catalog, and an answer that carries no models still reads as nothing.
+    /// The test once pinned the single `id`-in-`data`/`models` spelling, which
+    /// is how Ollama's `models[].name` list and a bare top-level array came to
+    /// read as "not a catalog" — a real catalog the classifier then had no
+    /// reason to believe in.
     #[test]
     fn either_list_spelling_is_a_catalog() {
         assert!(carries_model_data(br#"{"data":[{"id":"a"}]}"#));
         assert!(carries_model_data(br#"{"models":[{"id":"a"}]}"#));
+        // Ollama's `/api/tags`: the entry is named, not identified.
+        assert!(carries_model_data(br#"{"models":[{"name":"llama3"}]}"#));
+        // A bare top-level array: the answer IS the list.
+        assert!(carries_model_data(br#"[{"name":"llama3"}]"#));
+        assert!(carries_model_data(br#"[{"id":"a"}]"#));
         // An empty list answers the route but carries nothing to serve.
         assert!(!carries_model_data(br#"{"data":[]}"#));
+        assert!(!carries_model_data(br#"[]"#));
         // A map under `models` is not a list.
         assert!(!carries_model_data(br#"{"models":{"a":{}}}"#));
+        // A health answer, an HTML error page and an unparsable body carry
+        // nothing whatever the vocabulary grows.
+        assert!(!carries_model_data(b"OK"));
+        assert!(!carries_model_data(
+            b"<html><body>bad gateway</body></html>"
+        ));
+        assert!(!carries_model_data(b"{not json"));
+        // An entry with neither spelling names no model.
+        assert!(!carries_model_data(br#"{"data":[{"owned_by":"system"}]}"#));
+    }
+
+    /// The widened vocabulary is what keeps a real catalog out of the bench:
+    /// a family whose list is spelled `name`, or bare, still reads as serving.
+    #[test]
+    fn a_catalog_in_another_spelling_is_service_not_a_bench() {
+        let row = FamilyProbe {
+            family: "ollama".to_string(),
+            ..FamilyProbe::default()
+        };
+        assert_eq!(
+            classify_liveness(Some(&row), 200, br#"{"models":[{"name":"llama3"}]}"#),
+            Liveness::Serves
+        );
+        assert_eq!(
+            classify_liveness(Some(&row), 200, br#"[{"name":"llama3"}]"#),
+            Liveness::Serves
+        );
     }
 }

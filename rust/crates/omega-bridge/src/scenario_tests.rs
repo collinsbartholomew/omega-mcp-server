@@ -250,12 +250,20 @@ fn defect_r3_the_status_table_scopes_a_transport_failure_to_the_whole_account() 
 #[test]
 fn defect_s1_mark_free_double_marks_a_hyphen_id_in_a_colon_family() {
     let hyphen_id_in_colon_family = "deepseek/deepseek-v4.1-flash-1017-free";
-    // PINNED DEFECT: the colon family appends its `:free` to an id that already
-    // carries a foreign `-free`, double-marking it.
+    // DEFECT S1, now fixed. This test used to pin the defect — assert that a colon
+    // family appends its `:free` to an id that already carries a foreign `-free` —
+    // so that fixing it would be a visible change. It has been fixed, and the
+    // assertion is inverted with it.
+    //
+    // `is_marked` checked only the spellings of `free_marker(family)`, and
+    // `free_marker` defaults every family not in `FREE_MARKERS` to `Colon`. So an
+    // unrowed family publishing a `-free` id got `...-free:free` — exactly the id
+    // the doc says cannot happen — and the client asked for a model that does not
+    // exist.
     assert_eq!(
         mark_free("tokenharbor", hyphen_id_in_colon_family),
-        "deepseek/deepseek-v4.1-flash-1017-free:free",
-        "DEFECT S1 (pinned): a -free id through a :free family is double-marked"
+        "deepseek/deepseek-v4.1-flash-1017-free",
+        "an id that already carries ANY family's free spelling is left untouched"
     );
     // free_variants REFUSES the same id: it yields no variant, because the
     // hyphen spelling is foreign to a colon family. The disagreement is the gap.

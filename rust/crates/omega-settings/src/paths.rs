@@ -200,6 +200,20 @@ pub fn zed_settings_path(home: &str, _lookup: &dyn Fn(&str) -> String) -> String
         return join(&[&dir, "Zed", "settings.json"]);
     }
     let base = first_non_empty(&[home, &user_home()]);
+    if cfg!(target_os = "macos") {
+        // Zed on macOS writes under Application Support, which is the Darwin
+        // column of this crate's own software inventory (`defaults.rs`, the
+        // `zed` row); the XDG-style dotfile is the Linux location, and
+        // pointing the daemon at it on a Mac writes a settings file Zed never
+        // reads.
+        return join(&[
+            &base,
+            "Library",
+            "Application Support",
+            "Zed",
+            "settings.json",
+        ]);
+    }
     join(&[&base, ".config", "zed", "settings.json"])
 }
 

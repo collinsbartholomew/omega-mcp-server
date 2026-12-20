@@ -151,7 +151,10 @@ pub fn valid_account_id(id: &str) -> bool {
     for (index, rune) in id.chars().enumerate() {
         let ok = match rune {
             'a'..='z' => true,
-            '-' | '_' => true,
+            // Position zero is the one place the separator is not allowed:
+            // the id becomes a TOML table key and a profile file name, and
+            // the refusal below promises "starting with a letter".
+            '-' | '_' => index > 0,
             '0'..='9' => index > 0,
             _ => false,
         };
@@ -445,10 +448,13 @@ impl Settings {
 
         match self.logging.level.trim().to_ascii_lowercase().as_str() {
             "debug" | "info" | "warn" | "warning" | "error" => {}
+            // The refusal names every spelling the match above accepts: a
+            // message that omits one sends an operator to rewrite a level the
+            // loader already understands.
             _ => add(
                 &mut problems,
                 "logging.level",
-                "must be one of debug, info, warn, error",
+                "must be one of debug, info, warn, warning, error",
             ),
         }
 
@@ -805,6 +811,7 @@ fn parse_url(raw: &str) -> Option<ParsedUrl> {
 mod tests {
     use crate::defaults::defaults;
     use crate::settings::Settings;
+    use crate::validate::valid_account_id;
 
     fn open_bridge(bind: &str) -> Settings {
         let mut settings = defaults("/home/test");
@@ -812,6 +819,26 @@ mod tests {
         settings.bridge.allow_anonymous = true;
         settings.bridge.bind = bind.to_string();
         settings
+    }
+
+    /// The rule the refusal text states, checked against the rule the code
+    /// applies: an id starts with a letter, and `-`/`_` are separators that
+    /// only ever sit in the middle.
+    #[test]
+    fn an_account_id_starts_with_a_letter() {
+        for id in ["work", "personal-2", "work_2", "a"] {
+            assert!(valid_account_id(id), "{id:?} must be accepted");
+        }
+        for id in ["-work", "_work", "2work", "", "Work"] {
+            assert!(!valid_account_id(id), "{id:?} must be refused");
+        }
+        let mut settings = defaults("/home/test");
+        settings.clients.codex.chatgpt_accounts = vec!["_work".to_string()];
+        let error = settings.validate().expect("a leading _ must be refused");
+        assert!(
+            error.contains("starting with a letter"),
+            "the refusal must state the rule it enforces: {error}"
+        );
     }
 
     #[test]

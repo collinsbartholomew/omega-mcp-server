@@ -376,10 +376,29 @@ pub fn family_of(served_id: &str) -> &str {
     }
 }
 
-/// Whether an id already carries this family's own free spelling.
+/// Whether an id already carries a free marker, in either published spelling.
 pub fn is_marked(family: &str, id: &str) -> bool {
     let spellings = free_marker(family).spellings();
-    !spellings.is_empty() && spellings.iter().any(|spelling| id.ends_with(spelling))
+    if spellings.iter().any(|spelling| id.ends_with(spelling)) {
+        return true;
+    }
+    // Both spellings, not only the ones this family's row names.
+    //
+    // [`free_marker`] answers `FreeMarker::Colon` for a family with no row, so
+    // asking only for the family's own spellings told [`mark_free`] that an id
+    // already carrying a `-free` was UNMARKED, and it appended its colon on
+    // top — a suffix that ends `-free:free`, an id no client types and no
+    // provider serves. That doubling is exactly what the per-family marker
+    // datum exists to prevent, and it survived for every family the row table
+    // does not name: a family can be missing from the table, a provider is not
+    // missing from its own catalog.
+    //
+    // A family that marks nothing still answers false: for it a `-free` suffix
+    // is the model's own name, not a marker the bridge could remove.
+    !spellings.is_empty()
+        && [FREE_MARKER_COLON, FREE_MARKER_HYPHEN]
+            .iter()
+            .any(|spelling| id.ends_with(spelling))
 }
 
 /// Marks a served id free in the family's own convention. An id that already
@@ -435,19 +454,30 @@ pub fn entry_for<'a>(
         .find_map(|variant| entries.get(variant.as_str()))
 }
 
-/// Parse one provider model-list body ("{"data": [..]}") into upstream entries.
+/// Parse one provider model-list body into upstream entries.
 pub(crate) fn parse_model_list(value: &JsonValue) -> Vec<UpstreamEntry> {
-    let Some(list) = value.get("data").and_then(|v| v.as_array()) else {
+    let Some(list) = model_list(value) else {
         return Vec::new();
     };
     list.iter()
         .filter_map(|item| {
             let model = item.as_object()?;
+            // An entry with no id is not a model.
+            //
+            // `str_field` answers "" for an absent id, for a null id and for an
+            // id published as a number, and an empty id becomes the served id
+            // "<family>/" — advertised in /v1/models, resolved by nobody, and
+            // 404 on every request that asked for it by that name. The entry is
+            // dropped rather than served under a name that cannot be used.
+            let id = str_field(model, "id");
+            if id.trim().is_empty() {
+                return None;
+            }
             let pricing = object_get(&model[..], "pricing")
                 .and_then(|v| v.as_object())
                 .map(|v| parse_pricing(&v[..]));
             Some(UpstreamEntry {
-                id: str_field(model, "id"),
+                id,
                 label: str_field(model, "label"),
                 name: str_field(model, "name"),
                 endpoint: str_field(model, "endpoint"),
@@ -458,6 +488,42 @@ pub(crate) fn parse_model_list(value: &JsonValue) -> Vec<UpstreamEntry> {
             })
         })
         .collect()
+}
+
+/// The model list a provider's body carries, across the shapes providers
+/// actually publish.
+///
+/// Only `{"data": [...]}` — the OpenAI spelling — was read, and every other
+/// shape came back as an empty list. That is indistinguishable from a provider
+/// that publishes no models, and the consequence is not cosmetic: a catalog
+/// refresh REPLACES the catalog when a fetch lands, so an account whose list is
+/// a bare array, or nests it under `models` or `result.models`, lost every
+/// model it served at the first refresh — while the fetch itself reported
+/// success.
+///
+/// A body in none of these shapes still yields no entries. What this removes is
+/// the ambiguity between "this provider lists no models" and "this provider
+/// lists models in a shape nobody read": the second now resolves to its own
+/// list rather than to the first.
+fn model_list(value: &JsonValue) -> Option<&Vec<JsonValue>> {
+    // A bare top-level array: `[{...}, {...}]`.
+    if let Some(list) = value.as_array() {
+        return Some(list);
+    }
+    // {"data": [...]} — the OpenAI spelling.
+    if let Some(list) = value.get("data").and_then(|v| v.as_array()) {
+        return Some(list);
+    }
+    // {"models": [...]} — the shape a list endpoint that is not OpenAI-shaped
+    // publishes.
+    if let Some(list) = value.get("models").and_then(|v| v.as_array()) {
+        return Some(list);
+    }
+    // {"result": {"models": [...]}} — the list behind one level of envelope.
+    value
+        .get("result")
+        .and_then(|result| result.get("models"))
+        .and_then(|v| v.as_array())
 }
 
 fn str_field(model: &[(String, JsonValue)], key: &str) -> String {
@@ -490,7 +556,16 @@ fn parse_pricing(value: &[(String, JsonValue)]) -> UpstreamPricing {
         cache_write: price("cache_write_usd_per_1m"),
         prompt: price("prompt"),
         completion: price("completion"),
-        cache_input: price("input_cache_write"),
+        // `input_cache_read`, the companion of `input_cache_write` above, not
+        // the write price itself.
+        //
+        // The field is a READ price and was being fed a WRITE price, so the two
+        // naming conventions this block mixes (`cache_read_usd_per_1m` and
+        // `input_cache_*`) crossed over: a model whose cache-read price is free
+        // and whose cache-write price is not reported `all_zero()` false, and a
+        // model that publishes only a write price had its read price invented
+        // from it. The key is read once, into the field that means it.
+        cache_input: price("input_cache_read"),
     }
 }
 
@@ -599,10 +674,19 @@ pub struct PersistedModel {
     pub excluded: bool,
     /// The daemon's own status word for this model: `"Ok"` or `"Fail"`.
     ///
-    /// Read so a catalog seeded from disk offers only what the daemon recorded as
-    /// answering. The bridge's own fold never needed it — it decides from a live
-    /// fetch — but a seed has nothing else to go on, and offering a model the
-    /// daemon probed and refused is the defect rule 38a exists to prevent.
+    /// Parsed and carried, and deliberately NOT the gate a seed applies. The
+    /// status belongs to ONE account, and eight accounts serve the same upstream
+    /// model: a model recorded `Fail` on the account whose state file happens to
+    /// be read first can be answering perfectly on the other seven. Refusing on
+    /// that word made models vanish between binding and the first fetch, which
+    /// is why the seed's only refusal is [`PersistedModel::excluded`] — the
+    /// daemon's verdict that the model answers nothing validly at all.
+    ///
+    /// The bridge's own fold does not read it either; it decides from a live
+    /// fetch. So nothing in this crate offers-or-refuses on `status`, and a
+    /// helper that did (`servable`, combining it with `excluded`) was removed
+    /// rather than left sitting here as an invitation to "fix" the seed to match
+    /// a rule the seed was written not to follow.
     pub status: String,
     pub free: bool,
     pub image_support: String,
@@ -612,13 +696,6 @@ pub struct PersistedModel {
     pub max_output_tokens: i64,
     /// The display name the daemon gave the model, when it learned one.
     pub label: String,
-}
-
-impl PersistedModel {
-    /// Whether the daemon recorded this model as answering.
-    pub fn servable(&self) -> bool {
-        !self.excluded && self.status.eq_ignore_ascii_case("ok")
-    }
 }
 
 /// The daemon's persisted state for one account's whole catalog.
@@ -874,6 +951,28 @@ fn parse_rfc3339(text: &str) -> Option<SystemTime> {
     let hour: u32 = text.get(11..13)?.parse().ok()?;
     let minute: u32 = text.get(14..16)?.parse().ok()?;
     let second: u32 = text.get(17..19)?.parse().ok()?;
+    // The calendar ranges are checked before the arithmetic, and a date outside
+    // them reads as None rather than as a wrong instant.
+    //
+    // `days_from_civil` is only an inverse inside the calendar's own ranges. A
+    // month of 13 took the `month > 2` branch and computed a date in the
+    // following year; month 0 and day 0 folded back into the previous month;
+    // day 45 spilled into the next one. Every one of those is a plausible
+    // -looking SystemTime, and the callers cannot tell it from a real one:
+    // `model_gated` and `account_gated` compare it against now, so a wrong
+    // `limit_until` gates a model forever or expires it at a moment no provider
+    // stated. An unreadable date is None — "no limit in force", the reading a
+    // missing timestamp already gets — rather than a date that never existed.
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    // 60 is a leap second, which RFC 3339 permits; 61 is not a time of day.
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
     let mut seconds = days * 86_400 + (hour as i64) * 3600 + (minute as i64) * 60 + second as i64;
     // A timezone offset shifts back to UTC.
@@ -889,7 +988,32 @@ fn parse_rfc3339(text: &str) -> Option<SystemTime> {
         0
     };
     seconds -= offset;
-    Some(UNIX_EPOCH + std::time::Duration::from_secs(seconds.max(0) as u64))
+    // A pre-epoch instant reads as None rather than as the epoch.
+    //
+    // Clamping to zero turned every date before 1970 — a limit written with a
+    // garbled year, a negative offset past the epoch — into the one instant
+    // that looks valid and means nothing. The numeric branch of
+    // [`parse_timestamp`] already refuses a non-positive nanosecond count for
+    // exactly this reason; the string branch had no equivalent, so the same
+    // malformed value arrived through two doors and only one of them closed.
+    if seconds < 0 {
+        return None;
+    }
+    Some(UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64))
+}
+
+/// The number of days in a month, honouring the Gregorian leap-year rule.
+/// A month outside 1..=12 has no length and reads as 0, so every day is
+/// outside it.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let Some(days) = DAYS.get(month.wrapping_sub(1) as usize).copied() else {
+        return 0;
+    };
+    if month == 2 && (year % 4 == 0 && year % 100 != 0 || year % 400 == 0) {
+        return 29;
+    }
+    days
 }
 
 fn parse_offset(text: &str) -> i64 {
@@ -957,7 +1081,22 @@ impl JsonValue {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(true) => out.push_str("true"),
             JsonValue::Bool(false) => out.push_str("false"),
-            JsonValue::Number(value) => out.push_str(&format!("{value}")),
+            JsonValue::Number(value) => {
+                // A non-finite float is not a JSON number, and writing one puts
+                // a token no JSON parser accepts on the wire.
+                //
+                // `1e400` parses to `inf` rather than failing, so a body that
+                // arrives with an out-of-range number is relayed with `inf`
+                // exactly as it came — and every strict parser downstream then
+                // rejects the whole document. `null` is the honest JSON for "no
+                // number here"; the alternative, a fabricated `0`, is a price or
+                // a limit that was never stated.
+                if value.is_finite() {
+                    out.push_str(&format!("{value}"));
+                } else {
+                    out.push_str("null");
+                }
+            }
             JsonValue::String(value) => push_string(out, value),
             JsonValue::Array(items) => {
                 out.push('[');
@@ -1523,6 +1662,125 @@ mod tests {
         );
     }
 
+    /// Every list shape a provider publishes is read, and an entry with no id
+    /// is not a model.
+    ///
+    /// Reading only `{"data": [...]}` returned an empty list for every other
+    /// shape, which is indistinguishable from a provider that lists no models —
+    /// and a refresh that lands REPLACES the catalog, so an account whose list
+    /// is a bare array, or nests it under `models` or `result.models`, lost
+    /// every model at the first refresh while the fetch reported success.
+    /// A date outside the calendar reads as None, not as a wrong instant.
+    ///
+    /// The arithmetic that turns a date into seconds is only an inverse inside
+    /// the calendar's own ranges, and every out-of-range field used to produce
+    /// a SystemTime that looked real. The callers compare that instant against
+    /// now, so a wrong `limit_until` gates a model forever or expires it at a
+    /// moment no provider stated.
+    #[test]
+    fn a_date_that_is_not_a_date_reads_as_none_rather_than_as_a_wrong_instant() {
+        for text in [
+            "2026-13-10T00:00:00Z", // month 13 takes the month > 2 branch
+            "2026-00-10T00:00:00Z", // month 0 folds into the previous year
+            "2026-12-00T00:00:00Z", // day 0 folds into the previous month
+            "2026-12-45T00:00:00Z", // day 45 spills into the next month
+            "2026-02-30T00:00:00Z", // February has 28 days
+            "2023-02-29T00:00:00Z", // 2023 is not a leap year
+            "2026-12-10T25:00:00Z", // hour 25 is not an hour
+            "1960-01-01T00:00:00Z", // before the epoch: the clamp read it as 1970
+            "not-a-date-at-all!!!!",
+        ] {
+            assert!(
+                parse_rfc3339(text).is_none(),
+                "{text} is not a date and must not become an instant"
+            );
+        }
+        // The ranges that ARE in the calendar still parse, leap day included,
+        // and the epoch itself is a date rather than a rejection.
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(UNIX_EPOCH));
+        assert!(parse_rfc3339("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339("2000-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339("1900-02-29T00:00:00Z").is_none());
+        assert_eq!(
+            parse_rfc3339("2026-12-10T05:14:34Z"),
+            parse_rfc3339("2026-12-10T05:14:34.000Z"),
+            "fractional seconds do not change the instant"
+        );
+    }
+
+    /// A `\uD83D\uDE00` pair is one character, and a non-finite float is not a
+    /// JSON number.
+    ///
+    /// Both ends of the relay matter here: the bridge parses provider bodies
+    /// and client requests and writes them back out, so a mangled character or
+    /// an `inf` token travels to the client in place of what the provider sent.
+    #[test]
+    fn a_surrogate_pair_round_trips_and_a_non_finite_number_does_not_reach_the_wire() {
+        // U+1F600 GRINNING FACE, published as a surrogate pair.
+        let value = parse_json_value(r#""\uD83D\uDE00""#.as_bytes()).expect("parses");
+        assert_eq!(value.as_string(), Some("\u{1F600}"));
+        // Written back out it is the character itself: the writer escapes only
+        // what JSON requires, and a non-BMP character is not one of them.
+        assert_eq!(value.to_json(), "\"\u{1F600}\"");
+        // The same character written directly is the same string.
+        let direct = format!("\"\u{1F600}\"");
+        assert_eq!(parse_json_value(direct.as_bytes()).expect("parses"), value);
+        // A lone half is malformed and reads as the replacement character, not
+        // as an invalid code point.
+        let lone_high = parse_json_value(r#""\uD83D""#.as_bytes()).expect("parses");
+        assert_eq!(lone_high.as_string(), Some("\u{fffd}"));
+        let lone_low = parse_json_value(r#""\uDE00""#.as_bytes()).expect("parses");
+        assert_eq!(lone_low.as_string(), Some("\u{fffd}"));
+        // A surrogate pair inside an object survives the rewrite whole.
+        let body = parse_json_value(
+            r#"{"choices":[{"message":{"content":"\uD83D\uDE00"}}]}"#.as_bytes(),
+        ).expect("parses");
+        let written = body.to_json();
+        assert!(
+            written.contains('\u{1F600}'),
+            "the relayed body keeps the character: {written}"
+        );
+        assert!(
+            !written.contains('\u{fffd}'),
+            "and no replacement character in its place: {written}"
+        );
+        // `inf`, `-inf` and `NaN` are not JSON. Rust's f64 parse turns an
+        // out-of-range literal into `inf` instead of failing, so the guard is on
+        // the writer: the document stays parseable instead of carrying a token
+        // every strict parser rejects.
+        let huge = parse_json_value(b"{\"n\":1e400}").expect("parses");
+        assert_eq!(huge.to_json(), "{\"n\":null}");
+        let negative = parse_json_value(b"{\"n\":-1e400}").expect("parses");
+        assert_eq!(negative.to_json(), "{\"n\":null}");
+        // A finite number is untouched, in and out of a container.
+        let finite = parse_json_value(b"{\"n\":[1,2.5,-3]}").expect("parses");
+        assert_eq!(finite.to_json(), "{\"n\":[1,2.5,-3]}");
+    }
+
+    #[test]
+    fn every_published_list_shape_is_read_and_an_entry_without_an_id_is_dropped() {
+        for body in [
+            r#"[{"id":"a"},{"id":"b"}]"#,
+            r#"{"data":[{"id":"a"},{"id":"b"}]}"#,
+            r#"{"models":[{"id":"a"},{"id":"b"}]}"#,
+            r#"{"result":{"models":[{"id":"a"},{"id":"b"}]}}"#,
+        ] {
+            let value = parse_json_value(body.as_bytes()).expect("valid JSON");
+            let listed = parse_model_list(&value);
+            let ids: Vec<&str> = listed.iter().map(|entry| entry.id.as_str()).collect();
+            assert_eq!(ids, vec!["a", "b"], "{body} lists two models");
+        }
+        // An absent, null, numeric or blank id would be served as "<family>/",
+        // advertised in /v1/models and 404 on every request that named it.
+        let value = parse_json_value(
+            br#"{"data":[{"name":"no id"},{"id":null},{"id":42},{"id":"  "},{"id":"real"}]}"#,
+        )
+        .expect("valid JSON");
+        let entries = parse_model_list(&value);
+        assert_eq!(entries.len(), 1, "only the id'd entry survives: {entries:?}");
+        assert_eq!(entries[0].id, "real");
+    }
+
     #[test]
     fn the_entry_json_is_the_shape_v1_models_serves() {
         let entry = CatalogEntry {
@@ -1697,6 +1955,13 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Reads the four hex digits of a `\uXXXX` escape, the `\u` already
+    /// consumed.
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let hex: String = (0..4).map(|_| self.bump().unwrap_or('\0')).collect();
+        u32::from_str_radix(&hex, 16).ok()
+    }
+
     fn parse_value(&mut self) -> Option<JsonValue> {
         match self.peek()? {
             '{' => self.parse_object(),
@@ -1783,9 +2048,41 @@ impl<'a> JsonParser<'a> {
                         'b' => out.push('\u{8}'),
                         'f' => out.push('\u{c}'),
                         'u' => {
-                            let hex: String = (0..4).map(|_| self.bump().unwrap_or('\0')).collect();
-                            let code = u32::from_str_radix(&hex, 16).ok()?;
-                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                            let code = self.parse_hex4()?;
+                            // A surrogate pair is ONE character, and it is not a
+                            // code point on its own.
+                            //
+                            // Decoding each `\uXXXX` as it arrived read the two
+                            // halves of a non-BMP character as two invalid code
+                            // points, so one emoji or CJK extension character
+                            // became two U+FFFD — and the bridge RELAYS these
+                            // bodies, so the mangled string went back to the
+                            // client in place of the provider's own text.
+                            let scalar = if (0xD800..=0xDBFF).contains(&code) {
+                                // High half: the low half follows as `\uDCxx`.
+                                let low = if self.text[self.pos..].starts_with("\\u") {
+                                    self.pos += 2;
+                                    self.parse_hex4()
+                                } else {
+                                    None
+                                };
+                                match low.filter(|low| (0xDC00..=0xDFFF).contains(low)) {
+                                    Some(low) => {
+                                        0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                                    }
+                                    // A high half with nothing to complete it is
+                                    // malformed, and reads as the replacement
+                                    // character rather than as a code point that
+                                    // does not exist.
+                                    None => 0xFFFD,
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                // A lone low half completes nothing.
+                                0xFFFD
+                            } else {
+                                code
+                            };
+                            out.push(char::from_u32(scalar).unwrap_or('\u{fffd}'));
                         }
                         _ => return None,
                     }

@@ -239,7 +239,19 @@ fn decode_section<'a>(
         Json::Null => Ok(()),
         Json::Object(entries) => {
             for (key, _) in entries {
-                if !site.fields.contains(&key.as_str()) {
+                // Go's `encoding/json` matches a field name case-insensitively, so
+                // a hand-edited `"Enabled": false` is the `enabled` field and not an
+                // unknown one. This check compared for exact equality, which made
+                // `get`'s own case-insensitive fallback unreachable — it could never
+                // fire, because the key was refused before any setter ran.
+                //
+                // A name that matches no field in any case is still unknown, which is
+                // what `DisallowUnknownFields` is for.
+                if !site
+                    .fields
+                    .iter()
+                    .any(|field| field.eq_ignore_ascii_case(key.as_str()))
+                {
                     return Err(format!("{} \"{}\"", UNKNOWN_FIELD_ERROR, key));
                 }
             }

@@ -94,7 +94,7 @@ pub fn ensure_bridge_token(lookup: &dyn Fn(&str) -> String) -> Result<(), String
     // Reading the file, setting one key and writing it back preserves all of it:
     // the operator's own keys stay in their environment, their minimal file stays
     // minimal, and the one value this function exists to pin is pinned.
-    let token = generate_bridge_token();
+    let token = generate_bridge_token()?;
     let existing = std::fs::read(&path).ok();
     let document = match &existing {
         Some(bytes) => crate::json::parse(bytes).ok(),
@@ -162,29 +162,52 @@ fn set_bridge_token(value: crate::json::Json, token: &str) -> crate::json::Json 
     crate::json::object(patched)
 }
 
-/// A random 192-bit bridge token in lowercase hex.
+/// A random 192-bit bridge token: 24 bytes from the operating system's
+/// generator, in lowercase hex at a fixed 48 characters.
 ///
-/// Reads 24 bytes from `/dev/urandom` where it exists. Where it does not, the
-/// fallback is a time/pid mixture (the same source the bridge uses for
-/// synthetic response ids): the token fronts a loopback listener, and the
-/// fallback is documented rather than silently weak.
-fn generate_bridge_token() -> String {
+/// The token fronts every paid provider key the bridge rotates, so it is
+/// never derived from a clock or a pid — a token whose inputs an attacker can
+/// guess is a way into those keys even on a loopback listener. A platform
+/// with no generator is an error the caller reports, not a weaker token.
+fn generate_bridge_token() -> Result<String, String> {
+    let mut bytes = [0u8; 24];
+    fill_random(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Fills `buf` from the operating system's generator: `/dev/urandom` on Unix
+/// and `RtlGenRandom` (the system RNG in advapi32) on Windows. Both are the
+/// platform's own, so the crate stays dependency-free — the same shape
+/// `omega-updater`'s signature uses for its checksums.
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    // Each platform block ends in `return`: the sibling cfg blocks make a
+    // shared tail expression impossible.
+    #[allow(clippy::needless_return)]
     #[cfg(unix)]
     {
         use std::io::Read;
-        if let Ok(mut file) = fs::File::open("/dev/urandom") {
-            let mut bytes = [0u8; 24];
-            if file.read_exact(&mut bytes).is_ok() {
-                return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            }
-        }
+        let mut file =
+            fs::File::open("/dev/urandom").map_err(|error| format!("/dev/urandom: {error}"))?;
+        file.read_exact(buf)
+            .map_err(|error| format!("read /dev/urandom: {error}"))?;
+        return Ok(());
     }
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:024x}", nanos ^ ((std::process::id() as u128) << 64))
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn RtlGenRandom(handle: *mut std::ffi::c_void, len: u32) -> u8;
+        }
+        let ok = unsafe { RtlGenRandom(buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if ok == 0 {
+            return Err("the operating system refused to produce random bytes".to_string());
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        return Err("no operating-system random source on this platform".to_string());
+    }
 }
 
 /// Parses the file as generic JSON so a family entry that omits a newer
@@ -430,9 +453,20 @@ pub fn normalize(settings: &mut Settings) {
         &mut settings.providers.tier_recheck_interval,
         60 * 1_000_000_000,
     );
-    clamp_interval(&mut settings.limits.monitor_interval, 60 * 1_000_000_000);
-    clamp_interval(&mut settings.limits.model_cooldown, 60 * 1_000_000_000);
-    clamp_interval(&mut settings.limits.account_cooldown, 60 * 1_000_000_000);
+    // The three limit windows clamp at the values `defaults` ships, so the
+    // factory settings survive the clamp untouched: a floor above the default
+    // makes `config show` print one cadence while the daemon runs another,
+    // and `monitor_interval` is documented as cheaper than the full cycle, so
+    // stretching it to an hour defeats the setting it is supposed to be.
+    clamp_interval(
+        &mut settings.limits.monitor_interval,
+        5 * 60 * 1_000_000_000,
+    );
+    clamp_interval(&mut settings.limits.model_cooldown, 15 * 60 * 1_000_000_000);
+    clamp_interval(
+        &mut settings.limits.account_cooldown,
+        30 * 60 * 1_000_000_000,
+    );
     clamp_interval(&mut settings.feed.read_timeout, 5 * 1_000_000_000);
     clamp_interval(&mut settings.feed.write_timeout, 5 * 1_000_000_000);
     clamp_interval(&mut settings.media_fix.interval, 10 * 1_000_000_000);
@@ -653,6 +687,26 @@ mod tests {
             again.bridge.auth_token, pinned,
             "the pinned token must be stable across calls"
         );
+        // 192 bits at a fixed width: two hex digits per byte, always 48.
+        assert_eq!(pinned.len(), 48, "the token must be 48 hex digits");
+        assert!(
+            pinned
+                .chars()
+                .all(|digit| digit.is_ascii_digit() || matches!(digit, 'a'..='f')),
+            "the token must be lowercase hex: {pinned}"
+        );
+        // A second home mints a different token, which is what an operating
+        // system generator gives and a clock/pid mixture cannot promise.
+        let other = temp_dir("bridge-token-second");
+        let other_lookup = home_lookup(&other);
+        let other_path = crate::paths::settings_path(&other_lookup);
+        ensure_bridge_token(&other_lookup).expect("mint elsewhere");
+        let elsewhere = load(&other_path, &other_lookup).expect("load");
+        assert_ne!(
+            elsewhere.bridge.auth_token, pinned,
+            "two mints must not repeat"
+        );
+        let _ = std::fs::remove_dir_all(&other);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1213,6 +1267,35 @@ mod tests {
         assert_eq!(loaded.bridge.roster_ttl, Duration(30 * 60 * second));
         assert_eq!(loaded.bridge.accept_poll, Duration(2 * second));
         assert_eq!(loaded.bridge.max_connections, 4096);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The three limit windows clamp at the values `defaults` ships, so the
+    /// clamp cannot rewrite them: `config show` must print the cadence the
+    /// daemon runs, and the monitor cadence — cheaper than a full cycle by
+    /// its own documentation — must not be stretched into one.
+    #[test]
+    fn the_limit_windows_hold_the_shipped_defaults() {
+        let minute = 60 * 1_000_000_000;
+        let dir = temp_dir("load-limits");
+        let loaded = load_with_file(&dir, "{}").expect("load");
+        assert_eq!(
+            loaded.limits.monitor_interval,
+            Duration(5 * minute),
+            "the shipped monitor cadence must survive normalize"
+        );
+        assert_eq!(loaded.limits.model_cooldown, Duration(15 * minute));
+        assert_eq!(loaded.limits.account_cooldown, Duration(30 * minute));
+
+        // A zero still stops working; it lands on the same factory value.
+        let loaded = load_with_file(
+            &dir,
+            r#"{"limits":{"monitor_interval":"0s","model_cooldown":"0s","account_cooldown":"0s"}}"#,
+        )
+        .expect("load");
+        assert_eq!(loaded.limits.monitor_interval, Duration(5 * minute));
+        assert_eq!(loaded.limits.model_cooldown, Duration(15 * minute));
+        assert_eq!(loaded.limits.account_cooldown, Duration(30 * minute));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

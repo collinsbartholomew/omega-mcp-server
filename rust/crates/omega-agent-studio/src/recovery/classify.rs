@@ -31,22 +31,32 @@ type Detector = fn(&Artifact, &str, &Probe) -> Option<FailureClass>;
 
 /// The detectors, in the order the design runs them.
 ///
-/// The order matters where two classes can describe the same bytes. A truncated
-/// file is `PARTIAL-WRITE`, not `CONFIG-CORRUPT` (the design's §1 says exactly
-/// that), so the debris detectors run before the shape check. A stale lock is
-/// `LOCK-HELD` and not the class whose verb the lock would have refused, so the
-/// liveness probe runs before the file-shape detectors. And the classes with a
-/// *verb* are checked before the detect-only ones, because a class that carries
-/// a licence is the one whose repair the operator can act on without being asked.
+/// The order matters where two classes can describe the same bytes. A stale lock
+/// is `LOCK-HELD` and not the class whose verb the lock would have refused, so
+/// the liveness probe runs first.
+///
+/// After it, the artifact's **own** bytes are examined before the directory
+/// around it. [`detect_partial_write`] and [`detect_stale_backup`] both scan the
+/// artifact's siblings, and a `.tmp` belonging to some other write says nothing
+/// about this artifact: with the sibling scans first, a genuinely corrupt config
+/// sitting beside any unrelated temp was reported `PARTIAL-WRITE` — neither
+/// named corrupt nor repaired. The design's §1 rule that a *truncated* file is
+/// `PARTIAL-WRITE` rather than `CONFIG-CORRUPT` still holds, because
+/// [`detect_config_corrupt`] declines a truncated tail itself and the debris
+/// detector names it one place later.
+///
+/// And the classes with a *verb* are checked before the detect-only ones, because
+/// a class that carries a licence is the one whose repair the operator can act on
+/// without being asked.
 ///
 /// Every one of the fourteen classes appears here. An adapter that declares none
 /// of a detector's evidence answers `None` for it, which is how a client that
 /// cannot exhibit a class is never flagged for it.
 const DETECTORS: &[Detector] = &[
     detect_lock_held,
+    detect_config_corrupt,
     detect_partial_write,
     detect_stale_backup,
-    detect_config_corrupt,
     detect_schema_drift,
     detect_state_loss,
     detect_session_db_corrupt,
@@ -109,7 +119,10 @@ pub struct Probe {
     pub recorded: Option<Recorded>,
     /// The client's own lock file, when the adapter names one.
     pub lock_path: String,
-    /// The holder pid a lock names, when it names one.
+    /// The holder pid a lock names, when it names one. A caller that has none
+    /// leaves it `None` — as [`Probe::live`] does, since no sweep reads a
+    /// client's lock — and `detect_lock_held` then reads the pid the lock file
+    /// writes into itself.
     pub lock_holder: Option<u32>,
     /// The session store behind a `sqlite` artifact, when the caller opened one.
     pub session_store: Option<crate::recovery::runner::SessionHandle>,
@@ -217,6 +230,22 @@ fn detect_config_corrupt(artifact: &Artifact, _home: &str, _probe: &Probe) -> Op
         Shape::Json => crate::recovery::json_is_whole,
         Shape::Jsonc => crate::recovery::jsonc_is_whole,
         Shape::Toml => crate::recovery::shape::toml_is_whole,
+        // `Shape::Yaml` used to fall into `_ => return None`, so every artifact
+        // that declares it — continue's `config.yaml`, goose's, aider's two,
+        // warp's model routers — was never examined at all, and a `config.yaml`
+        // that will not parse read as whole. The reader already exists:
+        // [`crate::recovery::adapters::yaml_is_whole`] is the same "it parses,
+        // *and* its top level is the mapping the client reads" check the three
+        // arms above make under their own grammar.
+        //
+        // What this arm condemns is a document no YAML reader takes — an
+        // unterminated flow collection, an indentation the grammar rejects, a
+        // root that is not a mapping — and those fail under 1.1 exactly as they
+        // fail under 1.2. The divergence [`Artifact::yaml_1_2`] warns about is a
+        // *reinterpretation* of a scalar that parses either way (`yes` read as
+        // the string rather than the boolean), which is `SCHEMA-DRIFT`'s
+        // question and never a corruption report from here.
+        Shape::Yaml => crate::recovery::adapters::yaml_is_whole,
         _ => return None,
     };
     let bytes = fs::read(&artifact.path).ok()?;
@@ -225,8 +254,9 @@ fn detect_config_corrupt(artifact: &Artifact, _home: &str, _probe: &Probe) -> Op
     if bytes.is_empty() || whole(&bytes) {
         return None;
     }
-    // A truncated tail is PARTIAL-WRITE's case, and that detector runs before
-    // this one — so distinguish here by whether the file simply stops.
+    // A truncated tail is PARTIAL-WRITE's case, and the design's §1 keeps it
+    // there even though this detector now runs first: a file that simply stops
+    // is declined here so `detect_partial_write`, one place later, names it.
     if artifact_is_truncated(artifact, &bytes) {
         return None;
     }
@@ -240,6 +270,13 @@ fn detect_config_corrupt(artifact: &Artifact, _home: &str, _probe: &Probe) -> Op
 /// a live holder is the failure this class exists to avoid. A repair takes the
 /// tool's **own** advisory lock and refuses when a live holder exists; a stale
 /// client lock is never deleted.
+///
+/// The holder comes from the caller when the caller has one, and from the lock
+/// file's own body otherwise — see [`pid_named_by`]. Without that second source
+/// the detector could only ever fire in a test: `Probe::live()` builds with
+/// `..Probe::default()`, so no production sweep filled `lock_holder`, and
+/// `let holder = probe.lock_holder?;` returned `None` before the liveness probe
+/// was ever reached.
 fn detect_lock_held(artifact: &Artifact, _home: &str, probe: &Probe) -> Option<FailureClass> {
     // A caller may supply the discovered lock directly. Otherwise the
     // adapter's declaration says this artifact has a client lock at all, and
@@ -259,11 +296,36 @@ fn detect_lock_held(artifact: &Artifact, _home: &str, probe: &Probe) -> Option<F
     if !lock_path.exists() {
         return None;
     }
-    let holder = probe.lock_holder?;
+    // The holder the evidence names, from whichever source has one. A lock that
+    // names no pid is left unjudged rather than condemned.
+    let holder = match probe.lock_holder {
+        Some(holder) => Some(holder),
+        None => pid_named_by(lock_path),
+    }?;
     if holder == 0 || pid_alive(holder) {
         return None;
     }
     Some(FailureClass::LockHeld)
+}
+
+/// The pid a lock file names, when its whole body is one.
+///
+/// The clients that document a lock write the holder's pid into it and nothing
+/// else, so a body that is exactly digits is that pid and nothing else is
+/// searched for one: a JSON envelope, a namespaced key or an empty file names no
+/// pid, and guessing one is how a live holder gets condemned.
+///
+/// The range check is the same caution in numbers. The kernel's default
+/// `pid_max` is 4194304, so a body holding a larger number is a timestamp, a
+/// counter or a version — not a pid — and is refused rather than probed.
+fn pid_named_by(lock: &Path) -> Option<u32> {
+    let body = fs::read_to_string(lock).ok()?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let holder: u32 = trimmed.parse().ok()?;
+    (holder > 0 && holder < 4_194_304).then_some(holder)
 }
 
 /// Whether a process is alive on this host.
@@ -346,12 +408,29 @@ fn detect_stale_backup(artifact: &Artifact, _home: &str, _probe: &Probe) -> Opti
         if !crate::recovery::adapters::matches_backup_pattern(&name, backups.pattern) {
             continue;
         }
-        let modified = entry.metadata().ok()?.modified().ok()?;
-        let secs = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        if secs < cutoff {
+        // One sibling the tool cannot stat is *that sibling's* problem. These
+        // were `.ok()?` inside the loop of a function returning
+        // `Option<FailureClass>`, so a single unreadable entry returned `None`
+        // for the whole directory and suppressed the finding for every other
+        // backup beside it — the one class in the corpus whose licence is the
+        // client's own retention rule went silent on a broken sibling.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        // Only a regular file is a backup. A directory whose name matches the
+        // pattern is aged by whatever moved into it last, and the client's own
+        // prune refuses it for the same reason (chatbox's third safety
+        // condition: "the target is not a regular file").
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            continue;
+        };
+        if elapsed.as_secs() < cutoff {
             return Some(FailureClass::StaleBackup);
         }
     }
@@ -418,6 +497,13 @@ fn detect_state_loss(artifact: &Artifact, _home: &str, _probe: &Probe) -> Option
     if artifact.retention_setting?.trim().is_empty() {
         return None;
     }
+    // Nor is the number a licence to age *any* file the window happens to be
+    // declared on. The window is a policy over the client's transcripts, and the
+    // mtime of a configuration file is the operator's last edit — nothing about
+    // the store. See [`retention_names_a_store`].
+    if !retention_names_a_store(artifact) {
+        return None;
+    }
     let path = Path::new(&artifact.path);
     let meta = fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
@@ -430,6 +516,44 @@ fn detect_state_loss(artifact: &Artifact, _home: &str, _probe: &Probe) -> Option
         return Some(FailureClass::StateLoss);
     }
     None
+}
+
+/// Whether the artifact is the session/history store a retention window is
+/// *about*, rather than the file that merely carries the setting naming it.
+///
+/// How this was decided: the record has no role field, so the role is the
+/// artifact's own `id`, which is the one place a registry record names what it
+/// is. Five artifacts declare `retention_days: Some(30)`, and three of them are
+/// configuration — claude-code's, gemini-cli's and tabnine's `settings`, because
+/// that is where `cleanupPeriodDays` and `general.sessionRetention.maxAge` are
+/// *written*. Their mtime says when the operator last edited a settings file,
+/// never when a transcript aged out, so ageing them reported `STATE-LOSS` on any
+/// install that had not touched its settings in a month. The two that name a
+/// store — jan's `threads` and cursor's `reverts` — are the ones the client's
+/// own policy deletes.
+///
+/// It is an allowlist of store roles rather than a blacklist of config roles on
+/// purpose: `STATE-LOSS` carries no verb and its whole output is a report, so a
+/// role the registry has not named yet stays silent instead of being condemned
+/// by an mtime that was never about it. The cost is a missed report for a future
+/// store under a new name, which is the direction this crate always takes when
+/// evidence is thin — and the fix for that is an adapter declaring the role, not
+/// this detector guessing at it.
+fn retention_names_a_store(artifact: &Artifact) -> bool {
+    matches!(
+        artifact.id,
+        "sessions"
+            | "session"
+            | "history"
+            | "transcripts"
+            | "transcript"
+            | "threads"
+            | "thread"
+            | "reverts"
+            | "revert"
+            | "checkpoints"
+            | "checkpoint"
+    )
 }
 
 /// `SESSION-DB-CORRUPT`: a session store exists and its header is wrong, its
@@ -514,7 +638,9 @@ fn rows_carry_provider_rejections(stores: &[&dyn crate::mediafix::SessionStore])
 }
 
 /// `CREDENTIAL-INVALID`: the credential artifact is present but empty, a declared
-/// key holds an empty value, or a recorded 401/403/auth-denial exists.
+/// key holds an empty value, or a recorded 401/403/auth-denial exists — the last
+/// of those read against a credential artifact only, never against every artifact
+/// the client owns.
 ///
 /// Recorded evidence only, never a live probe. The verb is none: the tool never
 /// writes, copies or migrates a credential, and never blanks an IDE property to
@@ -525,8 +651,8 @@ fn detect_credential_invalid(
     _home: &str,
     probe: &Probe,
 ) -> Option<FailureClass> {
-    // The recorded arm runs before the shape gate, and that order is the whole
-    // point. A recorded 401 or 403 is evidence about the *account*, and the
+    // The recorded arm runs before the shape gate below, and that order is the
+    // whole point. A recorded 401 or 403 is evidence about the *account*, and the
     // clients whose credential the tool cannot open — VS Code's secret storage,
     // a keychain entry, an encrypted blob, a JSONC or IDE-property settings file
     // holding a key — are precisely the ones a recorded denial exists to catch.
@@ -534,11 +660,29 @@ fn detect_credential_invalid(
     // `SecretStore`/`KeychainEntry` artifact, so Cody, jetbrains-ai and
     // llm-vscode never got here at all.
     //
+    // It is scoped to the artifact that *is* the credential, though. Sitting
+    // above every gate with no scope at all, one recorded denial made **every**
+    // artifact of that client report `CREDENTIAL-INVALID` — the config file, the
+    // session database, the lock — so the report never named the store the
+    // operator has to re-authenticate. The scope is the artifact's declared
+    // credential role: a surface the host owns and the tool may only report
+    // (`SecretStore`, `KeychainEntry`, `IdeProperty`, `GuiHeld`), or a record
+    // that names the keys an empty value condemns. That keeps the surfaces the
+    // paragraph above is about in reach — jetbrains-ai's GUI-held store, Cody's
+    // JetBrains property, codeium's and llm-vscode's key, librechat's and
+    // wave's config, which declare their key names — and drops the plain config
+    // and database artifacts that hold no credential fact at all.
+    //
     // A 404 is `PROVIDER-ENDPOINT-DEAD` and must never share this branch, so
     // only the auth classes are read here; and a body that says "quota" is a
     // spend limit wearing an auth code's clothes, which belongs to
     // `detect_provider_quota_exhausted` rather than to a credential.
-    if let Some(recorded) = probe.recorded()
+    let credential_surface = matches!(
+        artifact.shape,
+        Shape::SecretStore | Shape::KeychainEntry | Shape::IdeProperty | Shape::GuiHeld
+    ) || !artifact.credential_keys.is_empty();
+    if credential_surface
+        && let Some(recorded) = probe.recorded()
         && matches!(recorded.status, 401 | 403)
         && !recorded.body.to_ascii_lowercase().contains("quota")
     {
@@ -1132,6 +1276,46 @@ mod tests {
         );
     }
 
+    /// A directory whose name matches the backup pattern is not a backup file,
+    /// so it is never aged and condemned as one. The reads in this loop were
+    /// `.ok()?` as well as unfiltered, which is the other half of the fix: one
+    /// entry the tool cannot stat used to return `None` for the whole
+    /// directory.
+    #[test]
+    fn a_backup_named_directory_is_not_a_stale_backup() {
+        let (_dir, _adapter, artifact) = artifact(b"{\"settings\":{}}", true);
+        let parent = Path::new(&artifact.path)
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        let aged = parent.join("config-backup-2020-01-01T00_00_00.000Z.json");
+        std::fs::create_dir(&aged).expect("directory named like a backup");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        std::fs::File::open(&aged)
+            .expect("open")
+            .set_modified(old)
+            .expect("set mtime");
+        assert_eq!(
+            classify(&artifact, "/home/omega"),
+            None,
+            "the client's own prune refuses a target that is not a regular file"
+        );
+
+        // The same directory beside a genuine stale backup still reports it: no
+        // single entry decides the class for the whole directory.
+        let stale = parent.join("config-backup-2019-01-01T00_00_00.000Z.json");
+        std::fs::write(&stale, b"{\"old\":true}").expect("write stale");
+        std::fs::File::open(&stale)
+            .expect("open")
+            .set_modified(old)
+            .expect("set mtime");
+        assert_eq!(
+            classify(&artifact, "/home/omega"),
+            Some(FailureClass::StaleBackup),
+            "the regular file beside it is still condemned"
+        );
+    }
+
     /// A recent backup is not stale, so a healthy install reports nothing.
     #[test]
     fn a_recent_backup_is_not_stale() {
@@ -1156,6 +1340,23 @@ mod tests {
             classify(&artifact, "/home/omega"),
             Some(FailureClass::PartialWrite),
             "the debris is reported"
+        );
+    }
+
+    /// **The ordering this pin carries.** A temp that belongs to some other
+    /// write says nothing about this artifact, so a corrupt config beside one is
+    /// named corrupt: with the sibling scans first, this file was reported
+    /// `PARTIAL-WRITE` — neither named corrupt nor repaired — because
+    /// `detect_partial_write` fires on *any* `.tmp` in the directory.
+    #[test]
+    fn an_unrelated_temp_beside_a_corrupt_config_does_not_mask_it() {
+        let (_dir, _adapter, artifact) = artifact(b"[{\"settings\":{}}]", false);
+        let parent = Path::new(&artifact.path).parent().expect("parent");
+        std::fs::write(parent.join("somebody-elses-staging.tmp"), b"unrelated").expect("temp");
+        assert_eq!(
+            classify(&artifact, "/home/omega"),
+            Some(FailureClass::ConfigCorrupt),
+            "the artifact's own bytes are examined before the directory's"
         );
     }
 
@@ -1417,6 +1618,11 @@ mod tests {
             .set_modified(old)
             .expect("set mtime");
         let artifact = Artifact {
+            // The record must name the store the window is about: the detector
+            // ages a transcript, and a record that declares no store role is a
+            // file whose mtime says nothing about one. See
+            // [`retention_names_a_store`].
+            id: "sessions",
             retention_days: Some(30),
             retention_setting: Some("general.sessionRetention.maxAge"),
             ..bare_artifact(&path, Shape::Json)
@@ -1425,6 +1631,36 @@ mod tests {
             classify_with(&artifact, "/home/omega", &Probe::bare()),
             Some(FailureClass::StateLoss),
             "the client prunes by policy and the tool will not"
+        );
+    }
+
+    /// **The defect this pin carries.** Three adapters declare the window on
+    /// their *settings* artifact, because that is where the setting is written —
+    /// claude-code's `cleanupPeriodDays`, gemini-cli's and tabnine's
+    /// `general.sessionRetention.maxAge`. Ageing that file reported `STATE-LOSS`
+    /// about a configuration file on any install that had not edited it in a
+    /// month.
+    #[test]
+    fn an_untouched_settings_file_is_not_a_lost_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"{\"theme\":\"dark\"}").expect("write");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        std::fs::File::open(&path)
+            .expect("open")
+            .set_modified(old)
+            .expect("set mtime");
+        let artifact = Artifact {
+            id: "settings",
+            retention_days: Some(30),
+            retention_setting: Some("cleanupPeriodDays"),
+            ..bare_artifact(&path, Shape::Json)
+        };
+        assert_eq!(
+            classify_with(&artifact, "/home/omega", &Probe::bare()),
+            None,
+            "the mtime of a settings file is the operator's last edit, never the \
+             age of a transcript"
         );
     }
 
@@ -1587,6 +1823,38 @@ mod tests {
             classify_with(&artifact, "/home/omega", &missing),
             None,
             "the same response is not repeated against a non-endpoint artifact"
+        );
+    }
+
+    /// **The scope this pin carries.** A recorded denial names the credential,
+    /// not every artifact the client owns: sitting above every gate with no
+    /// scope, one 401 made the client's config file, its session database and
+    /// its lock all report `CREDENTIAL-INVALID`, so the report never named the
+    /// store the operator has to re-authenticate.
+    #[test]
+    fn a_recorded_denial_does_not_condemn_every_artifact_of_the_client() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let denied = Probe {
+            recorded: Some(Recorded::status(401)),
+            ..Probe::bare()
+        };
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, b"{\"settings\":{\"theme\":\"dark\"}}").expect("write");
+        assert_eq!(
+            classify_with(&bare_artifact(&config, Shape::Json), "/home/omega", &denied),
+            None,
+            "a config file that declares no credential fact is not the credential"
+        );
+        // The credential surface the class is about still answers to it.
+        let store = dir.path().join("provider_secrets.enc");
+        std::fs::write(&store, b"ciphertext").expect("write");
+        assert_eq!(
+            classify_with(
+                &bare_artifact(&store, Shape::SecretStore),
+                "/home/omega",
+                &denied
+            ),
+            Some(FailureClass::CredentialInvalid)
         );
     }
 
@@ -1962,6 +2230,26 @@ mod tests {
             ..Probe::bare()
         };
         assert_eq!(classify_with(&artifact, "/home/omega", &probe), None);
+    }
+
+    /// The holder a lock names is read from its own body when the caller has
+    /// none — which is the only way this class is reachable outside a test,
+    /// because no sweep fills `Probe::lock_holder`. Only a body that is exactly
+    /// a pid is read: a JSON envelope, a namespaced key or a timestamp is not
+    /// one, and guessing is how a live holder gets condemned.
+    #[test]
+    fn a_lock_body_is_read_as_a_holder_pid_only_when_it_is_exactly_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let lock = dir.path().join("crush.db.lock");
+        std::fs::write(&lock, "4242\n").expect("write");
+        assert_eq!(pid_named_by(&lock), Some(4242));
+        std::fs::write(&lock, "{\"pid\": 4242}\n").expect("write");
+        assert_eq!(pid_named_by(&lock), None, "a JSON body names no pid");
+        std::fs::write(&lock, "").expect("write");
+        assert_eq!(pid_named_by(&lock), None, "an empty lock names no pid");
+        // A millisecond timestamp is not a pid: it is past the default pid_max.
+        std::fs::write(&lock, "1766000000000\n").expect("write");
+        assert_eq!(pid_named_by(&lock), None, "a timestamp is not a holder");
     }
 
     /// Every detector is in the sequence, so a class that stops declaring its

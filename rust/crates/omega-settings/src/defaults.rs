@@ -115,7 +115,11 @@ pub fn defaults_for(home: &str, lookup: &dyn Fn(&str) -> String) -> Settings {
         config_dir,
         state_dir,
         goose: crate::settings::Goose {
-            config_dir: join(&[home, ".config", "goose", "custom_providers"]),
+            // The platform-aware resolver, not a hand-rolled Unix path: it
+            // honours `GOOSE_CONFIG_ROOT` and answers
+            // `%APPDATA%\Block\goose\config\custom_providers` on Windows, the
+            // same directory `clients.goose.dir` below resolves to.
+            config_dir: goose_providers_dir(home),
             provider_name: "nvidia_nim".to_string(),
         },
         zed: crate::settings::Client {
