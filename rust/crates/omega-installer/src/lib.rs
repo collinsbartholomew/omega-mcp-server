@@ -662,6 +662,30 @@ fn linux_install_plan(o: Options) -> Result<Plan, String> {
         ),
         command: Vec::new(),
     });
+    // The socket unit the service REQUIRES must be written before the reload, or
+    // the service cannot start at all.
+    //
+    // `SERVICE_UNIT` carries `Requires=<unit>.socket` and
+    // `After=network-online.target <unit>.socket`, and the template for that file
+    // (`SOCKET_UNIT`, `socket_unit_content`) existed — but no plan step ever wrote
+    // it. So systemd resolved a dependency against a file that was not on disk and
+    // every `systemctl start` failed. The operator hit this on two machines and had
+    // to remove the dependency by hand to get the daemon running at all.
+    //
+    // Writing it is the right repair rather than dropping the dependency: socket
+    // activation is what lets connections queue in the kernel across a restart
+    // instead of being refused, which is the whole reason the unit asks for it.
+    let socket_path = Path::new(&dir)
+        .join(format!("{}.socket", o.unit_name))
+        .to_string_lossy()
+        .to_string();
+    steps.push(Step {
+        description: "bridge socket definition".to_string(),
+        write_file: socket_path,
+        mode: 0o644,
+        content: socket_unit_content(&o, BRIDGE_PORT_DEFAULT),
+        command: Vec::new(),
+    });
     // The recovery unit goes in before the daemon-reload so OnFailure=
     // always resolves against a file that exists on disk.
     steps.push(Step {
@@ -759,6 +783,10 @@ fn linux_uninstall_plan(o: Options) -> Result<Plan, String> {
     for unit in [
         format!("{}-sync.timer", o.unit_name),
         format!("{}-sync.service", o.unit_name),
+        // The socket first: it owns the port the service binds, so stopping the
+        // service while the socket is still listening leaves a listener nobody
+        // serves.
+        format!("{}.socket", o.unit_name),
         format!("{}.service", o.unit_name),
     ] {
         steps.push(Step {
@@ -788,6 +816,10 @@ fn linux_uninstall_plan(o: Options) -> Result<Plan, String> {
                 .to_string(),
             Path::new(&dir)
                 .join(format!("{}-sync.service", o.unit_name))
+                .to_string_lossy()
+                .to_string(),
+            Path::new(&dir)
+                .join(format!("{}.socket", o.unit_name))
                 .to_string_lossy()
                 .to_string(),
             Path::new(&dir)
@@ -830,6 +862,16 @@ fn service_unit_content(o: &Options, identity: &str, target: &str, home: &str) -
         .replacen("%s", home, 1)
         .replacen("%s", target, 1)
 }
+
+/// `bridge.port`'s default, which is the address the installed socket owns.
+///
+/// The installer writes it rather than reading it from the settings because an
+/// install must not depend on a config file existing — the daemon has not loaded
+/// anything yet at that point. The daemon checks the activated address against its
+/// own configuration and binds its own when they disagree, so a later change to the
+/// port degrades to the previous behaviour with a logged notice rather than serving
+/// the wrong address silently.
+const BRIDGE_PORT_DEFAULT: u16 = 8091;
 
 /// The socket unit's content: the unit name it belongs to and the port it owns.
 ///
@@ -1986,7 +2028,7 @@ mod tests {
             "and it must order after it:\n{content}"
         );
 
-        let socket = socket_unit_content(&o, 8091);
+        let socket = socket_unit_content(&o, BRIDGE_PORT_DEFAULT);
         assert!(
             socket.contains("ListenStream=127.0.0.1:8091"),
             "the socket names the address:\n{socket}"
@@ -2121,6 +2163,58 @@ mod tests {
         );
         assert!(service.content.contains("User="));
         assert!(service.content.contains("Environment=HOME="));
+    }
+
+    /// The service REQUIRES a socket unit, so the plan must write that file.
+    ///
+    /// This is the defect the operator hit on two machines: the service unit carried
+    /// `Requires=omega-auto-services.socket`, the template for the file existed, and
+    /// no plan step ever wrote it — so systemd resolved a dependency against a file
+    /// that was not on disk and every `systemctl start` failed. The dependency and
+    /// the file have to be installed together, and this test is the only thing that
+    /// says so.
+    #[test]
+    fn the_plan_writes_the_socket_unit_the_service_requires() {
+        let plan = install_plan(options()).expect("plan");
+        let socket = plan
+            .steps
+            .iter()
+            .find(|step| step.description == "bridge socket definition")
+            .expect("the plan must write the socket unit the service requires");
+        assert!(
+            socket
+                .write_file
+                .ends_with("/etc/systemd/system/omega-auto-services.socket"),
+            "the socket file belongs beside the service: {}",
+            socket.write_file
+        );
+        assert!(
+            socket.content.contains("ListenStream=127.0.0.1:8091"),
+            "the socket owns the bridge port: {}",
+            socket.content
+        );
+        assert!(
+            socket.content.contains("Service=omega-auto-services.service"),
+            "and hands the connection to the daemon: {}",
+            socket.content
+        );
+
+        // And it is written BEFORE the reload, or systemd still resolves the
+        // dependency against a file that is not there yet.
+        let socket_at = plan
+            .steps
+            .iter()
+            .position(|step| step.description == "bridge socket definition")
+            .expect("the socket step");
+        let reload_at = plan
+            .steps
+            .iter()
+            .position(|step| step.description == "reload systemd")
+            .expect("the reload step");
+        assert!(
+            socket_at < reload_at,
+            "the socket must exist before the reload: socket at {socket_at}, reload at {reload_at}"
+        );
     }
 
     // ---- the darwin and windows plans -------------------------------------
