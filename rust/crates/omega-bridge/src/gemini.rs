@@ -260,7 +260,30 @@ fn tool_config_mode(object: &[(String, JsonValue)]) -> String {
 #[derive(Default)]
 struct ChatBody {
     messages: Vec<JsonValue>,
-    call_ids: std::collections::HashMap<String, String>,
+    /// A FIFO queue of the calls made to each name, consumed one per response.
+    ///
+    /// This was a `HashMap<String, String>` keyed by function NAME, so a second
+    /// call to the same name OVERWROTE the first id and every response for that
+    /// name got the LAST id issued. Two parallel calls to one tool — reading
+    /// several files, which is routine — then produced an assistant message
+    /// carrying `call_read-file_1` and `call_read-file_2` followed by two tool
+    /// messages BOTH claiming `call_read-file_2`: one id unanswered, the other
+    /// answered twice.
+    ///
+    /// That is a documented 400 across the provider corpus — "an assistant
+    /// message with `tool_calls` must be followed by tool messages responding to
+    /// each `tool_call_id`" — and it is PERMANENT, because the Gemini wire shape
+    /// carries no id at all: `functionCall` parts hold only name and args, so the
+    /// client has nothing to echo back and replays the same history every turn.
+    /// Every replay reproduced the same duplicate, and a 400 is non-retryable for
+    /// these clients, so the session was simply dead.
+    ///
+    /// A per-name queue pairs them in order. Correlation can only use name plus
+    /// order, because the protocol carries no id; a client answering out of order
+    /// would put content under the wrong call, but the layout stays valid — each
+    /// id exactly once — so the provider still accepts it, which is strictly
+    /// better than a guaranteed duplicate-plus-missing.
+    call_ids: std::collections::HashMap<String, VecDeque<String>>,
     call_seq: usize,
 }
 
@@ -290,7 +313,10 @@ impl ChatBody {
                 Part::Call(name, args) => {
                     self.call_seq += 1;
                     let id = format!("call_{}_{}", slug(name), self.call_seq);
-                    self.call_ids.insert(name.clone(), id.clone());
+                    self.call_ids
+                        .entry(name.clone())
+                        .or_default()
+                        .push_back(id.clone());
                     calls.push(JsonValue::obj(vec![
                         ("id", JsonValue::str(id)),
                         ("type", JsonValue::str("function")),
@@ -309,8 +335,8 @@ impl ChatBody {
                     // user message.
                     let id = self
                         .call_ids
-                        .get(name)
-                        .cloned()
+                        .get_mut(name)
+                        .and_then(|pending| pending.pop_front())
                         .unwrap_or_else(|| "call_unknown".to_string());
                     self.messages.push(JsonValue::obj(vec![
                         ("role", JsonValue::str("tool")),
@@ -864,11 +890,36 @@ impl Server {
         let alt_sse = request.query_value("alt") == Some("sse");
         let mut method = "generateContent".to_string();
         if let Some(index) = model.rfind(':') {
-            method = model[index + 1..].to_string();
-            model.truncate(index);
-        }
-        if method != "generateContent" && method != "streamGenerateContent" && !alt_sse {
-            return gemini_error(404, &format!("unsupported method {method}"), "NOT_FOUND");
+            let tail = &model[index + 1..];
+            // Only the two methods this surface advertises are method suffixes;
+            // every other tail belongs to the model id.
+            //
+            // The split used to take the tail unconditionally, and served ids
+            // legitimately contain a colon: OpenRouter and Token Harbor publish
+            // `:free`, and ZenMux pins a provider with `model_slug:provider_slug`.
+            // So `nvidia/g:free` lost its `:free` to the method reader.
+            //
+            // With `?alt=sse` the unknown-method guard was skipped, `method` was
+            // forced to `streamGenerateContent`, and `resolve` then matched the
+            // TRUNCATED PAID id — the client asked for the free model and was
+            // served the paid one, at the paid price, with nothing logged. On a
+            // metadata GET the same split answered 404 "unsupported method free",
+            // and `model_envelope` advertises exactly that name, so the listing
+            // pointed clients at the broken path itself.
+            if matches!(tail, "generateContent" | "streamGenerateContent") {
+                method = tail.to_string();
+                model.truncate(index);
+            } else if tail != "free"
+                && self.resolve(&model).is_none()
+                && self.resolve(&model[..index]).is_some()
+            {
+                // A genuinely foreign method, named against an id that resolves
+                // without it. `free` is exempt because it is part of the id: an
+                // uncataloged `nvidia/g:free` must answer "unknown model", not
+                // "unsupported method free", which would send the operator looking
+                // for a method that was never in the request.
+                return gemini_error(404, &format!("unsupported method {tail}"), "NOT_FOUND");
+            }
         }
         if alt_sse {
             method = "streamGenerateContent".to_string();
@@ -1049,8 +1100,9 @@ mod tests {
                 modalities: vec!["text".to_string()],
                 image_verdict: None,
             },
-            // A model without the free marker: the Gemini route reads its
-            // method from the last colon, which a :free id already spends.
+            // A model without the free marker, so the two spellings of one model
+            // are both in the catalog and a substitution between them would be
+            // observable rather than a 404.
             CatalogEntry {
                 seen_at: None,
                 id: "nvidia/plain".to_string(),
@@ -1292,6 +1344,118 @@ mod tests {
         assert!(
             gemini.contains(r#""functionCall":{"name":"get_weather","args":{"city":"Lagos"}}"#),
             "{gemini}"
+        );
+    }
+
+    /// Two calls to the SAME tool in one turn must each get their own id.
+    ///
+    /// Gemini models emit parallel function calls, and reading several files with
+    /// one tool is routine. The id map used to be keyed by function NAME, so the
+    /// second call overwrote the first and every response got the LAST id: the
+    /// assistant message carried `call_read-file_1` and `call_read-file_2` while
+    /// both tool messages claimed `call_read-file_2`. One id unanswered, the other
+    /// answered twice.
+    ///
+    /// That is a documented 400 across the provider corpus, and it is PERMANENT,
+    /// because the Gemini wire shape carries no id at all — `functionCall` parts
+    /// hold only name and args — so the client has nothing to echo back and
+    /// replays the same history every turn. A 400 is non-retryable for these
+    /// clients, so the session was simply dead.
+    #[test]
+    fn parallel_calls_to_one_tool_each_keep_their_own_id() {
+        let request = parse_gemini(
+            br#"{"contents":[
+                {"role":"user","parts":[{"text":"read both files"}]},
+                {"role":"model","parts":[
+                    {"functionCall":{"name":"read_file","args":{"path":"a"}}},
+                    {"functionCall":{"name":"read_file","args":{"path":"b"}}}]},
+                {"role":"tool","parts":[
+                    {"functionResponse":{"name":"read_file","response":{"text":"A"}}},
+                    {"functionResponse":{"name":"read_file","response":{"text":"B"}}}]}]}"#,
+        )
+        .expect("the request parses");
+        let chat = gemini_to_openai("m", &request, false).expect("translates");
+
+        // Both calls are announced, with distinct ids.
+        assert!(
+            chat.contains(r#""id":"call_read-file_1""#),
+            "the first call keeps its id: {chat}"
+        );
+        assert!(
+            chat.contains(r#""id":"call_read-file_2""#),
+            "the second call keeps its own: {chat}"
+        );
+        // And each response is answered by the id it answers, in order — not both
+        // by the last one.
+        assert!(
+            chat.contains(r#""tool_call_id":"call_read-file_1""#),
+            "the first response answers the first call: {chat}"
+        );
+        assert!(
+            chat.contains(r#""tool_call_id":"call_read-file_2""#),
+            "the second response answers the second call: {chat}"
+        );
+        // Each id appears exactly once as an answer. A duplicate here is the
+        // defect this replaces.
+        let answered: Vec<&str> = chat
+            .match_indices(r#""tool_call_id":"#)
+            .map(|_| "x")
+            .collect();
+        assert_eq!(answered.len(), 2, "exactly two answers: {chat}");
+    }
+
+    /// A `:free` id keeps its suffix, and a genuinely foreign method is still
+    /// named as one.
+    ///
+    /// The split took the tail after the last colon unconditionally, and a served
+    /// id carries its own colon — `:free`, or ZenMux's `model_slug:provider_slug`.
+    /// So `nvidia/g:free` lost its suffix to the method reader: with `?alt=sse` it
+    /// truncated to the PAID model and served it, and on a metadata GET it answered
+    /// 404 "unsupported method free" — a name `model_envelope` itself advertises,
+    /// so the listing pointed clients at the broken path.
+    #[test]
+    fn a_free_suffix_is_part_of_the_id_and_a_foreign_method_is_still_named() {
+        let server = bridge(Vec::new());
+
+        // A metadata GET on the free id answers, where it used to 404
+        // "unsupported method free" — a name `model_envelope` itself advertises,
+        // so the listing pointed clients at the broken path.
+        let meta = server.route(&request(
+            "GET",
+            "/v1beta/models/nvidia/g:free",
+            "",
+        ));
+        assert_eq!(meta.status, 200, "the free model has metadata");
+        assert!(
+            body_of(&meta).contains(r#""name":"models/nvidia/g:free""#),
+            "and names the free id: {}",
+            body_of(&meta)
+        );
+
+        // A POST on the free id resolves the free model, not a truncation of it.
+        let posted = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:generateContent",
+            BODY,
+        ));
+        assert_ne!(
+            posted.status, 404,
+            "the free model resolves rather than answering unknown model"
+        );
+
+        // A genuinely foreign method is still reported as one, because the id
+        // resolves without it and the tail is not a method this surface
+        // advertises.
+        let foreign = server.route(&request(
+            "POST",
+            "/v1beta/models/nvidia/g:free:embedContent",
+            BODY,
+        ));
+        assert_eq!(foreign.status, 404);
+        assert!(
+            body_of(&foreign).contains("unsupported method embedContent"),
+            "a foreign method is named: {}",
+            body_of(&foreign)
         );
     }
 

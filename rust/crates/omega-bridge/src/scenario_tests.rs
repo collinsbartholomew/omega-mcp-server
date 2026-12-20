@@ -316,16 +316,29 @@ fn defect_b2_a_free_model_requested_with_alt_sse_is_truncated_to_the_paid_one() 
     let _response = server.route(&request);
     let sent = upstream.captured();
     let sent_body = String::from_utf8_lossy(&sent.body).to_string();
-    // PINNED DEFECT: the bridge forwards the PAID model "g", not the free
-    // "g:free" the client asked for.
+    // FIXED, and this test now pins the correction.
+    //
+    // It used to assert the defect: the bridge forwarded the PAID model "g"
+    // because `handle_gemini_model` split the id at the last colon to recover the
+    // method, and a served id carries its own colon — `:free`, or ZenMux's
+    // `model_slug:provider_slug`. With `?alt=sse` the unknown-method guard was
+    // skipped, the method was forced to `streamGenerateContent`, and `resolve`
+    // matched the truncated paid id. The client asked for the free model and was
+    // served the paid one, at the paid price, with nothing logged.
+    //
+    // The split now takes the tail as a method only when it is exactly
+    // `generateContent` or `streamGenerateContent` — the two this surface
+    // advertises — so `:free` stays part of the id and the free model is served.
+    //
+    // Inverting the assertion is the point: a pinned-defect test that fails when
+    // its defect is fixed is that test working, not a regression.
     assert!(
-        sent_body.contains(r#""model":"g""#),
-        "DEFECT B2 (pinned): the free request was truncated to the paid model \
-         and served: {sent_body}"
+        sent_body.contains(r#""model":"g:free""#),
+        "the free id must survive now that the colon belongs to the model: {sent_body}"
     );
     assert!(
-        !sent_body.contains(r#""model":"g:free""#),
-        "the free id must not survive the alt=sse truncation: {sent_body}"
+        !sent_body.contains(r#""model":"g""#),
+        "the paid model must not be substituted for the free one: {sent_body}"
     );
 }
 
