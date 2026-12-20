@@ -745,6 +745,22 @@ pub struct Server {
     /// nothing else: it is released before the upstream call, so a provider
     /// that answers slowly never parks another request.
     rotation: Mutex<()>,
+    /// A counter that advances once per rotation, so the tiebreak spreads
+    /// requests across the family's accounts instead of always taking the first.
+    ///
+    /// The sort is by in-flight usage and then by position, and `usage` was the
+    /// whole story: it counts requests IN FLIGHT, incremented on claim and
+    /// decremented on drop. For anything but concurrent traffic every account's
+    /// count is zero at the moment of the sort, so the tiebreak was always the
+    /// first account — every request went to account one until it was benched,
+    /// and the remaining keys of the family sat idle while the first one's
+    /// allowance was spent. The operator's agents were all riding one key.
+    ///
+    /// A rotating offset in the tiebreak is what makes requests actually spread.
+    /// In-flight usage still wins when there is real concurrency — a busy account
+    /// is still avoided — and the cursor only decides between accounts that are
+    /// equally free.
+    rotation_cursor: AtomicUsize,
     /// Everything the rotation learned, newest last, bounded. This is the
     /// operator-truth channel the `eprintln!` journal could never be: a
     /// structured record a tool can read (design §4.4), carrying KEYS and
@@ -953,6 +969,7 @@ impl Server {
             started: RwLock::new(None),
             stopped: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            rotation_cursor: AtomicUsize::new(0),
             in_flight: Arc::new(AtomicUsize::new(0)),
             queue_depth: Arc::new(AtomicUsize::new(0)),
             rotation: Mutex::new(()),
@@ -3354,7 +3371,28 @@ impl Server {
             })
             .filter(|(_, state)| state.eligible_for(now, &key))
             .collect();
-        accounts.sort_by_key(|(position, state)| (state.usage.load(Ordering::Relaxed), *position));
+        // Spread the tiebreak, do not always take the first account.
+        //
+        // The sort was `(in-flight usage, position)`, and `usage` counts requests
+        // IN FLIGHT — incremented when a claim is taken and decremented when it is
+        // dropped. With no concurrency every count is zero at the moment of the
+        // sort, so the tiebreak was always position zero and EVERY request went to
+        // the family's first account until it was benched. The other seven keys sat
+        // idle while the first one's allowance was spent, which is the operator's
+        // report that requests are not spread evenly across the API keys.
+        //
+        // The cursor advances once per rotation and offsets the tiebreak, so equal
+        // accounts are taken in turn. In-flight usage still sorts first: a busy
+        // account is still avoided, and the cursor only decides between accounts
+        // that are equally free.
+        let offset = self.rotation_cursor.fetch_add(1, Ordering::Relaxed);
+        let width = accounts.len().max(1);
+        accounts.sort_by_key(|(position, state)| {
+            (
+                state.usage.load(Ordering::Relaxed),
+                position.wrapping_add(offset) % width,
+            )
+        });
         accounts.into_iter().map(|(_, state)| state).collect()
     }
 
@@ -5249,6 +5287,36 @@ mod tests {
                 .expect("the pair is still benched");
             assert_eq!(first, second, "a second bench must not extend the first");
         }
+    }
+
+    /// Requests are spread across the family's accounts, not all sent to the first.
+    ///
+    /// The sort was `(in-flight usage, position)`, and usage counts requests IN
+    /// FLIGHT — incremented on claim, decremented on drop. With no concurrency
+    /// every account reads zero at the moment of the sort, so the tiebreak was
+    /// always position zero: every request went to the family's first account
+    /// until it was benched, and the other keys of the family sat idle while that
+    /// one's allowance was spent. That is the operator's report that requests are
+    /// not spread across the API keys.
+    #[test]
+    fn requests_are_spread_across_a_familys_accounts_not_all_sent_to_the_first() {
+        let s = server();
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..6 {
+            let order = s.eligible_accounts("nvidia", "nvidia/a:free");
+            assert_eq!(order.len(), 2, "both accounts are eligible");
+            seen.push(order[0].account.id.clone());
+        }
+        let first = seen.iter().filter(|id| *id == &seen[0]).count();
+        assert!(
+            first >= 3 && first <= 3,
+            "the cursor takes equal accounts in turn, so six requests split three \
+             and three across two accounts: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|id| id != &seen[0]),
+            "at least one request must not have taken the first account: {seen:?}"
+        );
     }
 
     #[test]
