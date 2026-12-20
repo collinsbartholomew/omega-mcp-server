@@ -1745,4 +1745,310 @@ mod tests {
         // finish_reason "length" maps to max_tokens in the streaming map.
         assert!(text.contains(r#""stop_reason":"max_tokens""#), "{text}");
     }
+
+    // ---- Handler: the error surface. The Anthropic envelope, the status
+    // fold, and the rotation arms rendered in Anthropic's vocabulary.
+
+    /// A server whose accounts and catalog entry share one family, for the
+    /// arms that need a family rule (HMS's quota window, Anthropic's spend
+    /// cap) rather than the generic table.
+    fn server_for(family: &str, accounts: Vec<Account>, catalog_id: &str, model: &str) -> Server {
+        let server = Server::new(Config {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            auth_token: "tok".to_string(),
+            allow_anonymous: false,
+            state_dir: String::new(),
+            accounts,
+            cooldown: Duration::from_secs(120),
+            ..Default::default()
+        });
+        server.set_catalog(vec![CatalogEntry {
+            seen_at: None,
+            id: catalog_id.to_string(),
+            family: family.to_string(),
+            model: model.to_string(),
+            free: true,
+            label: String::new(),
+            context: 0,
+            max_output: 0,
+            modalities: vec!["text".to_string(), "image".to_string()],
+            image_verdict: None,
+        }]);
+        server
+    }
+
+    fn family_account(id: &str, family: &str, url: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            family: family.to_string(),
+            base_url: url.to_string(),
+            key: format!("k{id}"),
+            free_suffix: false,
+            api_key_header: String::new(),
+            extra_headers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused() {
+        let upstream = Loopback::json("{}");
+        let server = bridge(vec![account("1", upstream.url())]);
+        server.set_max_request_body(16);
+        let response = server.route(&post(
+            r#"{"model":"anth/a:free","messages":[{"role":"user","content":"this body is definitely longer than sixteen bytes"}]}"#,
+        ));
+        assert_eq!(response.status, 413, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"invalid_request_error""#), "{body}");
+        assert!(body.contains("request body too large"), "{body}");
+        // The bridge refuses it itself: the provider never sees the request.
+        assert!(upstream.quiet(), "an oversized body is refused before the provider");
+    }
+
+    #[test]
+    fn an_empty_body_is_refused() {
+        let server = bridge(vec![account("1", Loopback::json("{}").url())]);
+        let response = server.route(&post("   "));
+        assert_eq!(response.status, 400);
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"invalid_request_error""#), "{body}");
+        assert!(body.contains("request body is empty"), "{body}");
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_refused() {
+        let server = bridge(vec![account("1", Loopback::json("{}").url())]);
+        let response = server.route(&post("not json"));
+        assert_eq!(response.status, 400);
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"invalid_request_error""#), "{body}");
+        assert!(body.contains("request is not valid JSON"), "{body}");
+    }
+
+    #[test]
+    fn a_missing_model_is_refused() {
+        let server = bridge(vec![account("1", Loopback::json("{}").url())]);
+        let response = server.route(&post(r#"{"messages":[{"role":"user","content":"hi"}]}"#));
+        assert_eq!(response.status, 400);
+        assert!(body_of(&response).contains("model is required"));
+    }
+
+    #[test]
+    fn a_missing_messages_is_refused() {
+        let server = bridge(vec![account("1", Loopback::json("{}").url())]);
+        let response = server.route(&post(r#"{"model":"anth/a:free"}"#));
+        assert_eq!(response.status, 400);
+        assert!(body_of(&response).contains("messages are required"));
+    }
+
+    #[test]
+    fn an_unknown_model_is_a_not_found_error() {
+        let upstream = Loopback::json("{}");
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&post(
+            r#"{"model":"anth/nope","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 404);
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"not_found_error""#), "{body}");
+        assert!(body.contains("unknown model anth/nope"), "{body}");
+        assert!(upstream.quiet(), "an unknown model is refused before the provider");
+    }
+
+    #[test]
+    fn a_roster_model_answers_overloaded_not_unknown() {
+        let server = bridge(vec![account("1", Loopback::json("{}").url())]);
+        // An empty catalog leaves the roster remembering the model it served,
+        // so a gated model answers retryable (overloaded) rather than unknown.
+        server.set_catalog(Vec::new());
+        let response = server.route(&post(
+            r#"{"model":"anth/a:free","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 503);
+        let body = body_of(&response);
+        assert!(
+            body.contains("known but not being served right now"),
+            "{body}"
+        );
+        // The roster special case: 503 is overloaded_error, not the api_error
+        // anthropic_error_type(503) would give.
+        assert!(body.contains(r#""type":"overloaded_error""#), "{body}");
+    }
+
+    #[test]
+    fn an_unauthenticated_request_is_refused_in_the_anthropic_envelope() {
+        let mut request = post(
+            r#"{"model":"anth/a:free","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        request.headers.clear();
+        let response = bridge(Vec::new()).route(&request);
+        assert_eq!(response.status, 401);
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"error""#), "{body}");
+        assert!(body.contains(r#""type":"authentication_error""#), "{body}");
+    }
+
+    #[test]
+    fn an_upstream_server_error_folds_to_502_api_error() {
+        // A 500 the Messages API has no name for folds to 502 api_error
+        // (anthropic_status), carrying the provider's own message.
+        let upstream =
+            Loopback::status(500, r#"{"error":{"message":"the provider fell over"}}"#);
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&post(
+            r#"{"model":"anth/a:free","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 502, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"api_error""#), "{body}");
+        assert!(body.contains("the provider fell over"), "{body}");
+    }
+
+    #[test]
+    fn an_upstream_rate_limit_keeps_429_with_retry_after() {
+        // A generic 429 is pair-scoped: the provider's own answer relays in
+        // Anthropic's envelope (rate_limit_error) with its Retry-After.
+        let upstream = Loopback::retry_after(429, r#"{"error":{"message":"slow down"}}"#, 30);
+        let server = bridge(vec![account("1", upstream.url())]);
+        let response = server.route(&post(
+            r#"{"model":"anth/a:free","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 429, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"rate_limit_error""#), "{body}");
+        assert!(body.contains("slow down"), "{body}");
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+                .map(|(_, value)| value.as_str()),
+            Some("30"),
+            "the provider's window rides on the wire"
+        );
+    }
+
+    #[test]
+    fn the_rotation_tries_the_next_account_after_a_limit() {
+        // A 402 benches the first account whole; the second serves. The
+        // Anthropic surface rides the rotation and translates the answer.
+        let first = Loopback::status(402, r#"{"error":{"message":"payment required"}}"#);
+        let second = Loopback::json(
+            r#"{"choices":[{"message":{"content":"rotated"},"finish_reason":"stop"}]}"#,
+        );
+        let server = bridge(vec![account("1", first.url()), account("2", second.url())]);
+        let response = server.route(&post(
+            r#"{"model":"anth/a:free","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 200, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"text","text":"rotated""#), "{body}");
+        // The benched account is out of the rotation for that model until its
+        // cooldown lifts; the serving account is not.
+        assert!(server.account_cooling("1", "anth/a:free"));
+        assert!(!server.account_cooling("2", "anth/a:free"));
+    }
+
+    #[test]
+    fn an_account_wide_limit_answers_the_bridges_own_429() {
+        // HMS's `daily_quota_exceeded` is an ACCOUNT-wide limit the provider
+        // timed: the rotation cannot relay a raw 429 a client would hammer on
+        // a 30-second timer, so it answers the bridge's own 429 carrying the
+        // provider's window. The Anthropic surface renders it rate_limit_error.
+        let spent = Loopback::retry_after(
+            429,
+            r#"{"error":{"message":"You have used today's tokens","code":"daily_quota_exceeded","retry_after_s":30512}}"#,
+            30512,
+        );
+        let server = server_for(
+            "hms",
+            vec![family_account("hms1", "hms", spent.url())],
+            "hms/m",
+            "m",
+        );
+        let response = server.route(&post(
+            r#"{"model":"hms/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 429, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"rate_limit_error""#), "{body}");
+        assert_eq!(
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+                .map(|(_, value)| value.as_str()),
+            Some("30512"),
+            "the provider's window is honoured: {body}"
+        );
+    }
+
+    #[test]
+    fn a_hard_block_answers_503_overloaded_without_retry_after() {
+        // Anthropic's spend cap: a 429 whose error_code says the account hit
+        // its monthly spend limit and must not be retried. The rotation
+        // hard-blocks the account; the surface renders overloaded_error with
+        // the operator's action, and NO Retry-After (nothing to wait for).
+        let capped = Loopback::status(
+            429,
+            r#"{"error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"},"message":"your organization has reached its monthly spend limit"}}"#,
+        );
+        let server = server_for(
+            "anthropic",
+            vec![family_account("an1", "anthropic", capped.url())],
+            "anthropic/m",
+            "m",
+        );
+        let response = server.route(&post(
+            r#"{"model":"anthropic/m","messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 503, "{}", body_of(&response));
+        let body = body_of(&response);
+        assert!(body.contains(r#""type":"overloaded_error""#), "{body}");
+        assert!(body.contains("hard-blocked"), "{body}");
+        assert!(
+            !response
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("Retry-After")),
+            "a hard block carries no Retry-After: {body}"
+        );
+    }
+
+    #[test]
+    fn a_degraded_stream_frame_is_recorded_under_the_translator() {
+        // A 200 SSE stream carrying a degraded frame (finish_reason "error",
+        // NanoGPT's shape, which keeps its 200). The tap rides UNDER the
+        // translator: the provider's own OpenAI-shaped frame is read as it
+        // passes, so the failure reaches the record and the bench decision
+        // even though the client receives Anthropic events.
+        let upstream = Loopback::event_stream(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let server = bridge(vec![account("1", upstream.url())]);
+        let mut response = server.route(&post(
+            r#"{"model":"anth/a:free","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ));
+        assert_eq!(response.status, 200);
+        // The client still receives the Anthropic event vocabulary.
+        let text = drain_stream(&mut response);
+        assert!(text.contains("event: message_start"), "{text}");
+        assert!(text.contains("event: message_stop"), "{text}");
+        // The degraded frame was seen by the tap under the translator: the
+        // pair stands down and the record carries the failure.
+        assert!(
+            server.account_cooling("1", "anth/a:free"),
+            "the degraded stream benched the pair"
+        );
+        let records = server.provider_records();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.kind == crate::verdict::RecordKind::StreamFailure),
+            "the stream failure is recorded"
+        );
+    }
 }
