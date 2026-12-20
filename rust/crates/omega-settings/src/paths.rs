@@ -148,19 +148,53 @@ fn env_or_empty(key: &str) -> String {
 ///
 /// Ported from `omega/internal/settings/paths.go` (`CrushRcPath`).
 pub fn crush_rc_path(home: &str) -> String {
+    // `CRUSH_GLOBAL_CONFIG` is a DIRECTORY, not a file.
+    //
+    // The override used to be returned verbatim as the crushrc path, on the
+    // reasoning that "the override points at a config file the operator chose". It
+    // does not. Crush's own `GlobalConfig()` does `filepath.Join(crushGlobal,
+    // "crush.json")`, and `shellConfigSibling` places the `crushrc` BESIDE that json
+    // — so the override is the directory holding both, and the crushrc is
+    // `<override>/crushrc`.
+    //
+    // Returning the directory itself was wrong in two ways, and the second one
+    // takes crush down:
+    //
+    // - when the path is an existing directory, the writer's atomic rename fails
+    //   every sync, so the providers are never delivered
+    // - when it does not exist, the writer CREATES A REGULAR FILE AT THE OPERATOR'S
+    //   CHOSEN DIRECTORY PATH. Crush then resolves `<file>/crush/crush.json`, gets
+    //   `ENOTDIR` — which is not `IsNotExist`, so it is not treated as "no config" —
+    //   and exits 1 at startup. The operator sets one variable, crush stops
+    //   starting, and the tool that broke it reports success.
+    //
+    // XDG is honoured for the same reason. Crush reads
+    // `$XDG_CONFIG_HOME/crush/crushrc` when the variable is set, so a hardcoded
+    // `~/.config/crush/crushrc` writes a file crush never loads while every sync
+    // logs that it did. This module already honours XDG for the tool's own settings,
+    // which makes the asymmetry accidental rather than deliberate.
     if let Ok(override_dir) = env::var("CRUSH_GLOBAL_CONFIG")
-        && !override_dir.is_empty()
+        && !override_dir.trim().is_empty()
     {
-        // The override points at a config file the operator chose.
-        return override_dir;
+        return join(&[override_dir.trim(), "crushrc"]);
     }
-    if cfg!(windows) {
-        let profile = first_non_empty(&[&env_or_empty("USERPROFILE"), home]);
-        if !profile.is_empty() {
-            return join(&[&profile, ".config", "crush", "crushrc"]);
-        }
+    let base = if cfg!(windows) {
+        first_non_empty(&[&env_or_empty("USERPROFILE"), home])
+    } else {
+        home.to_string()
+    };
+    if base.is_empty() {
+        return String::new();
     }
-    join(&[home, ".config", "crush", "crushrc"])
+    let config_home = env::var("XDG_CONFIG_HOME")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let config_home = if config_home.is_empty() {
+        join(&[&base, ".config"])
+    } else {
+        config_home
+    };
+    join(&[&config_home, "crush", "crushrc"])
 }
 
 /// Codex's `config.toml`.
