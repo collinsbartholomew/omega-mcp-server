@@ -4123,7 +4123,7 @@ fn write_claude(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), Stri
         //
         // The env block above still belongs in `settings.json`, which is where the
         // corpus documents it; only the server list moves.
-        if let Err(error) = write_claude_user_mcp(&servers, logger) {
+        if let Err(error) = write_claude_user_mcp(cfg, &servers, logger) {
             logger.warn(
                 "claude user-scope MCP registration failed; the settings file was still written",
                 &[
@@ -4137,6 +4137,40 @@ fn write_claude(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), Stri
     let out = serde_json::to_string_pretty(&sort_json_keys(&serde_json::Value::Object(doc)))
         .map_err(|e| e.to_string())?;
     backup_and_write(&path, format!("{out}\n").as_bytes(), logger)
+}
+
+/// Where Claude Code keeps its user-scope state file, for this configuration.
+///
+/// The state file follows the config directory, because the corpus says it does:
+/// `CLAUDE_CONFIG_DIR` "also relocates settings, session history and plugins", and
+/// Claude Code announces the relocated state file in its own output — *"this run
+/// uses /home/you/.claude/.config.json, not /home/you/.claude.json"*.
+///
+/// The env block and the MCP server therefore belong in the SAME place. Resolving
+/// them separately is how a relocated install ends up with its settings in the
+/// relocated directory and its server registration in `$HOME`, where nothing reads
+/// them.
+///
+/// `Config::home` is consulted before the live environment, per that field's own
+/// contract: writers "still write the directory the config was built against,
+/// never whichever directory the process happens to land in". Without it a test
+/// fixture pointing every path at a temp directory would still write the real
+/// `$HOME` of whatever machine runs the suite.
+fn claude_state_path(cfg: &Config) -> String {
+    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !dir.trim().is_empty()
+    {
+        return join(&[dir.trim(), ".claude.json"]);
+    }
+    let home = if cfg.home.trim().is_empty() {
+        daemon_home()
+    } else {
+        cfg.home.trim().to_string()
+    };
+    if home.is_empty() {
+        return String::new();
+    }
+    join(&[&home, ".claude.json"])
 }
 
 /// Registers the omega MCP server in Claude Code's user-scope file.
@@ -4155,14 +4189,14 @@ fn write_claude(cfg: &Config, logger: &omega_logging::Logger) -> Result<(), Stri
 /// is carried through untouched. Only the `omega` entry under `mcpServers` is this
 /// tool's.
 fn write_claude_user_mcp(
+    cfg: &Config,
     servers: &serde_json::Map<String, serde_json::Value>,
     logger: &omega_logging::Logger,
 ) -> Result<(), String> {
-    let home = daemon_home();
-    if home.is_empty() {
+    let path = claude_state_path(cfg);
+    if path.is_empty() {
         return Err("no home directory to register the MCP server in".to_string());
     }
-    let path = join(&[&home, ".claude.json"]);
     let mut doc: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let existing = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -5812,6 +5846,41 @@ mod tests {
     ///
     /// Writing the entry into `settings.json` registered an MCP server nobody reads,
     /// on an install where `mcp_enabled` defaults to true.
+    /// A relocated Claude Code stays relocated: the state file follows the config
+    /// directory, and `Config::home` beats the live environment.
+    ///
+    /// The corpus says `CLAUDE_CONFIG_DIR` "also relocates settings, session
+    /// history and plugins", and Claude Code announces the relocated state file in
+    /// its own output — *"this run uses /home/you/.claude/.config.json, not
+    /// /home/you/.claude.json"*. So the env block and the server registration
+    /// belong in the SAME place; resolving them separately is how a relocated
+    /// install ends up with its settings relocated and its server in `$HOME`,
+    /// where nothing reads them.
+    ///
+    /// `Config::home` is consulted first because writers "still write the directory
+    /// the config was built against, never whichever directory the process happens
+    /// to land in" — without it a fixture pointing every path at a temp directory
+    /// would still write the real `$HOME` of whatever machine runs the suite.
+    #[test]
+    fn the_claude_state_file_follows_the_config_rather_than_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let cfg = Config {
+            home: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let path = claude_state_path(&cfg);
+        assert_eq!(
+            path,
+            join(&[&dir.path().to_string_lossy().into_owned(), ".claude.json"]),
+            "the state file sits beside the config's home, not the process's"
+        );
+        assert!(
+            !path.is_empty(),
+            "and it is not empty, which is what the caller refuses on"
+        );
+    }
+
     #[test]
     fn the_claude_mcp_server_goes_to_the_file_claude_code_reads() {
         let mut servers = serde_json::Map::new();
