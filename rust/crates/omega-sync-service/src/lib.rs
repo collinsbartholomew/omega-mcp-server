@@ -19,8 +19,10 @@
 pub mod clock;
 pub mod config;
 pub mod log;
+pub mod master;
 pub mod shell;
 pub mod sqlite_delta;
+pub mod workspace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
