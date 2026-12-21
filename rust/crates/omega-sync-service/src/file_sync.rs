@@ -126,7 +126,7 @@ pub fn is_unique_rel(rel: &str, extra_globs: &[String]) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
     for seg in &segments {
         for b in builtin {
-            if *seg == *b || seg.starts_with("machine-one") || seg.starts_with("machine-five") {
+            if *seg == b || seg.starts_with("machine-one") || seg.starts_with("machine-five") {
                 return true;
             }
         }
@@ -157,38 +157,57 @@ pub fn is_unique_rel(rel: &str, extra_globs: &[String]) -> bool {
     false
 }
 
-/// A small `*`/`?` glob matcher over a whole relative path.
+/// A glob matcher over a whole relative path.
+///
+/// `*` matches within one path segment and `?` matches one character that is
+/// not a separator, which is what an operator writing `tmp/*` in a
+/// `.omega-unique` file means. `**` crosses separators, for the rare case of
+/// "everywhere below here".
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    // Iterative wildcard match with backtracking on the last `*`.
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star: Option<usize> = None;
-    let mut star_t = 0usize;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' ) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
+    gm(&p, &t)
+}
+
+fn gm(p: &[char], t: &[char]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    match p[0] {
+        '*' => {
+            if p.len() >= 2 && p[1] == '*' {
+                let rest = &p[2..];
+                let mut i = 0usize;
+                // A `**/` prefix also matches "not below here at all".
+                if !t.is_empty() && t[0] == '/' {
+                    i = 1;
+                }
+                while i <= t.len() {
+                    if gm(rest, &t[i..]) {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            } else {
+                let mut i = 0usize;
+                while i <= t.len() {
+                    if gm(&p[1..], &t[i..]) {
+                        return true;
+                    }
+                    // A single `*` never spans a separator.
+                    if i < t.len() && t[i] != '/' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                false
+            }
         }
+        '?' => !t.is_empty() && t[0] != '/' && gm(&p[1..], &t[1..]),
+        c => !t.is_empty() && t[0] == c && gm(&p[1..], &t[1..]),
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 /// Files that are volatile or owned by the database engine, never synced.
@@ -620,11 +639,7 @@ pub fn manifest_ungzip(bytes: &[u8]) -> std::result::Result<BTreeMap<String, Ent
 }
 
 /// Fetch a peer's manifest over ssh.
-pub fn get_remote_manifest(
-    peer: Role,
-    paths: &Paths,
-    log: &Logger,
-) -> std::result::Result<BTreeMap<String, Entry>, Box<dyn std::error::Error>> {
+pub fn get_remote_manifest(peer: Role, paths: &Paths) -> std::result::Result<BTreeMap<String, Entry>, Box<dyn std::error::Error>> {
     let host = crate::config::ssh_host_for(peer, &paths.home);
     let cmd = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"; exec \"$HOME/.local/bin/omega-sync-service\" file-manifest --gzip"
@@ -708,7 +723,7 @@ fn trash_remote_paths(peer: Role, paths: &Paths, log: &Logger, rel: &[String], s
     let host = crate::config::ssh_host_for(peer, &paths.home);
     let mut quoted = String::new();
     for p in rel {
-        quoted.push_str(shell::sh_quote(p));
+        quoted.push_str(&shell::sh_quote(p));
         quoted.push(' ');
     }
     // Each deleted path is moved under a per-pass trash directory rather than
@@ -762,7 +777,7 @@ pub fn sync_files_bidirectional(
         return report;
     }
     let local = scan_manifest(&paths.omega);
-    let remote = match get_remote_manifest(peer, paths, log) {
+    let remote = match get_remote_manifest(peer, paths) {
         Ok(m) => m,
         Err(e) => {
             report.ok = false;
@@ -829,7 +844,7 @@ pub fn verify_files_bidirectional(
     log: &Logger,
 ) -> std::result::Result<(usize, Vec<String>), Box<dyn std::error::Error>> {
     let local = scan_manifest(&paths.omega);
-    let remote = get_remote_manifest(peer, paths, log)?;
+    let remote = get_remote_manifest(peer, paths)?;
     let mut diffs = Vec::new();
     let mut paths_set: Vec<&String> = local.keys().chain(remote.keys()).collect();
     paths_set.sort();
@@ -866,7 +881,7 @@ pub fn sync_git_dirs(peer: Role, paths: &Paths, log: &Logger) -> (usize, Vec<Str
     let mut quoted = String::new();
     for r in &repos {
         if let Ok(rel) = r.strip_prefix(&paths.omega) {
-            quoted.push_str(shell::sh_quote(&rel.to_string_lossy()));
+            quoted.push_str(&shell::sh_quote(&rel.to_string_lossy()));
             quoted.push(' ');
         }
     }
@@ -980,7 +995,7 @@ fn is_fast_forward(repo: &Path, remote_head: &str) -> bool {
 fn mirror_git_dir(peer: Role, paths: &Paths, log: &Logger, rel: &str, remote_home: &str) -> bool {
     let host = crate::config::ssh_host_for(peer, &paths.home);
     let src = format!("{}/{}", paths.omega.join(rel).to_string_lossy(), ".git");
-    let dest = format!("{host}:{remote_home}@OMEGA/{rel}/.git");
+    let dest = format!("{host}:{remote_home}/@OMEGA/{rel}/.git");
     let args = ["-a", "--partial", "--timeout=600", &src, &dest];
     let opts = RunOpts::default().secs(900).env_vec(&shell::base_env(&paths.home));
     let r = shell::run("rsync", &args, &opts);
@@ -1030,8 +1045,12 @@ mod tests {
         assert!(is_excluded_file("@OMEGA/.crush/crush.db-wal"));
         assert!(is_excluded_file("crush-sessions/.crush/crush.db"));
         assert!(is_excluded_file(".crush/logs/crush.log"));
-        assert!(is_excluded_file(".omega-sync/files-state.json"));
         assert!(!is_excluded_file("@PROJECTS/x/src/main.rs"));
+        // The sync's own state directory is excluded as a directory, so the
+        // scanner never descends into it in the first place.
+        assert!(is_excluded_dir("", ".omega-sync"));
+        assert!(is_excluded_dir("", ".git"));
+        assert!(!is_excluded_dir("", ".crush"));
     }
 
     #[test]
@@ -1090,12 +1109,23 @@ mod tests {
         let mut l = BTreeMap::new();
         let mut r = BTreeMap::new();
         let mut b = BTreeMap::new();
-        // The peer still has it and it matches the baseline: the local delete
-        // is real and must propagate.
+        // This side still has a file the peer no longer has, and it matches the
+        // baseline: the peer deleted it, so this side's copy goes too.
         l.insert("gone.txt".to_string(), file(10, 100));
         b.insert("gone.txt".to_string(), file(10, 100));
         let plan = plan_sync(&l, &r, &b, &[]);
-        assert_eq!(plan.delete_remote, vec!["gone.txt".to_string()]);
+        assert_eq!(plan.delete_local, vec!["gone.txt".to_string()]);
+        assert!(plan.to_remote.is_empty(), "a deletion is not a new file to push");
+
+        // The mirror image: the peer has it, this side does not, baseline
+        // matches — this side deleted it and the deletion travels.
+        let mut l3 = BTreeMap::new();
+        let mut r3 = BTreeMap::new();
+        let mut b3 = BTreeMap::new();
+        r3.insert("gone.txt".to_string(), file(10, 100));
+        b3.insert("gone.txt".to_string(), file(10, 100));
+        let plan3 = plan_sync(&l3, &r3, &b3, &[]);
+        assert_eq!(plan3.delete_remote, vec!["gone.txt".to_string()]);
 
         // A file the peer has that was never in the baseline is new, not deleted.
         let mut l2 = BTreeMap::new();

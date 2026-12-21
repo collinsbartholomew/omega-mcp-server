@@ -18,6 +18,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod file_sync;
 pub mod log;
 pub mod master;
 pub mod shell;
@@ -27,7 +28,7 @@ pub mod workspace;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The role this process is running as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Local,
     M1,
@@ -56,6 +57,12 @@ impl Role {
             Role::M5 => Some(Role::M1),
             Role::Local => None,
         }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
