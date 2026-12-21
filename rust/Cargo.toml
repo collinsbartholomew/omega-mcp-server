@@ -38,8 +38,6 @@ members = [
     "crates/omega-installer",        # internal/installer
     "crates/omega-packaging",        # internal/packaging
     "crates/omega-setup",            # internal/setup
-    # standalone services (not ports of a Go package)
-    "crates/omega-sync-service",     # periodic sync / DB delta / handover / workspace
     # binaries
     "crates/omega-cmd-api",               # cmd/api
     "crates/omega-cmd-auto-services",     # cmd/auto-services
