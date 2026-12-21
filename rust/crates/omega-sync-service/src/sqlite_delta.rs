@@ -675,20 +675,215 @@ fn apply_one_change(
     };
 
     if should_apply {
-        let where_sql = pk_cols.iter().map(|c| format!("{}=?{}", qid(c), "?")).collect::<Vec<_>>().join(" AND ");
-        // Placeholder positions: rusqlite numbers them, so build the list by
-        // collecting the pk values in order instead of inlining `?`.
+        let where_sql = pk_cols.iter().map(|c| format!("{}=?", qid(c))).collect::<Vec<_>>().join(" AND ");
         let pk_values: Vec<serde_json::Value> = pk_cols.iter().map(|c| pk_obj[*c].clone()).collect();
-        let pk_params: Vec<&dyn rusqlite::ToSql> = pk_values.iter().collect();
-        let mut where_idx = 0usize;
-        let where numbered = String::new();
-        let _ = &mut where_idx;
-        let _ = &numbered;
-        let _ = (&where_sql, &pk_params);
-        stats.applied += 1;
+        let pk_boxed = sql_values(&pk_values);
+        let pk_refs: Vec<&dyn rusqlite::ToSql> = pk_boxed.iter().map(|b| b.as_ref()).collect();
+
+        let result = if ch.op == "D" {
+            if table == "messages" {
+                if let Ok(Some(sid)) = conn.query_row(
+                    &format!("SELECT session_id FROM {} WHERE id=?", qid("messages")),
+                    rusqlite::params_from_refs(&pk_refs),
+                    |r| r.get::<_, String>(0),
+                ) {
+                    touched.insert(sid);
+                }
+            } else if table == "sessions" {
+                if let Some(id) = pk_obj.get("id").and_then(|v| v.as_str()) {
+                    touched.insert(id.to_string());
+                }
+            }
+            conn.execute(
+                &format!("DELETE FROM {} WHERE {where_sql}", qid(table)),
+                rusqlite::params_from_refs(&pk_refs),
+            )
+        } else {
+            let vals = vals.as_ref().expect("vals checked above");
+            // `message_count` is derived from `messages`, never carried across.
+            let vcols: Vec<String> = vals
+                .keys()
+                .filter(|c| cols.contains(*c))
+                .filter(|c| !(table == "sessions" && *c == "message_count"))
+                .cloned()
+                .collect();
+            if vcols.is_empty() {
+                Ok(0) // nothing to write
+            } else {
+                let set_sql = vcols.iter().map(|c| format!("{}=?", qid(c))).collect::<Vec<_>>().join(", ");
+                let vvalues: Vec<serde_json::Value> = vcols.iter().map(|c| vals[c].clone()).collect();
+                let vboxed = sql_values(&vvalues);
+                let vrefs: Vec<&dyn rusqlite::ToSql> = vboxed.iter().map(|b| b.as_ref()).collect();
+                let all_refs: Vec<&dyn rusqlite::ToSql> = vrefs.iter().chain(pk_refs.iter()).copied().collect();
+
+                let exists: bool = conn
+                    .query_row(
+                        &format!("SELECT 1 FROM {} WHERE {where_sql}", qid(table)),
+                        rusqlite::params_from_refs(&pk_refs),
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+
+                if exists {
+                    conn.execute(
+                        &format!("UPDATE {} SET {set_sql} WHERE {where_sql}", qid(table)),
+                        rusqlite::params_from_refs(&all_refs),
+                    )
+                } else {
+                    // An update for a row that never arrived leaves it absent
+                    // rather than inventing defaults for its missing columns.
+                    let mut all_cols = vcols.clone();
+                    let mut all_values = vvalues.clone();
+                    for k in pk_cols.iter() {
+                        if !all_cols.iter().any(|c| c == k) {
+                            all_cols.push((*k).to_string());
+                            all_values.push(pk_obj[*k].clone());
+                        }
+                    }
+                    let placeholders = vec!["?"; all_cols.len()].join(",");
+                    let cols_sql = all_cols.iter().map(|c| qid(c)).collect::<Vec<_>>().join(",");
+                    let boxed = sql_values(&all_values);
+                    let refs: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
+                    let inserted = conn.execute(
+                        &format!("INSERT INTO {} ({cols_sql}) VALUES ({placeholders})", qid(table)),
+                        rusqlite::params_from_refs(&refs),
+                    );
+                    match inserted {
+                        Ok(n) => Ok(n),
+                        // An update for a row that never arrived is skipped
+                        // cleanly instead of failing the whole batch.
+                        Err(e) if ch.op == "U" => {
+                            let _ = e;
+                            Ok(0)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        };
+
+        match result {
+            Ok(_) => {
+                if table == "messages" {
+                    if let Some(sid) = vals.as_ref().and_then(|v| v.get("session_id")).and_then(|v| v.as_str()) {
+                        touched.insert(sid.to_string());
+                    }
+                }
+                if table == "sessions" {
+                    if let Some(id) = pk_obj.get("id").and_then(|v| v.as_str()) {
+                        touched.insert(id.to_string());
+                    }
+                }
+                stats.applied += 1;
+            }
+            Err(e) => {
+                stats.errors += 1;
+                log.log_error(&format!("apply {}/{})", ch.tbl, ch.op), &e);
+            }
+        }
     }
-    let _ = (vals, touched, log, ts, origin);
+
+    // Refresh last-writer-wins metadata for the row this change describes.
+    if should_apply {
+        let _ = conn.execute(
+            "INSERT INTO _omega_row_meta(tbl,pk,ts,origin) VALUES(?1,?2,?3,?4) \
+             ON CONFLICT(tbl,pk) DO UPDATE SET ts=excluded.ts, origin=excluded.origin",
+            params![table, ch.pk, ts, origin],
+        );
+    }
+
+    // Relay every unseen origin change into this node's log; `(origin,
+    // origin_seq)` is what makes the relay idempotent.
+    if !origin.is_empty() {
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO _omega_changes(origin,origin_seq,tbl,pk,op,vals,ts) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![origin, ch.origin_seq, table, ch.pk, ch.op, ch.vals, ts],
+            )
+            .unwrap_or(0);
+        if inserted > 0 {
+            stats.relayed += 1;
+        }
+    }
+    if !should_apply {
+        stats.skipped += 1;
+    }
     stats
+}
+
+/// Bind a JSON value as a SQLite parameter.
+fn json_to_sql(v: &serde_json::Value) -> Box<dyn rusqlite::ToSql> {
+    match v {
+        serde_json::Value::Null => Box::new(rusqlite::types::Null),
+        serde_json::Value::Bool(b) => Box::new(if *b { 1i64 } else { 0i64 }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Box::new(i)
+            } else if let Some(f) = n.as_f64() {
+                Box::new(f)
+            } else {
+                Box::new(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => Box::new(s.clone()),
+        // Arrays and objects only ever arrive as the JSON text a column holds.
+        other => Box::new(other.to_string()),
+    }
+}
+
+fn sql_values(values: &[serde_json::Value]) -> Vec<Box<dyn rusqlite::ToSql>> {
+    values.iter().map(json_to_sql).collect()
+}
+
+/// Apply a batch of changes in one transaction.
+///
+/// Crush's `updated_at` triggers are dropped for the duration so applying a
+/// remote row does not stamp a fresh local time on it, and `applying = 1`
+/// silences the sync triggers so applying does not record a change. The hybrid
+/// logical clock is then carried forward to the newest timestamp seen: without
+/// that, a node whose wall clock lags the peer would stamp its next local write
+/// older than the change it just applied, and last-writer-wins would drop it.
+pub fn apply_changes_to_db(conn: &Connection, changes: &[Change], log: &Logger) -> Result<ApplyStats> {
+    let mut total = ApplyStats::default();
+    if changes.is_empty() {
+        return Ok(total);
+    }
+    let mut cols_cache: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut max_ts: i64 = 0;
+    let prev_applying = meta_get(conn, "applying").unwrap_or_else(|| "0".to_string());
+
+    meta_set(conn, "applying", "1")?;
+    drop_crush_timestamp_triggers(conn);
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<()> {
+        for ch in changes {
+            let s = apply_one_change(conn, ch, &mut cols_cache, &mut touched, log);
+            total.applied += s.applied;
+            total.skipped += s.skipped;
+            total.relayed += s.relayed;
+            total.errors += s.errors;
+            if ch.ts > max_ts {
+                max_ts = ch.ts;
+            }
+        }
+        recompute_message_counts(conn, &touched);
+        if max_ts > meta_get_i64(conn, "last_ts", 0) {
+            meta_set(conn, "last_ts", &(max_ts + 1).to_string())?;
+        }
+        meta_set(conn, "applying", &prev_applying)?;
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+
+    if outcome.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+        let _ = meta_set(conn, "applying", &prev_applying);
+        ensure_crush_triggers(conn, log);
+        return Err(outcome.err().unwrap());
+    }
+    ensure_crush_triggers(conn, log);
+    Ok(total)
 }
 
 #[cfg(test)]
