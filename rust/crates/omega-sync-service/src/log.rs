@@ -4,7 +4,7 @@
 //! Every line names the role it came from, so the logs of the three nodes can be
 //! read side by side without guessing which box said what.
 
-use std::fs::{OpenOptions, file_mode};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -40,7 +40,7 @@ impl Logger {
     }
 
     /// A failure, with the cause named rather than swallowed (AGENTS.md rule 43).
-    pub fn log_error(&self, what: &str, err: &dyn std::fmt::Display) {
+    pub fn log_error(&self, what: &str, err: &impl std::fmt::Display) {
         self.log(&format!("ERROR {what}: {err}"));
     }
 
@@ -80,7 +80,8 @@ fn civil_from_unix(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64 + era) as u64;
+    // Each era is 400 years, so the year is the within-era year plus 400 eras.
+    let y = (yoe as i64 + era * 400) as u64;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
@@ -109,6 +110,9 @@ mod tests {
         assert_eq!(civil_from_unix(1_797_811_200), (2026, 12, 21, 0, 0, 0));
         assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(civil_from_unix(1_704_067_200), (2024, 1, 1, 0, 0, 0));
+        // A leap day: the era/leap arithmetic is exactly where an off-by-one
+        // century hides, so it gets its own assertion.
+        assert_eq!(civil_from_unix(1_709_164_800), (2024, 2, 29, 0, 0, 0));
     }
 
     #[test]
@@ -117,7 +121,7 @@ mod tests {
         let path = tmp.path().join("log");
         let l = Logger::new(path.clone(), "M5", true);
         l.log("hello");
-        l.log_error("sync", "cause: the real reason");
+        l.log_error("sync", &"cause: the real reason");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[M5] hello"));
         assert!(text.contains("ERROR sync: cause: the real reason"));

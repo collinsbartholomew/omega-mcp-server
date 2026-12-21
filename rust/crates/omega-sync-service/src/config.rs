@@ -243,11 +243,12 @@ pub fn api_key_for(role: Role, home: &Path) -> String {
 /// Locate the `instabox` CLI: the operator's volta install first, then the
 /// system paths.
 pub fn instabox_bin(home: &Path) -> PathBuf {
-    for p in [
+    let candidates = [
         home.join(".volta").join("bin").join("instabox"),
-        Path::new("/usr/bin/instabox"),
-        Path::new("/usr/local/bin/instabox"),
-    ] {
+        PathBuf::from("/usr/bin/instabox"),
+        PathBuf::from("/usr/local/bin/instabox"),
+    ];
+    for p in candidates {
         if p.is_file() {
             return p;
         }

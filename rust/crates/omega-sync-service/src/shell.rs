@@ -5,7 +5,7 @@
 //! `rsync` is a daemon that stops syncing, so no call here is allowed to wait
 //! forever (AGENTS.md rule 36: startup is instant, and nothing may block).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -49,6 +49,11 @@ impl Cmd {
     /// stdout trimmed, for commands that answer with one JSON object or line.
     pub fn stdout_trimmed(&self) -> String {
         self.stdout_str().trim().to_string()
+    }
+
+    /// stderr trimmed, for the cause a failed command names.
+    pub fn stderr_trimmed(&self) -> String {
+        self.stderr_str().trim().to_string()
     }
 }
 
@@ -137,7 +142,7 @@ pub fn run(program: &str, args: &[&str], opts: &RunOpts) -> Cmd {
 
     match opts.input.clone() {
         Some(input) => {
-            let mut sin = child.stdin.take();
+            let sin = child.stdin.take();
             std::thread::spawn(move || {
                 if let Some(mut s) = sin {
                     let _ = s.write_all(&input);
@@ -263,8 +268,7 @@ pub fn ssh_exec(host: &str, remote_cmd: &str, opts: &RunOpts) -> Cmd {
 
 /// Whether a host answers ssh at all.
 pub fn ssh_reachable(host: &str, timeout: Duration, env: &[(String, String)]) -> bool {
-    let mut opts = RunOpts::default().timeout(timeout).env_vec(env);
-    opts.cwd = None;
+    let opts = RunOpts::default().timeout(timeout).env_vec(env);
     ssh_exec(host, "true", &opts).ok()
 }
 
