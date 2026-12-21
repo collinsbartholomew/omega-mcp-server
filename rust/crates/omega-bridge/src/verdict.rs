@@ -2245,7 +2245,47 @@ pub fn classify(observation: &Observation, rows: &[FamilyStatusRule]) -> Verdict
         }
     }
     // 3. The generic table, unchanged in its default.
-    generic_verdict(observation, provenance)
+    let verdict = generic_verdict(observation, provenance);
+    // An edge rejection never hard-blocks the account. This module's own rule
+    // (the header above): "an edge rejection must never bench an account for a
+    // provider that never answered." The generic `401..=403` -> Operator arm is
+    // a heuristic for the provider's OWN credential refusal; when the answer
+    // carries the tunnel's signature (cf-ray, server: cloudflare), that arm has
+    // not read the provider — and a hard block on its word stands every account
+    // of the family down for hours over a refusal the provider never gave, with
+    // no request left that could prove the block clear (the deadlock the live
+    // audit recorded on 2026-12-20: seven HMS accounts, edge 403s, five hours
+    // dark, carried across a restart from the persisted record).
+    //
+    // The demotion is PAIR-scoped and Time-clear: the tunnel refused THIS
+    // request, so this pair stands down for the cooldown and the rotation moves
+    // on — the family keeps serving through its other accounts, and a gate that
+    // was the tunnel's lifts with time like any other. The account is never
+    // stood down "until proven clear", because with every account blocked no
+    // request can ever be.
+    //
+    // Family rows are transcribed corpus facts and are consulted ABOVE this
+    // line, untouched: a spend cap stays a hard block behind Cloudflare, and a
+    // moderation 403 stays the caller's to fix.
+    if provenance == Provenance::Edge && verdict.clearer == Clearer::Operator {
+        // The reason names the answer's OWN code when the body carries one:
+        // the tunnel's signature does not erase what the body says. A
+        // suspension envelope read through Cloudflare (`account_suspended_
+        // multi_account`, observed live 2026-12-20) records what the provider
+        // actually stated; a bare Cloudflare page, which carries no code,
+        // records `edge_rejected`. Rule 43: the record names the real cause
+        // either way.
+        let reason = error_code_of(observation.body).unwrap_or_else(|| "edge_rejected".to_string());
+        return Verdict {
+            scope: LimitScope::Model,
+            clearer: Clearer::Time,
+            reason: Some(reason),
+            action: None,
+            destination: None,
+            provenance,
+        };
+    }
+    verdict
 }
 
 fn verdict_of(rule: &FamilyStatusRule, provenance: Provenance) -> Verdict {
@@ -2766,6 +2806,97 @@ mod tests {
             route: "/chat/completions",
         };
         classify(&observation, shipped_family_rules())
+    }
+
+    /// Classify one answer that carries the tunnel's signature (`cf-ray`), so
+    /// [`Provenance`] resolves to Edge — the shape the live audit recorded on
+    /// 2026-12-20: seven HMS accounts answered 403 by Cloudflare, and the
+    /// generic table's credential arm hard-blocked every one of them for hours.
+    fn edge_verdict(family: &str, status: u16, body: &[u8]) -> Verdict {
+        let headers = vec![("cf-ray".to_string(), "99999999999999-AMS".to_string())];
+        let observation = Observation {
+            family,
+            status,
+            headers: &headers,
+            body,
+            route: "/chat/completions",
+        };
+        classify(&observation, shipped_family_rules())
+    }
+
+    /// The live-audit regression: an edge rejection is NEVER an Operator hard
+    /// block. The tunnel answered, not the provider, so the account cannot be
+    /// stood down "until proven clear" — with every account blocked no request
+    /// can ever be. The demotion is pair-scoped and Time-clear: the pair
+    /// stands down for the cooldown, the rotation moves on, the gate lifts.
+    #[test]
+    fn an_edge_rejection_never_hard_blocks_the_account() {
+        let v = edge_verdict("hms", 403, br#"{"error":"forbidden"}"#);
+        assert_eq!(v.provenance, Provenance::Edge);
+        assert_eq!(
+            v.clearer,
+            Clearer::Time,
+            "an edge 403 must be Time-clear, not an Operator hard block: {:?}",
+            v
+        );
+        assert_eq!(
+            v.scope,
+            LimitScope::Model,
+            "the demotion is pair-scoped: the family keeps serving elsewhere"
+        );
+        assert_eq!(v.reason.as_deref(), Some("edge_rejected"));
+        // The same answer WITHOUT the tunnel's signature is the provider's own
+        // credential refusal and keeps its hard block — the demotion is Edge-only.
+        let provider = verdict("hms", 403, br#"{"error":"forbidden"}"#);
+        assert_eq!(provider.provenance, Provenance::Provider);
+        assert_eq!(provider.clearer, Clearer::Operator);
+    }
+
+    /// The demoted verdict names the provider's OWN code when the body carries
+    /// one: a suspension envelope answered through Cloudflare records
+    /// `account_suspended_multi_account` — what the provider actually stated —
+    /// not the tunnel's label. Observed live 2026-12-20.
+    #[test]
+    fn a_demoted_edge_verdict_names_the_providers_own_code() {
+        let v = edge_verdict(
+            "hms",
+            403,
+            br#"{"error":{"message":"This account is suspended for using multiple free accounts.","type":"permission_error","code":"account_suspended_multi_account","billing_url":"https://100milionseek.top/dashboard#billing"}}"#,
+        );
+        assert_eq!(v.provenance, Provenance::Edge);
+        assert_eq!(v.clearer, Clearer::Time);
+        assert_eq!(v.scope, LimitScope::Model);
+        assert_eq!(
+            v.reason.as_deref(),
+            Some("account_suspended_multi_account"),
+            "the record names the provider's own code: {:?}",
+            v
+        );
+    }
+
+    /// A family fact is consulted ABOVE the demotion: Anthropic's spend cap
+    /// stays a hard block even behind Cloudflare, because the row is a
+    /// transcribed corpus fact, not the generic status heuristic.
+    #[test]
+    fn a_family_fact_still_hard_blocks_behind_the_tunnel() {
+        let v = edge_verdict(
+            "anthropic",
+            429,
+            br#"{"error":{"type":"rate_limit_error","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
+        );
+        assert_eq!(
+            v.provenance,
+            Provenance::Edge,
+            "the answer is through Cloudflare"
+        );
+        assert_eq!(
+            v.clearer,
+            Clearer::Operator,
+            "the spend cap is a transcribed fact and stays a hard block: {:?}",
+            v
+        );
+        assert_eq!(v.scope, LimitScope::Account);
+        assert_eq!(v.reason.as_deref(), Some("spend_cap_reached"));
     }
 
     /// Every fact in [`AUDITED_FACTS`] reaches the shipped table: the builder

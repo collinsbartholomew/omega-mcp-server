@@ -2495,24 +2495,19 @@ impl Server {
         // operator saw as every agent waiting on the bridge with nothing coming
         // back. The budget is for the REQUEST, so it is one deadline here and each
         // attempt takes a share of what is left rather than all of it again.
-        // The rotation's own budget, shorter than the whole-call budget.
         //
-        // `call_timeout` bounds a request, and a legitimate generation runs long —
-        // but the ROTATION walking accounts is a different kind of time. Eight
-        // accounts each answering 429 costs eight seconds of a client waiting to be
-        // told there is no eligible account, and the answer is the same whether the
-        // walk finishes at account three or account eight.
-        //
-        // Twenty seconds is generous for finding out a family is limited and short
-        // enough that a client is not left wondering. Past it the bridge answers with
-        // what it learned, which is the same "no eligible account" the walk would
-        // have produced after spending another few seconds to reach.
-        let rotation_budget = self
-            .config
-            .tunables
-            .call_timeout
-            .min(Duration::from_secs(ROTATION_BUDGET_SECS));
-        let request_deadline = Instant::now() + rotation_budget;
+        // The deadline IS `call_timeout`, and nothing shorter: the walk is
+        // bounded on its own — a limited account answers in well under a second
+        // and a hung one is cut by `header_timeout`, not by the request budget —
+        // so the walk needs no cap of its own. Capping the request at the walk's
+        // budget was the over-correction that killed work in flight: EVERY
+        // generation was bounded by those seconds, so any action longer than the
+        // walk budget failed — not because a provider limited it, but because the
+        // tool did. The operator's rule is that nothing fails on a tool-enforced
+        // bound while it is legitimately working: the shared `call_timeout`
+        // budget still ends the forty-minute stall (one deadline for the whole
+        // request), and a generation that is producing answers runs to its end.
+        let request_deadline = Instant::now() + self.config.tunables.call_timeout;
         loop {
             let outcome = self.forward_chat_attempt(
                 call,
@@ -4014,15 +4009,6 @@ const CATALOG_FETCH_CONCURRENCY: usize = 16;
 /// 429 per second, and the client waited for the whole walk to be told there was no
 /// eligible account. With systemd holding the activated socket the connection queued
 /// instead of failing, so it read as a stall rather than an error.
-
-/// How long the rotation may spend walking accounts before answering.
-///
-/// Walking is not generation. A model asked for 8,192 tokens on a slow upstream
-/// legitimately takes minutes, and `call_timeout` is the budget for that. But eight
-/// accounts each answering 429 costs eight seconds to reach the answer "no eligible
-/// account" — and the answer is the same whether the walk ends at the third account
-/// or the eighth.
-const ROTATION_BUDGET_SECS: u64 = 20;
 
 const MEDIA_SUPPORT_YES: &str = "yes";
 /// The probe's word for "I sent bytes and the model refused this modality by
