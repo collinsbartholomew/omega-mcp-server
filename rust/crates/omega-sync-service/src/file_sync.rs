@@ -233,7 +233,14 @@ fn walk(root: &Path, dir: &Path, rel: &str, out: &mut BTreeMap<String, Entry>) {
         let name = e.file_name().to_string_lossy().into_owned();
         let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         let path = e.path();
-        let ft = e.file_type().unwrap_or_else(|_| std::fs::symlink_metadata(&path).map(|m| m.file_type()).unwrap_or_else(|_| std::fs::Metadata::new().file_type()));
+        let ft = match e.file_type() {
+            Ok(ft) => ft,
+            Err(_) => match std::fs::symlink_metadata(&path) {
+                Ok(m) => m.file_type(),
+                // An entry that cannot be typed at all is skipped, not guessed.
+                Err(_) => continue,
+            },
+        };
         if ft.is_symlink() {
             if is_excluded_file(&child_rel) {
                 continue;
@@ -553,6 +560,434 @@ impl RemoteHome {
     pub fn omega_dir(&mut self, peer: Role, paths: &Paths, log: &Logger) -> Option<String> {
         self.get(peer, paths, log).map(|h| format!("{h}/@OMEGA/"))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Moving bytes
+// ---------------------------------------------------------------------------
+
+/// The shared baseline, relative to the `@OMEGA` root. Both nodes read and write
+/// the same file so a deletion is recognised as a deletion on the next pass.
+pub const FILE_STATE_REL: &str = ".omega-sync/files-state.json";
+
+pub fn file_state_path(paths: &Paths) -> PathBuf {
+    paths.omega.join(FILE_STATE_REL)
+}
+
+/// The baseline as stored on disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileState {
+    pub version: u32,
+    pub updated_at: String,
+    pub host: String,
+    pub files: BTreeMap<String, Entry>,
+}
+
+pub fn load_file_state(path: &Path) -> Option<FileState> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Write the baseline atomically: a half-written baseline would misread every
+/// deletion on the next pass.
+pub fn write_file_state(path: &Path, state: &FileState) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), crate::clock::now_micros()));
+    let text = serde_json::to_string(state)?;
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// This node's manifest, gzipped, in the shape the peer's `file-manifest`
+/// command answers with.
+pub fn manifest_gzip(manifest: &BTreeMap<String, Entry>) -> std::result::Result<Vec<u8>, std::io::Error> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+    use std::io::Write;
+    enc.write_all(serde_json::to_string(manifest).unwrap_or_else(|_| "{}".to_string()).as_bytes())?;
+    enc.finish()
+}
+
+/// Decode a peer's gzipped manifest.
+pub fn manifest_ungzip(bytes: &[u8]) -> std::result::Result<BTreeMap<String, Entry>, Box<dyn std::error::Error>> {
+    let mut d = flate2::read::GzDecoder::new(bytes);
+    use std::io::Read;
+    let mut text = String::new();
+    d.read_to_string(&mut text)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Fetch a peer's manifest over ssh.
+pub fn get_remote_manifest(
+    peer: Role,
+    paths: &Paths,
+    log: &Logger,
+) -> std::result::Result<BTreeMap<String, Entry>, Box<dyn std::error::Error>> {
+    let host = crate::config::ssh_host_for(peer, &paths.home);
+    let cmd = format!(
+        "export PATH=\"$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH\"; exec \"$HOME/.local/bin/omega-sync-service\" file-manifest --gzip"
+    );
+    let opts = RunOpts::default().secs(120).max_output(512 * 1024 * 1024).env_vec(&shell::base_env(&paths.home));
+    let r = shell::ssh_exec(&host, &cmd, &opts);
+    if !r.ok() {
+        return Err(format!("remote manifest failed rc={}: {}", r.status, r.stderr_trimmed()).into());
+    }
+    manifest_ungzip(&r.stdout).map_err(|e| format!("remote manifest decode failed: {e}").into())
+}
+
+/// Run one rsync direction over an explicit file list.
+fn transfer_files(
+    direction: Direction,
+    peer: Role,
+    paths: &Paths,
+    log: &Logger,
+    file_list: &[String],
+    remote_home: &mut RemoteHome,
+) -> bool {
+    if file_list.is_empty() {
+        return true;
+    }
+    let Some(remote_omega) = remote_home.omega_dir(peer, paths, log) else { return false };
+    let host = crate::config::ssh_host_for(peer, &paths.home);
+    let list_path = paths.tmp_dir.join(format!(
+        "{}-{}-{}.from0",
+        if direction == Direction::ToRemote { "toRemote" } else { "toLocal" },
+        std::process::id(),
+        crate::clock::now_micros()
+    ));
+    let mut payload = Vec::new();
+    for p in file_list {
+        payload.extend_from_slice(p.as_bytes());
+        payload.push(0);
+    }
+    if std::fs::write(&list_path, &payload).is_err() {
+        log.log("file sync: could not write the transfer list");
+        return false;
+    }
+    let filters = rsync_filters(&[]);
+    let args = rsync_args(direction, &host, &remote_omega, &paths.omega, &filters, Some(&list_path));
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let opts = RunOpts::default().secs(900).max_output(16 * 1024 * 1024).env_vec(&shell::base_env(&paths.home));
+    let r = shell::run("rsync", &refs, &opts);
+    let _ = std::fs::remove_file(&list_path);
+    if !r.ok() {
+        log.log(&format!(
+            "file sync {} failed rc={}: {}",
+            if direction == Direction::ToRemote { "toRemote" } else { "toLocal" },
+            r.status,
+            r.stderr_trimmed()
+        ));
+        return false;
+    }
+    true
+}
+
+/// Move deleted paths to a trash directory instead of unlinking them, so a
+/// mistaken deletion is recoverable.
+pub fn trash_local_paths(paths: &Paths, rel: &[String], stamp: &str) {
+    for p in rel {
+        let src = paths.omega.join(p);
+        if !src.exists() {
+            continue;
+        }
+        let dest = paths.trash_dir.join(format!("{stamp}/{}", p.replace('/', "__")));
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(&src, &dest);
+    }
+}
+
+/// Trash the peer's deleted paths over ssh.
+fn trash_remote_paths(peer: Role, paths: &Paths, log: &Logger, rel: &[String], stamp: &str) -> bool {
+    if rel.is_empty() {
+        return true;
+    }
+    let host = crate::config::ssh_host_for(peer, &paths.home);
+    let mut quoted = String::new();
+    for p in rel {
+        quoted.push_str(shell::sh_quote(p));
+        quoted.push(' ');
+    }
+    // Each deleted path is moved under a per-pass trash directory rather than
+    // unlinked, so a mistaken deletion is recoverable on the peer too.
+    let script = format!(
+        "set -e; t=\"$HOME/.local/state/omega-sync-service/trash/{stamp}\"; \
+         mkdir -p \"$t\"; cd \"$HOME/@OMEGA\" || exit 0; \
+         for f in {quoted}; do \
+           d=\"$t/$(echo \"$f\" | tr / _)\"; \
+           mkdir -p \"$(dirname \"$d\")\"; \
+           mv \"$f\" \"$d\" 2>/dev/null || true; \
+         done; true"
+    );
+    let opts = RunOpts::default().secs(120).env_vec(&shell::base_env(&paths.home));
+    let r = shell::ssh_exec(&host, &script, &opts);
+    if !r.ok() {
+        log.log(&format!("remote trash failed rc={}", r.status));
+    }
+    r.ok()
+}
+
+/// Write the baseline to the peer, so the next pass on either side recognises
+/// the same deletions.
+fn push_file_state(peer: Role, paths: &Paths, log: &Logger, state: &FileState) -> bool {
+    let host = crate::config::ssh_host_for(peer, &paths.home);
+    let Ok(text) = serde_json::to_string(state) else { return false };
+    let cmd = "mkdir -p \"$HOME/@OMEGA/.omega-sync\" && cat > \"$HOME/@OMEGA/.omega-sync/files-state.json\" && chmod 600 \"$HOME/@OMEGA/.omega-sync/files-state.json\"";
+    let opts = RunOpts::default()
+        .secs(60)
+        .input(text.into_bytes())
+        .env_vec(&shell::base_env(&paths.home));
+    let r = shell::ssh_exec(&host, cmd, &opts);
+    if !r.ok() {
+        log.log(&format!("could not write the peer baseline rc={}", r.status));
+    }
+    r.ok()
+}
+
+/// One full bidirectional pass with a peer: compare, transfer, delete, verify
+/// nothing, and record the new baseline on both sides.
+pub fn sync_files_bidirectional(
+    peer: Role,
+    paths: &Paths,
+    log: &Logger,
+    enabled: bool,
+    dry_run: bool,
+) -> SyncReport {
+    let mut report = SyncReport::empty();
+    if !enabled {
+        report.skipped = Some(true);
+        return report;
+    }
+    let local = scan_manifest(&paths.omega);
+    let remote = match get_remote_manifest(peer, paths, log) {
+        Ok(m) => m,
+        Err(e) => {
+            report.ok = false;
+            report.error = Some(e.to_string());
+            log.log_error(&format!("files sync {peer}"), &e);
+            return report;
+        }
+    };
+    let baseline = load_file_state(&file_state_path(paths)).map(|s| s.files).unwrap_or_default();
+    let plan = plan_sync(&local, &remote, &baseline, &[]);
+    report.to_remote = plan.to_remote.len();
+    report.to_local = plan.to_local.len();
+    report.deleted_local = plan.delete_local.len();
+    report.deleted_remote = plan.delete_remote.len();
+    report.conflicts = plan.conflicts.len();
+    report.unchanged = plan.unchanged;
+
+    if !dry_run {
+        let mut rh = RemoteHome::new();
+        let mut ok = true;
+        if !plan.to_remote.is_empty() {
+            ok = transfer_files(Direction::ToRemote, peer, paths, log, &plan.to_remote, &mut rh) && ok;
+        }
+        if !plan.to_local.is_empty() {
+            ok = transfer_files(Direction::ToLocal, peer, paths, log, &plan.to_local, &mut rh) && ok;
+        }
+        let stamp = crate::log::now_iso().replace([':', '.'], "-");
+        if !plan.delete_remote.is_empty() {
+            ok = trash_remote_paths(peer, paths, log, &plan.delete_remote, &stamp) && ok;
+        }
+        if !plan.delete_local.is_empty() {
+            trash_local_paths(paths, &plan.delete_local, &stamp);
+        }
+        if !ok {
+            report.ok = false;
+            return report;
+        }
+        let host = crate::config::name_for_role(peer).unwrap_or("peer");
+        let state = FileState {
+            version: 1,
+            updated_at: crate::log::now_iso(),
+            host: host.to_string(),
+            files: plan.next_baseline.clone(),
+        };
+        if let Err(e) = write_file_state(&file_state_path(paths), &state) {
+            log.log_error("write local file state", &e);
+        }
+        push_file_state(peer, paths, log, &state);
+    }
+
+    log.log(&format!(
+        "files sync {peer}: toRemote={} toLocal={} delLocal={} delRemote={} conflicts={} unchanged={}{}",
+        report.to_remote, report.to_local, report.deleted_local, report.deleted_remote, report.conflicts, report.unchanged,
+        if dry_run { " (dry)" } else { "" }
+    ));
+    report
+}
+
+/// Compare the two manifests after a pass: anything still different is named,
+/// because a silent mismatch is how a node ends up serving stale work.
+pub fn verify_files_bidirectional(
+    peer: Role,
+    paths: &Paths,
+    log: &Logger,
+) -> std::result::Result<(usize, Vec<String>), Box<dyn std::error::Error>> {
+    let local = scan_manifest(&paths.omega);
+    let remote = get_remote_manifest(peer, paths, log)?;
+    let mut diffs = Vec::new();
+    let mut paths_set: Vec<&String> = local.keys().chain(remote.keys()).collect();
+    paths_set.sort();
+    paths_set.dedup();
+    for p in paths_set {
+        if is_unique_rel(p, &[]) {
+            continue;
+        }
+        if local.get(p) != remote.get(p) {
+            diffs.push(p.clone());
+        }
+    }
+    log.log(&format!("files verify {peer}: diffs={}", diffs.len()));
+    Ok((diffs.len(), diffs))
+}
+
+/// Mirror the `.git` directories that are safe to mirror, and name every one
+/// that was left alone and why.
+pub fn sync_git_dirs(peer: Role, paths: &Paths, log: &Logger) -> (usize, Vec<String>) {
+    let mut synced = 0;
+    let mut skipped = Vec::new();
+    let repos = find_git_repos(&paths.omega);
+    if repos.is_empty() {
+        return (0, skipped);
+    }
+    let host = crate::config::ssh_host_for(peer, &paths.home);
+    let Some(remote_home) = RemoteHome::new().get(peer, paths, log) else {
+        log.log("git sync: cannot resolve the peer home; leaving every repository alone");
+        return (0, skipped);
+    };
+    // One round trip reports the peer's HEAD and lock state for every repo,
+    // rather than an ssh call per repository.
+    let mut probe = String::from("cd \"$HOME\" || exit 0; for d in ");
+    let mut quoted = String::new();
+    for r in &repos {
+        if let Ok(rel) = r.strip_prefix(&paths.omega) {
+            quoted.push_str(shell::sh_quote(&rel.to_string_lossy()));
+            quoted.push(' ');
+        }
+    }
+    probe.push_str(&quoted);
+    probe.push_str(
+        "; do [ -d \"$d/.git\" ] || continue; h=$(git -C \"$d\" rev-parse HEAD 2>/dev/null || echo none); \
+         l=no; for f in index.lock HEAD.lock config.lock packed-refs.lock; do [ -e \"$d/.git/$f\" ] && l=yes; done; \
+         echo \"$d|$h|$l\"; done",
+    );
+    let opts = RunOpts::default().secs(120).env_vec(&shell::base_env(&paths.home));
+    let r = shell::ssh_exec(&host, &probe, &opts);
+    if !r.ok() {
+        log.log("git sync: the peer could not report its repository state; leaving every repository alone");
+        return (0, skipped);
+    }
+    let mut remote_state: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for line in r.stdout_str().lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() == 3 {
+            remote_state.insert(parts[0].to_string(), (parts[1].to_string(), parts[2] == "yes"));
+        }
+    }
+
+    for repo in &repos {
+        let Ok(rel) = repo.strip_prefix(&paths.omega) else { continue };
+        let rel_s = rel.to_string_lossy().to_string();
+        let git_dir = repo.join(".git");
+        let local_locked = git_dir_is_locked(&git_dir);
+        let local_head = head_of(repo);
+        let (remote_head, remote_locked) = remote_state
+            .get(&rel_s)
+            .map(|(h, l)| (h.as_str(), *l))
+            .unwrap_or(("none", false));
+
+        match git_relation(local_head.as_deref(), Some(remote_head), local_locked, remote_locked) {
+            GitRelation::Same => {}
+            GitRelation::FastForward => {
+                if mirror_git_dir(peer, paths, log, &rel_s, &remote_home) {
+                    synced += 1;
+                } else {
+                    skipped.push(format!("{rel_s} (transfer failed)"));
+                }
+            }
+            GitRelation::Diverged => {
+                // Two histories: copying one .git over the other would mix them.
+                // A fast-forward is the only safe move, and it is checked here.
+                if is_fast_forward(repo, remote_head) {
+                    if mirror_git_dir(peer, paths, log, &rel_s, &remote_home) {
+                        synced += 1;
+                    } else {
+                        skipped.push(format!("{rel_s} (transfer failed)"));
+                    }
+                } else {
+                    skipped.push(format!("{rel_s} (diverged)"));
+                }
+            }
+            GitRelation::Unknown => {
+                let why = if local_locked || remote_locked { "locked" } else { "head unknown" };
+                skipped.push(format!("{rel_s} ({why})"));
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        log.log(&format!("git sync {peer}: mirrored {synced}, left alone {}: {}", skipped.len(), skipped.join(", ")));
+    } else if synced > 0 {
+        log.log(&format!("git sync {peer}: mirrored {synced} repositories"));
+    }
+    (synced, skipped)
+}
+
+/// The commit a repository is on, or `None` when it has no commits yet.
+fn head_of(repo: &Path) -> Option<String> {
+    let opts = RunOpts::default().secs(20).cwd(repo);
+    let r = shell::run("git", &["rev-parse", "HEAD"], &opts);
+    if !r.ok() {
+        return None;
+    }
+    let h = r.stdout_trimmed();
+    if h.is_empty() || h == "none" {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+/// Whether the peer's commit is reachable from this repository, i.e. this side
+/// can fast-forward to it.
+fn is_fast_forward(repo: &Path, remote_head: &str) -> bool {
+    if remote_head == "none" || remote_head.is_empty() {
+        return false;
+    }
+    // The peer's commit must be present here to prove ancestry; a commit this
+    // repository has never seen cannot be fast-forwarded to.
+    let cat = shell::run("git", &["cat-file", "-e", remote_head], &RunOpts::default().secs(20).cwd(repo));
+    if !cat.ok() {
+        return false;
+    }
+    let local = match head_of(repo) {
+        Some(h) => h,
+        None => return true, // nothing local: taking the peer's is a fast-forward
+    };
+    let ff = shell::run(
+        "git",
+        &["merge-base", "--is-ancestor", &local, remote_head],
+        &RunOpts::default().secs(20).cwd(repo),
+    );
+    ff.ok()
+}
+
+/// Mirror one repository's `.git` to the peer.
+fn mirror_git_dir(peer: Role, paths: &Paths, log: &Logger, rel: &str, remote_home: &str) -> bool {
+    let host = crate::config::ssh_host_for(peer, &paths.home);
+    let src = format!("{}/{}", paths.omega.join(rel).to_string_lossy(), ".git");
+    let dest = format!("{host}:{remote_home}@OMEGA/{rel}/.git");
+    let args = ["-a", "--partial", "--timeout=600", &src, &dest];
+    let opts = RunOpts::default().secs(900).env_vec(&shell::base_env(&paths.home));
+    let r = shell::run("rsync", &args, &opts);
+    if !r.ok() {
+        log.log(&format!("git mirror {rel} failed rc={}: {}", r.status, r.stderr_trimmed()));
+    }
+    r.ok()
 }
 
 #[cfg(test)]
