@@ -45,22 +45,27 @@ pub fn parse_rfc3339_secs(text: &str) -> Option<i64> {
     if bytes.len() < 19 {
         return None;
     }
-    let num = |range: std::ops::Range<usize>| -> Option<i64> {
-        let s: String = bytes[range].iter().collect();
-        if s.len() != range.len() || !s.chars().all(|c| c.is_ascii_digit()) {
+    let num = |start: usize, end: usize| -> Option<i64> {
+        let s: String = bytes[start..end].iter().collect();
+        if !s.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         s.parse().ok()
     };
-    if bytes[4] != '-' || bytes[7] != '-' || bytes[10] != 'T' && bytes[10] != ' ' || bytes[13] != ':' || bytes[16] != ':' {
+    if bytes[4] != '-'
+        || bytes[7] != '-'
+        || !(bytes[10] == 'T' || bytes[10] == ' ')
+        || bytes[13] != ':'
+        || bytes[16] != ':'
+    {
         return None;
     }
-    let y = num(0..4)?;
-    let mo = num(5..7)?;
-    let d = num(8..10)?;
-    let h = num(11..13)?;
-    let mi = num(14..16)?;
-    let s = num(17..19)?;
+    let y = num(0, 4)?;
+    let mo = num(5, 7)?;
+    let d = num(8, 10)?;
+    let h = num(11, 13)?;
+    let mi = num(14, 16)?;
+    let s = num(17, 19)?;
     // Ranges are checked, not just digits: a plausible-but-impossible date
     // would silently produce a wrong remaining time, and that number is what
     // decides whether a handover fires.
@@ -69,15 +74,14 @@ pub fn parse_rfc3339_secs(text: &str) -> Option<i64> {
     }
     let mut secs = civil_to_unix(y, mo, d, h, mi, s);
 
-    // Fractional seconds, if present.
+    // Skip a fractional-seconds part, if present; its value is read separately
+    // by `parse_rfc3339_micros`.
     let mut i = 19usize;
     if i < bytes.len() && bytes[i] == '.' {
         i += 1;
-        let start = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
-        let _ = start;
     }
     // Offset: Z, or ±HH:MM.
     if i < bytes.len() {
@@ -87,8 +91,8 @@ pub fn parse_rfc3339_secs(text: &str) -> Option<i64> {
                 if i + 6 > bytes.len() {
                     return None;
                 }
-                let oh = num(i + 1..i + 3)?;
-                let om = num(i + 4..i + 6)?;
+                let oh = num(i + 1, i + 3)?;
+                let om = num(i + 4, i + 6)?;
                 let off = oh * 3600 + om * 60;
                 secs += if bytes[i] == '-' { off } else { -off };
             }
@@ -108,19 +112,19 @@ pub fn parse_rfc3339_micros(text: &str) -> Option<i64> {
         return None;
     }
     let secs = parse_rfc3339_secs(t)?;
-    let frac = t
+    // The fraction is read as an exact integer of microseconds rather than
+    // scaled through a float: 0.618261 * 1e6 lands on 618260.999… in binary
+    // floating point, and truncating that loses a microsecond of ordering —
+    // which is exactly the ordering last-writer-wins decides on.
+    let micros: i64 = t
         .split('.')
         .nth(1)
         .map(|f| {
-            let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse::<f64>().ok()
+            let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).take(6).collect();
+            format!("{digits:0<6}").parse().unwrap_or(0)
         })
-        .flatten();
-    match frac {
-        // A fractional part is a fraction of a second: scale to microseconds.
-        Some(f) if f < 1.0 => Some(secs * 1_000_000 + (f * 1_000_000.0) as i64),
-        _ => Some(secs * 1_000_000),
-    }
+        .unwrap_or(0);
+    Some(secs * 1_000_000 + micros)
 }
 
 #[cfg(test)]
