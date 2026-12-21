@@ -382,7 +382,7 @@ pub fn create_sync_triggers(conn: &Connection, force: bool) -> Result<()> {
             "CREATE TRIGGER {t}_ins AFTER INSERT ON {qt} WHEN {ac} BEGIN {bp} \
              INSERT INTO _omega_changes(origin,origin_seq,tbl,pk,op,vals,ts) VALUES ({o}, {s}, {tl}, {pn}, 'I', {av}, {ts}); \
              {rm} END;",
-            t = qid(&format!("_omega_sync_{table}_ins")),
+            t = qid(&format!("_omega_sync_{table}")),
             qt = qid(table),
             ac = applying_cond,
             bp = bump_prelude,
@@ -399,7 +399,7 @@ pub fn create_sync_triggers(conn: &Connection, force: bool) -> Result<()> {
             "CREATE TRIGGER {t}_del AFTER DELETE ON {qt} WHEN {ac} BEGIN {bp} \
              INSERT INTO _omega_changes(origin,origin_seq,tbl,pk,op,vals,ts) VALUES ({o}, {s}, {tl}, {po}, 'D', NULL, {ts}); \
              {rm} END;",
-            t = qid(&format!("_omega_sync_{table}_del")),
+            t = qid(&format!("_omega_sync_{table}")),
             qt = qid(table),
             ac = applying_cond,
             bp = bump_prelude,
