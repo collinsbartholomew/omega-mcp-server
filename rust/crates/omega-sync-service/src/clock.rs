@@ -61,6 +61,12 @@ pub fn parse_rfc3339_secs(text: &str) -> Option<i64> {
     let h = num(11..13)?;
     let mi = num(14..16)?;
     let s = num(17..19)?;
+    // Ranges are checked, not just digits: a plausible-but-impossible date
+    // would silently produce a wrong remaining time, and that number is what
+    // decides whether a handover fires.
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
     let mut secs = civil_to_unix(y, mo, d, h, mi, s);
 
     // Fractional seconds, if present.
@@ -123,9 +129,10 @@ mod tests {
 
     #[test]
     fn the_api_timestamps_parse_to_the_instants_they_name() {
-        // The exact shapes `instabox ls --json` produces.
-        assert_eq!(parse_rfc3339_secs("2026-12-21T07:36:48.618261Z"), Some(1_797_819_408));
-        assert_eq!(parse_rfc3339_secs("2026-12-21T07:05:34.356423Z"), Some(1_797_817_534));
+        // The exact shapes `instabox ls --json` produces, cross-checked against
+        // `date -u -d` on the two run-start times the machines reported.
+        assert_eq!(parse_rfc3339_secs("2026-12-21T07:36:48.618261Z"), Some(1_797_838_608));
+        assert_eq!(parse_rfc3339_secs("2026-12-21T07:05:34.356423Z"), Some(1_797_836_734));
         assert_eq!(parse_rfc3339_secs("2024-01-01T00:00:00Z"), Some(1_704_067_200));
     }
 
@@ -146,7 +153,7 @@ mod tests {
 
     #[test]
     fn microseconds_keep_the_fraction() {
-        assert_eq!(parse_rfc3339_micros("2026-12-21T07:36:48.618261Z"), Some(1_797_819_408_618_261));
+        assert_eq!(parse_rfc3339_micros("2026-12-21T07:36:48.618261Z"), Some(1_797_838_608_618_261));
         assert_eq!(parse_rfc3339_micros("2024-01-01T00:00:00Z"), Some(1_704_067_200_000_000));
         assert_eq!(parse_rfc3339_micros("-"), None);
     }

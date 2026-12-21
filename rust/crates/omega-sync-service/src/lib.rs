@@ -16,6 +16,7 @@
 //! overrides). `local` is the operator's own box; `M1`/`M5` are the two
 //! Instabox machines, of which exactly one is the running master at a time.
 
+pub mod clock;
 pub mod config;
 pub mod log;
 pub mod shell;

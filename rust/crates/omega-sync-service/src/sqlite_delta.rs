@@ -324,10 +324,7 @@ fn meta_get_i64(conn: &Connection, key: &str, def: i64) -> i64 {
 
 /// Current wall-clock microseconds, the source of a hybrid logical clock tick.
 fn now_micros() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as i64)
-        .unwrap_or(0)
+    crate::clock::now_micros()
 }
 
 /// Install (or reinstall) the sync triggers for every synced table.
