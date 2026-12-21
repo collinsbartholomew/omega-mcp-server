@@ -263,6 +263,12 @@ pub fn open_db(path: &Path, readonly: bool) -> Result<Connection> {
     };
     let conn = Connection::open_with_flags(path, flags)?;
     let _ = conn.execute_batch("PRAGMA busy_timeout = 15000");
+    // The bundled SQLite is built with foreign keys ON by default, while the
+    // canonical DB's owner (crush, against a system SQLite) runs with them off.
+    // The delta engine applies deletes and inserts in an order that only works
+    // without enforcement, and it recomputes derived counters itself, so the
+    // same setting is made explicit here rather than inherited from the build.
+    let _ = conn.execute_batch("PRAGMA foreign_keys = OFF");
     if !readonly {
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL");
     }
@@ -1016,16 +1022,22 @@ mod tests {
         .unwrap();
         conn.execute("INSERT INTO messages(id,session_id,role,created_at,updated_at) VALUES('m1','s1','user',1,1)", [])
             .unwrap();
-        // message_count moved 0 -> 1 via the crush trigger; that must not appear
-        // as a change of its own, only the message insert should.
-        let (changes, _) = {
-            let (text, _, _) = export_changes_ndjson(&conn, 0, 50).unwrap();
-            parse_ndjson_changes(&text)
-        };
-        assert!(
-            !changes.iter().any(|c| c.tbl == "sessions" && c.vals.as_deref().map(|v| v.contains("message_count")).unwrap_or(false)),
-            "message_count leaked into the change log: {:?}",
-            changes
-        );
+        // message_count moved 0 -> 1 via the crush trigger. No *update* change
+        // may carry it: it is derived, so carrying it across would let one node
+        // overwrite another's count with a stale value. (The session's own INSERT
+        // does carry the full row including its initial count, which is correct.)
+        let (text, _, _) = export_changes_ndjson(&conn, 0, 50).unwrap();
+        let (changes, _) = parse_ndjson_changes(&text);
+        let leaked: Vec<&Change> = changes
+            .iter()
+            .filter(|c| c.tbl == "sessions" && c.op == "U")
+            .filter(|c| c.vals.as_deref().map(|v| v.contains("message_count")).unwrap_or(false))
+            .collect();
+        assert!(leaked.is_empty(), "message_count leaked into an update: {leaked:?}");
+        // The derived count still ends up correct on this node.
+        let mc: i64 = conn
+            .query_row("SELECT message_count FROM sessions WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mc, 1);
     }
 }
