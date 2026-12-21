@@ -912,6 +912,24 @@ mod tests {
         (dir, conn)
     }
 
+    /// A database with the canonical schema, crush's triggers and the sync
+    /// sidecars installed under a given node id.
+    fn setup_db(dir: &tempfile::TempDir, node_id: &str) -> Connection {
+        let conn = open_db(&dir.path().join("crush.db"), false).unwrap();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
+        init_sync_sidecars(
+            &conn,
+            InitSidecars { node_id, force_node: true, force_triggers: true },
+        )
+        .unwrap();
+        conn
+    }
+
+    fn scalar_i64(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    }
+
     #[test]
     fn quoting_escapes_identifiers_and_literals() {
         assert_eq!(qid("plain"), "\"plain\"");
@@ -1039,5 +1057,131 @@ mod tests {
             .query_row("SELECT message_count FROM sessions WHERE id='s1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mc, 1);
+    }
+
+    #[test]
+    fn a_peer_change_lands_here_and_is_relaid_without_being_relogged() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = setup_db(&dir_a, "local");
+        let b = setup_db(&dir_b, "M5");
+
+        a.execute("INSERT INTO enabled_skills(name) VALUES('goose')", []).unwrap();
+        let (text, _, _) = export_changes_ndjson(&a, 0, 50).unwrap();
+        let (changes, _) = parse_ndjson_changes(&text);
+        assert_eq!(changes.len(), 1);
+
+        let log = Logger::silent();
+        let stats = apply_changes_to_db(&b, &changes, &log).unwrap();
+        assert_eq!(stats.applied, 1);
+        assert_eq!(stats.errors, 0);
+
+        // The row landed on the receiving node.
+        assert_eq!(
+            scalar_i64(&b, "SELECT count(*) FROM enabled_skills WHERE name='goose'"),
+            1
+        );
+        // It was relayed into the receiver's log still attributed to its origin,
+        // so a third node can reach it through this one.
+        let (btext, _, _) = export_changes_ndjson(&b, 0, 50).unwrap();
+        let (bchanges, _) = parse_ndjson_changes(&btext);
+        assert_eq!(bchanges.len(), 1);
+        assert_eq!(bchanges[0].origin, "local");
+        // Applying it did not record a change of the receiver's own.
+        assert_eq!(scalar_i64(&b, "SELECT count(*) FROM _omega_changes WHERE origin='M5'"), 0);
+        // And the receiver's clock moved past the newest timestamp it saw, so its
+        // next local write is not older than the change it just applied.
+        let last_ts = scalar_i64(&b, "SELECT CAST(value AS INTEGER) FROM _omega_sync_meta WHERE key='last_ts'");
+        assert!(last_ts >= changes[0].ts + 1, "clock did not carry forward: {last_ts} vs {}", changes[0].ts);
+    }
+
+    #[test]
+    fn an_older_change_never_overwrites_a_newer_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db(&dir, "M5");
+        let log = Logger::silent();
+
+        // A newer change from origin "local" arrives first and lands.
+        let newer = Change {
+            seq: 1,
+            origin: "local".into(),
+            origin_seq: 1,
+            tbl: "enabled_skills".into(),
+            pk: r#"{"name":"goose"}"#.into(),
+            op: "I".into(),
+            vals: Some(r#"{"name":"goose"}"#.into()),
+            ts: 2_000,
+        };
+        apply_changes_to_db(&conn, &[newer], &log).unwrap();
+
+        // An older change for the same row must be skipped, not applied.
+        let older = Change {
+            seq: 2,
+            origin: "local".into(),
+            origin_seq: 2,
+            tbl: "enabled_skills".into(),
+            pk: r#"{"name":"goose"}"#.into(),
+            op: "D".into(),
+            vals: None,
+            ts: 1_000,
+        };
+        let stats = apply_changes_to_db(&conn, &[older], &log).unwrap();
+        assert_eq!(stats.applied, 0);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM enabled_skills WHERE name='goose'"), 1);
+    }
+
+    #[test]
+    fn applying_a_delete_updates_the_derived_message_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db(&dir, "local");
+        conn.execute(
+            "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('s1','t',1,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO messages(id,session_id,role,created_at,updated_at) VALUES('m1','s1','user',1,1)", [])
+            .unwrap();
+        assert_eq!(scalar_i64(&conn, "SELECT message_count FROM sessions WHERE id='s1'"), 1);
+
+        // Delete the message the way a peer would: the row goes, and the count
+        // follows, because the sync triggers are silent during the apply.
+        let del = Change {
+            seq: 1,
+            origin: "M5".into(),
+            origin_seq: 7,
+            tbl: "messages".into(),
+            pk: r#"{"id":"m1"}"#.into(),
+            op: "D".into(),
+            vals: None,
+            ts: 5_000,
+        };
+        let log = Logger::silent();
+        apply_changes_to_db(&conn, &[del], &log).unwrap();
+        assert_eq!(scalar_i64(&conn, "SELECT count(*) FROM messages"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT message_count FROM sessions WHERE id='s1'"), 0);
+    }
+
+    #[test]
+    fn crush_timestamp_triggers_are_restored_after_an_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db(&dir, "local");
+        let log = Logger::silent();
+        let ch = Change {
+            seq: 1,
+            origin: "M5".into(),
+            origin_seq: 1,
+            tbl: "enabled_skills".into(),
+            pk: r#"{"name":"goose"}"#.into(),
+            op: "I".into(),
+            vals: Some(r#"{"name":"goose"}"#.into()),
+            ts: 1_000,
+        };
+        apply_changes_to_db(&conn, &[ch], &log).unwrap();
+        let restored = scalar_i64(
+            &conn,
+            "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('update_sessions_updated_at','update_messages_updated_at','update_files_updated_at')",
+        );
+        assert_eq!(restored, 3, "crush's own triggers must be back after an apply");
     }
 }
