@@ -1145,7 +1145,14 @@ mod tests {
         assert_eq!(scalar_i64(&conn, "SELECT message_count FROM sessions WHERE id='s1'"), 1);
 
         // Delete the message the way a peer would: the row goes, and the count
-        // follows, because the sync triggers are silent during the apply.
+        // follows, because the sync triggers are silent during the apply. The
+        // timestamp has to be newer than the row's own metadata — a peer change
+        // older than what this node already recorded is correctly refused.
+        let peer_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64
+            + 1_000_000;
         let del = Change {
             seq: 1,
             origin: "M5".into(),
@@ -1154,7 +1161,7 @@ mod tests {
             pk: r#"{"id":"m1"}"#.into(),
             op: "D".into(),
             vals: None,
-            ts: 5_000,
+            ts: peer_ts,
         };
         let log = Logger::silent();
         apply_changes_to_db(&conn, &[del], &log).unwrap();
