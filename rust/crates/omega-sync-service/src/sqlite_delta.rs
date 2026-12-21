@@ -549,7 +549,7 @@ pub fn pk_json_for(table: &str, row: &HashMap<String, serde_json::Value>) -> Str
         .iter()
         .map(|c| {
             let v = row.get(*c).cloned().unwrap_or(serde_json::Value::Null);
-            format!("{}:{}", sql_lit(c).replace('\'', "\""), compact_json(&v))
+            format!("{}:{}", serde_json::Value::String((*c).to_string()), compact_json(&v))
         })
         .collect();
     format!("{{{}}}", parts.join(","))
@@ -925,29 +925,34 @@ mod tests {
         conn.execute_batch(CANONICAL_DDL).unwrap();
         conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
         init_sync_sidecars(&conn, InitSidecars { node_id: "local", force_node: true, force_triggers: true }).unwrap();
-        conn.execute(
-            "INSERT INTO read_files(session_id,path,read_at) VALUES('s1','/tmp/a',7)",
-            [],
-        )
-        .unwrap();
-        let (changes, _) = {
-            let (c, cur) = export_changes_ndjson(&conn, 0, 50).unwrap();
-            parse_ndjson_changes(&c).let_empty()
-        };
-        let _ = cur_unused();
-        let _ = changes;
+        conn.execute("INSERT INTO read_files(session_id,path,read_at) VALUES('s1','/tmp/a',7)", [])
+            .unwrap();
+        let (text, _, count) = export_changes_ndjson(&conn, 0, 50).unwrap();
+        assert_eq!(count, 1);
+        let (changes, _) = parse_ndjson_changes(&text);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].tbl, "read_files");
+        assert_eq!(changes[0].op, "I");
+        assert_eq!(changes[0].origin, "local");
+        // The row's last-writer-wins metadata is recorded alongside the change.
+        let n: i64 = conn.query_row("SELECT count(*) FROM _omega_row_meta", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 
-    fn cur_unused() {}
-
-    trait LetEmpty {
-        fn let_empty(self) -> (Vec<Change>, Option<i64>);
-    }
-
-    impl LetEmpty for (Vec<Change>, Option<i64>) {
-        fn let_empty(self) -> (Vec<Change>, Option<i64>) {
-            self
-        }
+    #[test]
+    fn an_authored_delete_is_logged_without_values() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
+        init_sync_sidecars(&conn, InitSidecars { node_id: "local", force_node: true, force_triggers: true }).unwrap();
+        conn.execute("INSERT INTO read_files(session_id,path,read_at) VALUES('s1','/tmp/a',7)", [])
+            .unwrap();
+        conn.execute("DELETE FROM read_files WHERE session_id='s1'", []).unwrap();
+        let (text, _, _) = export_changes_ndjson(&conn, 0, 50).unwrap();
+        let (changes, _) = parse_ndjson_changes(&text);
+        assert_eq!(changes.len(), 2);
+        let del = changes.iter().find(|c| c.op == "D").expect("a delete should be logged");
+        assert!(del.vals.is_none(), "a delete carries no values");
     }
 
     #[test]

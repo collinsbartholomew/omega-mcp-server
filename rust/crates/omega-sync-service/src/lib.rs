@@ -19,6 +19,7 @@
 pub mod config;
 pub mod log;
 pub mod shell;
+pub mod sqlite_delta;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
