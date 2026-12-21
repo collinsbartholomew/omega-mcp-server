@@ -15,7 +15,7 @@
 //! - `applying = 1` in `_omega_sync_meta` silences the sync triggers for the
 //!   duration of the apply, so applying a change does not record a change.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -413,8 +413,8 @@ pub fn create_sync_triggers(conn: &Connection, force: bool) -> Result<()> {
 
         let skip: BTreeSet<&str> = SKIP_UPDATE_LOG
             .iter()
-            .find(|(t, _)| *t == table.as_str())
-            .map(|(_, c)| c.iter().copied())
+            .find(|(t, _)| *t == *table)
+            .map(|(_, c)| c.iter().copied().collect::<BTreeSet<&str>>())
             .unwrap_or_default();
         for col in &cols {
             if skip.contains(col.as_str()) {
@@ -491,8 +491,17 @@ pub fn canonical_counts(conn: &Connection) -> Counts {
     for table in Counts::tables() {
         let sql = format!("SELECT count(*) FROM {}", qid(table));
         let n: i64 = conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-        if let Some(slot) = c.get_mut(table) {
-            *slot = n;
+        match *table {
+            "sessions" => c.sessions = n,
+            "messages" => c.messages = n,
+            "files" => c.files = n,
+            "read_files" => c.read_files = n,
+            "compaction_ledger" => c.compaction_ledger = n,
+            "disabled_skills" => c.disabled_skills = n,
+            "enabled_skills" => c.enabled_skills = n,
+            "mcp_disabled_servers" => c.mcp_disabled_servers = n,
+            "mcp_enabled_servers" => c.mcp_enabled_servers = n,
+            _ => {}
         }
     }
     c
