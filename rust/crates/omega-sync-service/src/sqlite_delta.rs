@@ -684,7 +684,7 @@ fn apply_one_change(
             if table == "messages" {
                 if let Ok(Some(sid)) = conn.query_row(
                     &format!("SELECT session_id FROM {} WHERE id=?", qid("messages")),
-                    rusqlite::params_from_refs(&pk_refs),
+                    pk_refs.as_slice(),
                     |r| r.get::<_, String>(0),
                 ) {
                     touched.insert(sid);
@@ -696,7 +696,7 @@ fn apply_one_change(
             }
             conn.execute(
                 &format!("DELETE FROM {} WHERE {where_sql}", qid(table)),
-                rusqlite::params_from_refs(&pk_refs),
+                pk_refs.as_slice(),
             )
         } else {
             let vals = vals.as_ref().expect("vals checked above");
@@ -719,7 +719,7 @@ fn apply_one_change(
                 let exists: bool = conn
                     .query_row(
                         &format!("SELECT 1 FROM {} WHERE {where_sql}", qid(table)),
-                        rusqlite::params_from_refs(&pk_refs),
+                        pk_refs.as_slice(),
                         |_| Ok(()),
                     )
                     .is_ok();
@@ -727,7 +727,7 @@ fn apply_one_change(
                 if exists {
                     conn.execute(
                         &format!("UPDATE {} SET {set_sql} WHERE {where_sql}", qid(table)),
-                        rusqlite::params_from_refs(&all_refs),
+                        all_refs.as_slice(),
                     )
                 } else {
                     // An update for a row that never arrived leaves it absent
@@ -746,7 +746,7 @@ fn apply_one_change(
                     let refs: Vec<&dyn rusqlite::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
                     let inserted = conn.execute(
                         &format!("INSERT INTO {} ({cols_sql}) VALUES ({placeholders})", qid(table)),
-                        rusqlite::params_from_refs(&refs),
+                        refs.as_slice(),
                     );
                     match inserted {
                         Ok(n) => Ok(n),
