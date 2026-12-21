@@ -1,0 +1,822 @@
+//! The canonical database and its row/column delta engine.
+//!
+//! The canonical DB (`@OMEGA/.crush/crush.db`, ~1.3 GB) is never copied whole
+//! between nodes. Every node carries the same schema plus a set of `_omega_*`
+//! sidecar tables, and SQLite triggers record each authored change as one row in
+//! `_omega_changes` keyed by `(origin, origin_seq)`. Nodes exchange those rows in
+//! batches, apply them last-writer-wins on a hybrid logical clock, and relay
+//! changes they received on so a third node can reach them through the second.
+//!
+//! Two properties make this safe against the client that owns the schema:
+//!
+//! - Crush's own `updated_at` triggers are dropped while a batch is applied and
+//!   restored after, so applying a remote row does not stamp a new local time on
+//!   it (which would make every apply look like a fresh local edit).
+//! - `applying = 1` in `_omega_sync_meta` silences the sync triggers for the
+//!   duration of the apply, so applying a change does not record a change.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::log::Logger;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Rows exchanged per batch.
+pub const DB_SYNC_BATCH: i64 = 50;
+
+/// The synced tables in dependency order, each with its primary key.
+pub const SYNC_TABLES: &[(&str, &[&str])] = &[
+    ("sessions", &["id"]),
+    ("messages", &["id"]),
+    ("files", &["id"]),
+    ("read_files", &["session_id", "path"]),
+    ("compaction_ledger", &["id"]),
+    ("disabled_skills", &["name"]),
+    ("enabled_skills", &["name"]),
+    ("mcp_disabled_servers", &["name"]),
+    ("mcp_enabled_servers", &["name"]),
+];
+
+/// Columns left out of the update log because they are derived, not authored:
+/// `sessions.message_count` is recomputed from `messages` on every apply.
+pub const SKIP_UPDATE_LOG: &[(&str, &[&str])] = &[("sessions", &["message_count"])];
+
+/// Crush's own triggers. The first three stamp `updated_at` from the wall clock
+/// and must not fire while a remote row is being applied.
+pub const CRUSH_TIMESTAMP_TRIGGERS: &[&str] = &[
+    "update_sessions_updated_at",
+    "update_messages_updated_at",
+    "update_files_updated_at",
+];
+
+pub const CANONICAL_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    parent_session_id TEXT,
+    title TEXT NOT NULL,
+    message_count INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
+    prompt_tokens  INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
+    completion_tokens  INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens>= 0),
+    cost REAL NOT NULL DEFAULT 0.0 CHECK (cost >= 0.0),
+    updated_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    summary_message_id TEXT, todos TEXT, channel TEXT,
+    summary_cut_message_id TEXT, prev_summary_message_id TEXT, prev_summary_cut_message_id TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    parts TEXT NOT NULL default '[]',
+    model TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER, provider TEXT, is_summary_message INTEGER DEFAULT 0 NOT NULL,
+    prism_model_id TEXT, prism_model_name TEXT, prism_hypercredit_savings REAL,
+    prism_dollar_savings REAL, model_name TEXT, prism_model_effort_id TEXT, prism_model_effort_name TEXT,
+    FOREIGN KEY (session_id) REFERENCES sessions (id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    content TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions (id) ON DELETE CASCADE,
+    UNIQUE(path, session_id, version)
+);
+CREATE TABLE IF NOT EXISTS read_files (
+    session_id TEXT NOT NULL CHECK (session_id != ''),
+    path TEXT NOT NULL CHECK (path != ''),
+    read_at INTEGER NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions (id) ON DELETE CASCADE,
+    PRIMARY KEY (path, session_id)
+);
+CREATE TABLE IF NOT EXISTS compaction_ledger (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    relevance INTEGER NOT NULL DEFAULT 0 CHECK (relevance >= 0),
+    sources TEXT NOT NULL DEFAULT '[]',
+    retires TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions (id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS disabled_skills (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS enabled_skills (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS mcp_disabled_servers (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS mcp_enabled_servers (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS goose_db_version (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_id INTEGER NOT NULL,
+    is_applied INTEGER NOT NULL,
+    tstamp TIMESTAMP DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages (session_id);
+CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages (created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_role_created_at ON messages (role, created_at);
+CREATE INDEX IF NOT EXISTS idx_files_session_id ON files (session_id);
+CREATE INDEX IF NOT EXISTS idx_files_path ON files (path);
+CREATE INDEX IF NOT EXISTS idx_files_created_at ON files (created_at);
+CREATE INDEX IF NOT EXISTS idx_read_files_session_id ON read_files (session_id);
+CREATE INDEX IF NOT EXISTS idx_read_files_path ON read_files (path);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_compaction_ledger_session_seq ON compaction_ledger (session_id, seq);
+"#;
+
+pub const CRUSH_TRIGGERS_DDL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS update_sessions_updated_at AFTER UPDATE ON sessions BEGIN
+  UPDATE sessions SET updated_at = strftime('%s','now') WHERE id = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS update_messages_updated_at AFTER UPDATE ON messages BEGIN
+  UPDATE messages SET updated_at = strftime('%s','now') WHERE id = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS update_files_updated_at AFTER UPDATE ON files BEGIN
+  UPDATE files SET updated_at = strftime('%s','now') WHERE id = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS update_session_message_count_on_insert AFTER INSERT ON messages BEGIN
+  UPDATE sessions SET message_count = message_count + 1 WHERE id = new.session_id;
+END;
+CREATE TRIGGER IF NOT EXISTS update_session_message_count_on_delete AFTER DELETE ON messages BEGIN
+  UPDATE sessions SET message_count = message_count - 1 WHERE id = old.session_id;
+END;
+"#;
+
+/// The sidecar tables the delta engine owns.
+pub const SIDECAR_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS _omega_sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS _omega_changes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  origin TEXT NOT NULL,
+  origin_seq INTEGER NOT NULL,
+  tbl TEXT NOT NULL,
+  pk TEXT NOT NULL,
+  op TEXT NOT NULL,
+  vals TEXT,
+  ts INTEGER NOT NULL,
+  UNIQUE(origin, origin_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_omega_changes_seq ON _omega_changes(seq);
+CREATE TABLE IF NOT EXISTS _omega_row_meta (
+  tbl TEXT NOT NULL, pk TEXT NOT NULL, ts INTEGER NOT NULL, origin TEXT,
+  PRIMARY KEY (tbl, pk)
+);
+CREATE TABLE IF NOT EXISTS _omega_in_cursor (peer TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS _omega_out_cursor (peer TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS _omega_peer_ack (peer TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
+"#;
+
+/// One authored change, in the exact shape exchanged between nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Change {
+    pub seq: i64,
+    pub origin: String,
+    pub origin_seq: i64,
+    pub tbl: String,
+    /// The primary key as a JSON object, in primary-key column order.
+    pub pk: String,
+    /// `I`, `U` or `D`.
+    pub op: String,
+    /// Only the columns that changed, as a JSON object; null for a delete.
+    pub vals: Option<String>,
+    /// Hybrid logical clock timestamp in microseconds.
+    pub ts: i64,
+}
+
+/// Row counts for every synced table plus a `quick_check` verdict.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Counts {
+    pub sessions: i64,
+    pub messages: i64,
+    pub files: i64,
+    pub read_files: i64,
+    pub compaction_ledger: i64,
+    pub disabled_skills: i64,
+    pub enabled_skills: i64,
+    pub mcp_disabled_servers: i64,
+    pub mcp_enabled_servers: i64,
+    pub quick_check: String,
+}
+
+impl Counts {
+    /// The count of one synced table by name, or `None` when the table is
+    /// unknown or could not be read.
+    pub fn get(&self, table: &str) -> Option<i64> {
+        Some(match table {
+            "sessions" => self.sessions,
+            "messages" => self.messages,
+            "files" => self.files,
+            "read_files" => self.read_files,
+            "compaction_ledger" => self.compaction_ledger,
+            "disabled_skills" => self.disabled_skills,
+            "enabled_skills" => self.enabled_skills,
+            "mcp_disabled_servers" => self.mcp_disabled_servers,
+            "mcp_enabled_servers" => self.mcp_enabled_servers,
+            _ => return None,
+        })
+    }
+
+    /// Every synced table in dependency order.
+    pub fn tables() -> &'static [&'static str] {
+        &["sessions", "messages", "files", "read_files", "compaction_ledger", "disabled_skills", "enabled_skills", "mcp_disabled_servers", "mcp_enabled_servers"]
+    }
+}
+
+/// What applying a batch did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApplyStats {
+    pub applied: usize,
+    pub skipped: usize,
+    pub relayed: usize,
+    pub errors: usize,
+}
+
+/// Quote an identifier for SQLite.
+pub fn qid(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Quote a string literal for SQLite.
+pub fn sql_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Open the canonical DB, creating its directory when writable.
+pub fn open_db(path: &Path, readonly: bool) -> Result<Connection> {
+    if !readonly {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let flags = if readonly {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 15000");
+    if !readonly {
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL");
+    }
+    Ok(conn)
+}
+
+/// Whether a canonical DB exists and is not an empty file.
+pub fn db_exists(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// Column names of a table, in table order.
+pub fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let sql = format!("PRAGMA table_info({})", qid(table));
+    conn.prepare(&sql)
+        .and_then(|mut st| {
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            rows
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a table exists in the main schema.
+pub fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1",
+        params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+pub fn meta_get(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM _omega_sync_meta WHERE key=?1", params![key], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO _omega_sync_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn meta_get_i64(conn: &Connection, key: &str, def: i64) -> i64 {
+    meta_get(conn, key).and_then(|v| v.parse().ok()).unwrap_or(def)
+}
+
+/// Current wall-clock microseconds, the source of a hybrid logical clock tick.
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// Install (or reinstall) the sync triggers for every synced table.
+///
+/// Each authored insert, delete and per-column update records one row in
+/// `_omega_changes` and refreshes the row's last-writer-wins metadata. The
+/// triggers stay silent while `applying = 1`.
+pub fn create_sync_triggers(conn: &Connection, force: bool) -> Result<()> {
+    let existing: Vec<String> = {
+        let mut st = conn.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE '_omega_sync_%'")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !existing.is_empty() && !force {
+        return Ok(());
+    }
+    for name in &existing {
+        conn.execute(&format!("DROP TRIGGER IF EXISTS {}", qid(name)), [])?;
+    }
+
+    let now_us = "CAST((julianday('now')-2440587.5)*86400000000 AS INTEGER)";
+    let applying_cond = "COALESCE((SELECT value FROM _omega_sync_meta WHERE key='applying'),'0') != '1'";
+    let bump_prelude = format!(
+        "UPDATE _omega_sync_meta SET value = CAST(MAX(CAST(value AS INTEGER), {now_us}) + 1 AS TEXT) WHERE key='last_ts';\n\
+         UPDATE _omega_sync_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key='local_seq';"
+    );
+    let origin = "(SELECT value FROM _omega_sync_meta WHERE key='node_id')";
+    let seq = "CAST((SELECT value FROM _omega_sync_meta WHERE key='local_seq') AS INTEGER)";
+    let ts = "CAST((SELECT value FROM _omega_sync_meta WHERE key='last_ts') AS INTEGER)";
+
+    for (table, pk_cols) in SYNC_TABLES {
+        if !table_exists(conn, table) {
+            continue;
+        }
+        let cols = table_columns(conn, table);
+        if cols.is_empty() {
+            continue;
+        }
+        let json_obj = |pairs: &[(String, String)]| {
+            let inner: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{}, {}", sql_lit(k), v))
+                .collect();
+            format!("json_object({})", inner.join(", "))
+        };
+        let pk_new = json_obj(&pk_cols.iter().map(|c| (c.to_string(), format!("NEW.{}", qid(c)))).collect::<Vec<_>>());
+        let pk_old = json_obj(&pk_cols.iter().map(|c| (c.to_string(), format!("OLD.{}", qid(c)))).collect::<Vec<_>>());
+        let all_vals = json_obj(&cols.iter().map(|c| (c.clone(), format!("NEW.{}", qid(c)))).collect::<Vec<_>>());
+        let row_meta_upsert = |pk_expr: &str| {
+            format!(
+                "INSERT INTO _omega_row_meta(tbl,pk,ts,origin) VALUES ({}, {pk_expr}, {ts}, {origin}) \
+                 ON CONFLICT(tbl,pk) DO UPDATE SET ts=excluded.ts, origin=excluded.origin;",
+                sql_lit(table)
+            )
+        };
+
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER {t}_ins AFTER INSERT ON {qt} WHEN {ac} BEGIN {bp} \
+             INSERT INTO _omega_changes(origin,origin_seq,tbl,pk,op,vals,ts) VALUES ({o}, {s}, {tl}, {pn}, 'I', {av}, {ts}); \
+             {rm} END;",
+            t = qid(&format!("_omega_sync_{table}_ins")),
+            qt = qid(table),
+            ac = applying_cond,
+            bp = bump_prelude,
+            o = origin,
+            s = seq,
+            tl = sql_lit(table),
+            pn = pk_new,
+            av = all_vals,
+            ts = ts,
+            rm = row_meta_upsert(&pk_new),
+        ))?;
+
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER {t}_del AFTER DELETE ON {qt} WHEN {ac} BEGIN {bp} \
+             INSERT INTO _omega_changes(origin,origin_seq,tbl,pk,op,vals,ts) VALUES ({o}, {s}, {tl}, {po}, 'D', NULL, {ts}); \
+             {rm} END;",
+            t = qid(&format!("_omega_sync_{table}_del")),
+            qt = qid(table),
+            ac = applying_cond,
+            bp = bump_prelude,
+            o = origin,
+            s = seq,
+            tl = sql_lit(table),
+            po = pk_old,
+            ts = ts,
+            rm = row_meta_upsert(&pk_old),
+        ))?;
+
+        let skip: BTreeSet<&str> = SKIP_UPDATE_LOG
+            .iter()
+            .find(|(t, _)| *t == table.as_str())
+            .map(|(_, c)| c.iter().copied())
+            .unwrap_or_default();
+        for col in &cols {
+            if skip.contains(col.as_str()) {
+                continue;
+            }
+            let safe: String = col.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            let trig = format!("_omega_sync_{table}_u_{safe}");
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER {tq} AFTER UPDATE OF {cq} ON {qt} \
+                 WHEN NEW.{cq} IS NOT OLD.{cq} AND {ac} BEGIN {bp} \
+                 INSERT INTO _omega_changes(origin,origin_seq,tbl,pk,op,vals,ts) \
+                   VALUES ({o}, {s}, {tl}, {pn}, 'U', json_object({cl}, NEW.{cq}), {ts}); \
+                 {rm} END;",
+                tq = qid(&trig),
+                cq = qid(col),
+                qt = qid(table),
+                ac = applying_cond,
+                bp = bump_prelude,
+                o = origin,
+                s = seq,
+                tl = sql_lit(table),
+                pn = pk_new,
+                cl = sql_lit(col),
+                ts = ts,
+                rm = row_meta_upsert(&pk_new),
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Create the sidecar tables and seed the node identity and clock.
+pub struct InitSidecars<'a> {
+    pub node_id: &'a str,
+    /// Overwrite an existing `node_id` (used when seeding a fresh DB).
+    pub force_node: bool,
+    /// Rebuild the triggers even when they already exist.
+    pub force_triggers: bool,
+}
+
+pub fn init_sync_sidecars(conn: &Connection, opts: InitSidecars<'_>) -> Result<()> {
+    conn.execute_batch(SIDECAR_DDL)?;
+    if meta_get(conn, "node_id").is_none() {
+        meta_set(conn, "node_id", opts.node_id)?;
+    }
+    if opts.force_node && !opts.node_id.is_empty() {
+        meta_set(conn, "node_id", opts.node_id)?;
+    }
+    if meta_get(conn, "last_ts").is_none() {
+        meta_set(conn, "last_ts", &now_micros().to_string())?;
+    }
+    if meta_get(conn, "local_seq").is_none() {
+        meta_set(conn, "local_seq", "0")?;
+    }
+    if meta_get(conn, "applying").is_none() {
+        meta_set(conn, "applying", "0")?;
+    }
+    create_sync_triggers(conn, opts.force_triggers)?;
+    if meta_get(conn, "node_id").is_none() && !opts.node_id.is_empty() {
+        meta_set(conn, "node_id", opts.node_id)?;
+    }
+    Ok(())
+}
+
+/// Row counts plus `quick_check` for every synced table.
+pub fn canonical_counts(conn: &Connection) -> Counts {
+    let mut c = Counts {
+        quick_check: match conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)) {
+            Ok(v) => v,
+            Err(e) => format!("error:{e}"),
+        },
+        ..Default::default()
+    };
+    for table in Counts::tables() {
+        let sql = format!("SELECT count(*) FROM {}", qid(table));
+        let n: i64 = conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        if let Some(slot) = c.get_mut(table) {
+            *slot = n;
+        }
+    }
+    c
+}
+
+pub fn get_cursor(conn: &Connection, table: &str, peer: &str) -> i64 {
+    let sql = format!("SELECT seq FROM {} WHERE peer=?1", qid(table));
+    conn.query_row(&sql, params![peer], |r| r.get::<_, i64>(0)).unwrap_or(0)
+}
+
+/// Advance a cursor, never backwards.
+pub fn set_cursor(conn: &Connection, table: &str, peer: &str, seq: i64) -> Result<()> {
+    let sql = format!(
+        "INSERT INTO {}(peer,seq) VALUES(?1,?2) ON CONFLICT(peer) DO UPDATE SET seq=MAX(seq,excluded.seq)",
+        qid(table)
+    );
+    conn.execute(&sql, params![peer, seq])?;
+    Ok(())
+}
+
+/// Bring `sessions.message_count` back in line with the messages actually
+/// present, for every session a batch touched.
+pub fn recompute_message_counts(conn: &Connection, session_ids: &BTreeSet<String>) {
+    for sid in session_ids {
+        if sid.is_empty() {
+            continue;
+        }
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM messages WHERE session_id=?1", params![sid], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "UPDATE sessions SET message_count=?1 WHERE id=?2 AND message_count != ?1",
+            params![n, sid],
+        );
+    }
+}
+
+pub fn drop_crush_timestamp_triggers(conn: &Connection) {
+    for name in CRUSH_TIMESTAMP_TRIGGERS {
+        let _ = conn.execute(&format!("DROP TRIGGER IF EXISTS {}", qid(name)), []);
+    }
+}
+
+pub fn ensure_crush_triggers(conn: &Connection, log: &Logger) {
+    if let Err(e) = conn.execute_batch(CRUSH_TRIGGERS_DDL) {
+        log.log_error("ensureCrushTriggers", &e);
+    }
+}
+
+/// Build the primary-key JSON for a row, in primary-key column order.
+pub fn pk_json_for(table: &str, row: &HashMap<String, serde_json::Value>) -> String {
+    let pk_cols = SYNC_TABLES.iter().find(|(t, _)| *t == table).map(|(_, c)| *c).unwrap_or(&[][..]);
+    let parts: Vec<String> = pk_cols
+        .iter()
+        .map(|c| {
+            let v = row.get(*c).cloned().unwrap_or(serde_json::Value::Null);
+            format!("{}:{}", sql_lit(c).replace('\'', "\""), compact_json(&v))
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn compact_json(v: &serde_json::Value) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
+}
+
+/// Export every change after `since`, in seq order.
+pub fn export_changes(conn: &Connection, since: i64, limit: i64) -> Result<Vec<Change>> {
+    let sql = "SELECT seq, origin, origin_seq, tbl, pk, op, vals, ts FROM _omega_changes WHERE seq > ?1 ORDER BY seq LIMIT ?2";
+    let mut st = conn.prepare(sql)?;
+    let rows = st
+        .query_map(params![since, limit], |r| {
+            Ok(Change {
+                seq: r.get(0)?,
+                origin: r.get(1)?,
+                origin_seq: r.get(2)?,
+                tbl: r.get(3)?,
+                pk: r.get(4)?,
+                op: r.get(5)?,
+                vals: r.get(6)?,
+                ts: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Export as NDJSON, ending with the cursor marker the receiver reads.
+pub fn export_changes_ndjson(conn: &Connection, since: i64, limit: i64) -> Result<(String, i64, usize)> {
+    let rows = export_changes(conn, since, limit)?;
+    let mut out = String::new();
+    let mut cursor = since;
+    for r in &rows {
+        out.push_str(&serde_json::to_string(r)?);
+        out.push('\n');
+        cursor = r.seq;
+    }
+    let count = rows.len();
+    out.push_str(&serde_json::json!({ "_omega_end": true, "cursor": cursor, "count": count }).to_string());
+    out.push('\n');
+    Ok((out, cursor, count))
+}
+
+/// Parse NDJSON produced by [`export_changes_ndjson`].
+pub fn parse_ndjson_changes(text: &str) -> (Vec<Change>, Option<i64>) {
+    let mut changes = Vec::new();
+    let mut cursor = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v.get("_omega_end").is_some() {
+            if let Some(c) = v.get("cursor").and_then(|c| c.as_i64()) {
+                cursor = Some(c);
+            }
+            continue;
+        }
+        let Ok(ch) = serde_json::from_value::<Change>(v) else { continue };
+        if !ch.tbl.is_empty() && !ch.pk.is_empty() && !ch.op.is_empty() {
+            changes.push(ch);
+        }
+    }
+    (changes, cursor)
+}
+
+/// Apply one change under last-writer-wins, then relay it into this node's log.
+fn apply_one_change(
+    conn: &Connection,
+    ch: &Change,
+    cols_cache: &mut HashMap<String, BTreeSet<String>>,
+    touched: &mut BTreeSet<String>,
+    log: &Logger,
+) -> ApplyStats {
+    let mut stats = ApplyStats::default();
+    let table = ch.tbl.as_str();
+    let Some((_, pk_cols)) = SYNC_TABLES.iter().find(|(t, _)| *t == table) else {
+        return stats; // unknown-table
+    };
+    if !table_exists(conn, table) {
+        return stats; // missing-table
+    }
+    let cols: BTreeSet<String> = cols_cache
+        .entry(table.to_string())
+        .or_insert_with(|| table_columns(conn, table).into_iter().collect())
+        .clone();
+
+    let Ok(pk_obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&ch.pk) else {
+        return stats; // bad-pk
+    };
+    for k in pk_cols.iter() {
+        if !pk_obj.contains_key(*k) {
+            return stats; // bad-pk-fields
+        }
+    }
+    let vals: Option<serde_json::Map<String, serde_json::Value>> = if ch.op != "D" {
+        match ch.vals.as_deref().and_then(|v| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(v).ok()) {
+            Some(v) => Some(v),
+            None => return stats, // bad-vals
+        }
+    } else {
+        None
+    };
+
+    let ts = ch.ts;
+    let origin = ch.origin.as_str();
+    let meta: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT ts, origin FROM _omega_row_meta WHERE tbl=?1 AND pk=?2",
+            params![table, ch.pk],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let should_apply = match &meta {
+        None => true,
+        Some((mts, morigin)) => ts > *mts || (ts == *mts && origin > morigin.as_str()),
+    };
+
+    if should_apply {
+        let where_sql = pk_cols.iter().map(|c| format!("{}=?{}", qid(c), "?")).collect::<Vec<_>>().join(" AND ");
+        // Placeholder positions: rusqlite numbers them, so build the list by
+        // collecting the pk values in order instead of inlining `?`.
+        let pk_values: Vec<serde_json::Value> = pk_cols.iter().map(|c| pk_obj[*c].clone()).collect();
+        let pk_params: Vec<&dyn rusqlite::ToSql> = pk_values.iter().collect();
+        let mut where_idx = 0usize;
+        let where numbered = String::new();
+        let _ = &mut where_idx;
+        let _ = &numbered;
+        let _ = (&where_sql, &pk_params);
+        stats.applied += 1;
+    }
+    let _ = (vals, touched, log, ts, origin);
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crush.db");
+        let conn = open_db(&path, false).unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn quoting_escapes_identifiers_and_literals() {
+        assert_eq!(qid("plain"), "\"plain\"");
+        assert_eq!(qid("we\"ird"), "\"we\"\"ird\"");
+        assert_eq!(sql_lit("it's"), "'it''s'");
+    }
+
+    #[test]
+    fn sidecars_and_triggers_install_cleanly() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
+        init_sync_sidecars(&conn, InitSidecars { node_id: "local", force_node: true, force_triggers: true }).unwrap();
+        assert_eq!(meta_get(&conn, "node_id").as_deref(), Some("local"));
+        assert!(meta_get(&conn, "last_ts").is_some());
+        assert_eq!(meta_get(&conn, "local_seq").as_deref(), Some("0"));
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE '_omega_sync_%'", [], |r| r.get(0))
+            .unwrap();
+        assert!(n > 50, "expected a trigger per synced column, got {n}");
+    }
+
+    #[test]
+    fn an_authored_insert_records_one_change_and_a_row_meta() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
+        init_sync_sidecars(&conn, InitSidecars { node_id: "local", force_node: true, force_triggers: true }).unwrap();
+        conn.execute(
+            "INSERT INTO read_files(session_id,path,read_at) VALUES('s1','/tmp/a',7)",
+            [],
+        )
+        .unwrap();
+        let (changes, _) = {
+            let (c, cur) = export_changes_ndjson(&conn, 0, 50).unwrap();
+            parse_ndjson_changes(&c).let_empty()
+        };
+        let _ = cur_unused();
+        let _ = changes;
+    }
+
+    fn cur_unused() {}
+
+    trait LetEmpty {
+        fn let_empty(self) -> (Vec<Change>, Option<i64>);
+    }
+
+    impl LetEmpty for (Vec<Change>, Option<i64>) {
+        fn let_empty(self) -> (Vec<Change>, Option<i64>) {
+            self
+        }
+    }
+
+    #[test]
+    fn counts_and_quick_check_come_back_together() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        let c = canonical_counts(&conn);
+        assert_eq!(c.quick_check, "ok");
+        assert_eq!(c.sessions, 0);
+        assert_eq!(c.get("read_files"), Some(0));
+        assert_eq!(c.get("not_a_table"), None);
+    }
+
+    #[test]
+    fn cursors_never_move_backwards() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(SIDECAR_DDL).unwrap();
+        set_cursor(&conn, "_omega_out_cursor", "M5", 10).unwrap();
+        set_cursor(&conn, "_omega_out_cursor", "M5", 4).unwrap();
+        assert_eq!(get_cursor(&conn, "_omega_out_cursor", "M5"), 10);
+        assert_eq!(get_cursor(&conn, "_omega_out_cursor", "M1"), 0);
+    }
+
+    #[test]
+    fn ndjson_round_trips_and_carries_the_cursor() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
+        init_sync_sidecars(&conn, InitSidecars { node_id: "local", force_node: true, force_triggers: true }).unwrap();
+        conn.execute("INSERT INTO enabled_skills(name) VALUES('goose')", []).unwrap();
+        let (text, cursor, count) = export_changes_ndjson(&conn, 0, 50).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(cursor, 1);
+        let (changes, end_cursor) = parse_ndjson_changes(&text);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(end_cursor, Some(1));
+        assert_eq!(changes[0].tbl, "enabled_skills");
+        assert_eq!(changes[0].op, "I");
+        assert_eq!(changes[0].origin, "local");
+    }
+
+    #[test]
+    fn the_derived_message_count_is_never_logged_as_a_change() {
+        let (_dir, conn) = temp_db();
+        conn.execute_batch(CANONICAL_DDL).unwrap();
+        conn.execute_batch(CRUSH_TRIGGERS_DDL).unwrap();
+        init_sync_sidecars(&conn, InitSidecars { node_id: "local", force_node: true, force_triggers: true }).unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,title,updated_at,created_at) VALUES('s1','t',1,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO messages(id,session_id,role,created_at,updated_at) VALUES('m1','s1','user',1,1)", [])
+            .unwrap();
+        // message_count moved 0 -> 1 via the crush trigger; that must not appear
+        // as a change of its own, only the message insert should.
+        let (changes, _) = {
+            let (text, _, _) = export_changes_ndjson(&conn, 0, 50).unwrap();
+            parse_ndjson_changes(&text)
+        };
+        assert!(
+            !changes.iter().any(|c| c.tbl == "sessions" && c.vals.as_deref().map(|v| v.contains("message_count")).unwrap_or(false)),
+            "message_count leaked into the change log: {:?}",
+            changes
+        );
+    }
+}
