@@ -426,6 +426,11 @@ pub fn rows_for_account(query: &AccountQuery, now_micros: i64) -> Option<Vec<Mac
 pub fn machine_rows(queries: &[AccountQuery], now_micros: i64, allow_fallback: bool) -> Vec<MachineRow> {
     let mut rows: Vec<MachineRow> = Vec::new();
     for q in queries {
+        // A role with no machine name (the local box) is not a machine to
+        // report, so it is skipped rather than answered with an empty row.
+        if MachineRow::expected_name(q.role).is_none() {
+            continue;
+        }
         match rows_for_account(q, now_micros) {
             Some(mut r) => rows.append(&mut r),
             None => rows.push(unknown_row(q.role, &q.ssh_host)),
@@ -434,6 +439,9 @@ pub fn machine_rows(queries: &[AccountQuery], now_micros: i64, allow_fallback: b
 
     if allow_fallback && !rows.iter().any(|r| r.is_running()) {
         for q in queries {
+            if MachineRow::expected_name(q.role).is_none() {
+                continue;
+            }
             let Some(list) = q.answer.as_ref() else { continue };
             for v in list {
                 let Some(name) = text_of(v, "name") else { continue };
@@ -1107,6 +1115,14 @@ mod tests {
         assert_eq!(rows[0].name, M1_NAME);
         assert_eq!(rows[1].name, M5_NAME);
         assert!(choose_master(&rows).is_none());
+    }
+
+    #[test]
+    fn a_role_that_is_not_a_machine_produces_no_row() {
+        let local = AccountQuery::new(Role::Local, "", "");
+        let rows = machine_rows(&[local, query(Role::M1, parse_listing(&m1_json()))], NOW, true);
+        assert_eq!(rows.len(), 1, "the local box is not an Instabox machine");
+        assert_eq!(rows[0].label, Role::M1);
     }
 
     #[test]
