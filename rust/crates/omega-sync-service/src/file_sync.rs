@@ -1057,7 +1057,7 @@ mod tests {
     fn an_unchanged_file_is_left_alone() {
         let mut l = BTreeMap::new();
         l.insert("a.txt".to_string(), file(10, 100));
-        let mut r = l.clone();
+        let r = l.clone();
         let plan = plan_sync(&l, &r, &BTreeMap::new(), &[]);
         assert_eq!(plan.unchanged, 1);
         assert!(plan.to_remote.is_empty() && plan.to_local.is_empty());
@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn a_deletion_travels_only_when_it_matches_the_baseline() {
         let mut l = BTreeMap::new();
-        let mut r = BTreeMap::new();
+        let r = BTreeMap::new();
         let mut b = BTreeMap::new();
         // This side still has a file the peer no longer has, and it matches the
         // baseline: the peer deleted it, so this side's copy goes too.
@@ -1119,7 +1119,7 @@ mod tests {
 
         // The mirror image: the peer has it, this side does not, baseline
         // matches — this side deleted it and the deletion travels.
-        let mut l3 = BTreeMap::new();
+        let l3 = BTreeMap::new();
         let mut r3 = BTreeMap::new();
         let mut b3 = BTreeMap::new();
         r3.insert("gone.txt".to_string(), file(10, 100));
@@ -1128,7 +1128,7 @@ mod tests {
         assert_eq!(plan3.delete_remote, vec!["gone.txt".to_string()]);
 
         // A file the peer has that was never in the baseline is new, not deleted.
-        let mut l2 = BTreeMap::new();
+        let l2 = BTreeMap::new();
         let mut r2 = BTreeMap::new();
         r2.insert("fresh.txt".to_string(), file(5, 50));
         let plan2 = plan_sync(&l2, &r2, &BTreeMap::new(), &[]);
