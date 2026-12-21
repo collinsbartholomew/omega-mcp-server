@@ -691,7 +691,7 @@ fn apply_one_change(
 
         let result = if ch.op == "D" {
             if table == "messages" {
-                if let Ok(Some(sid)) = conn.query_row(
+                if let Ok(sid) = conn.query_row(
                     &format!("SELECT session_id FROM {} WHERE id=?", qid("messages")),
                     pk_refs.as_slice(),
                     |r| r.get::<_, String>(0),
